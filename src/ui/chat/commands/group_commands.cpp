@@ -4,6 +4,7 @@
 //                 /lootthreshold, /mark, /roll
 // Moved from ChatPanel::sendChatMessage() if/else chain (Phase 3).
 #include "game/group_defines.hpp"
+#include "game/local_instance_content.hpp"
 #include "ui/chat/i_chat_command.hpp"
 #include "ui/chat_panel.hpp"
 #include "game/game_handler.hpp"
@@ -195,11 +196,10 @@ public:
         for (const auto& lo : lockouts) {
             std::string name = ctx.gameHandler.getMapName(lo.mapId);
             if (name.empty()) name = "Instance " + std::to_string(lo.mapId);
-            static const char* kDifficulties[] = {"Normal", "Heroic",
-                                                  "25-Man Normal", "25-Man Heroic"};
-            if (lo.difficulty < 4) {
+            // named per map kind: a raid's 1 is 25 normal, not heroic.
+            if (const char* diff = game::lockoutDifficultyName(lo.mapId, lo.difficulty)) {
                 name += " (";
-                name += kDifficulties[lo.difficulty];
+                name += diff;
                 name += ")";
             }
             // Days and hours, which is the granularity a lockout is read at.

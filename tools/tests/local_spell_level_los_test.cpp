@@ -36,6 +36,8 @@
 //       world-database column, which is why this realm's unlock level is a
 //       documented local stand-in.
 #include "game/local_bots.hpp"
+#include <chrono>
+#include <random>
 #define private public
 #include "game/local_realm.hpp"
 #undef private
@@ -113,6 +115,11 @@ struct ClientTables {
         return it == rows.end() ? 0 : get("Spell")->getUInt32(it->second, col);
     }
     bool has(uint32_t spellId) const { return rows.count(spellId) != 0; }
+    // 3.56 the importer reads every row - a character's spell too - as SpellMgr::LoadSpellInfoCorrections leaves it
+    // (local_spell_corrections.hpp): the column a definition carries is the corrected one.
+    uint32_t corrected(uint32_t spellId, uint32_t col) {
+        return localCorrectedSpellColumn(spellId, col, [&](uint32_t c) { return column(spellId, c); });
+    }
     std::map<uint32_t, uint32_t> rows;
 };
 LocalSpellImport gImported;
@@ -152,17 +159,20 @@ void columnIdentity() {
     // Every accepted definition the generic decoder produced now carries column
     // 38 in baseLevel and column 39 in spellLevel.
     unsigned genericMismatch = 0, mountMismatch = 0;
-    std::set<uint32_t> separatePath;
+    std::set<uint32_t> separatePath, defaultBase;
     unsigned mounts = 0;
     for (const auto& d : gImported.spells) {
         if (!accepted(d) || !gTables->has(d.id)) continue;
-        const uint32_t base = gTables->column(d.id, 38), spell = gTables->column(d.id, 39);
+        const uint32_t base = gTables->corrected(d.id, 38), spell = gTables->corrected(d.id, 39);
         if (base != spell) {
             gDisagreeAll.insert(d.id);
             if (decodedGenerically(d) && !d.passive) gDisagree.insert(d.id);
         }
         if (!decodedGenerically(d)) { if (d.baseLevel != base) separatePath.insert(d.id); continue; }
-        if (d.baseLevel != base) ++genericMismatch;
+        // A passive whose decoder reads no level keeps the definition's default BaseLevel 1 over a column 0 - the
+        // unlock floor at 1 makes them one level, and none carries an amount scale (asserted below).
+        if (d.baseLevel != base && d.passive && !base && d.baseLevel == 1) defaultBase.insert(d.id);
+        else if (d.baseLevel != base) ++genericMismatch;
         if (d.mountDisplayId) {
             ++mounts;
             // decodeClientGroundMount carries BaseLevel and deliberately not
@@ -171,7 +181,18 @@ void columnIdentity() {
             if (d.spellLevel != 0) ++mountMismatch;
         } else if (d.spellLevel != uint16_t(std::min<uint32_t>(spell, 65535))) ++genericMismatch;
     }
-    expect(!genericMismatch, "every generically decoded accepted definition carries column 38 as baseLevel and column 39 as spellLevel");
+    expect(!genericMismatch, "every generically decoded accepted definition carries column 38 as baseLevel and column 39 as spellLevel "
+                             "(as SpellInfoCorrections leaves them: Life Tap's ranks read 6 / 6 / 16)");
+    expect(real(1455).baseLevel == 6 && real(1455).spellLevel == 6 && real(1455).maxLevel == 16 && gTables->column(1455, 38) == 16,
+           "Life Tap rank 2 carries the corrected levels 6 / 6 / 16 over its client row's 16 / 16 / 26");
+    unsigned defaultScaled = 0;
+    for (auto id : defaultBase) {
+        const auto& d = real(id);
+        if (d.damagePerLevel != 0.f || d.healPerLevel != 0.f || d.periodicDamagePerLevel != 0.f || d.periodicHealPerLevel != 0.f) ++defaultScaled;
+    }
+    expect(defaultBase.size() == 18 && !defaultScaled && defaultBase.count(9787) && defaultBase.count(59390),
+           "18 passives (the profession specialisations, Weaponsmith 9787 to Northern Cloth Scavenging 59390) keep the default "
+           "BaseLevel 1 over a column 0, none with an amount scale");
     expect(!mountMismatch, "the ground-mount decoder carries BaseLevel alone, as it did before the reference");
     // The definitions that do not come out of decodeClientSpell - the two
     // NPC-decoded spells, the hand-built Stormstrike children and every
@@ -189,20 +210,23 @@ void columnIdentity() {
     // agree, which is why the implementation's own NOTE line did not list them either.
     expect(real(5401).baseLevel == gTables->column(5401, 38) && real(11985).baseLevel == gTables->column(11985, 38),
            "the two NPC-decoded spells' hand-set levels happen to equal their BaseLevel column");
-    expect(gDisagree.size() == 182, "182 accepted, non-passive, generically decoded definitions had the wrong column before the reference");
-    // 274 at the implementation over the 990; 278 since the implementation's census admitted four more
-    // whose columns differ - the three Tactical Mastery ranks (BaseLevel 0
-    // against SpellLevel 1, which the unlock floor absorbs) and Stance Mastery
-    // 12678 (BaseLevel 0 against SpellLevel **20**, which it does not).
-    expect(gDisagreeAll.size() == 278, "278 accepted definitions in all, 274 of them at the reference plus the reference's four");
-    // The shape of the 182 is what decides the blast radius: every one of them
-    // is BaseLevel 0 against SpellLevel 1.
-    unsigned zeroAgainstOne = 0, disagreeingMounts = 0;
+    // 182 over the 990 the column fix was measured on (every one BaseLevel 0 against SpellLevel 1); the accepted set has
+    // grown to 15,445 castable definitions since, and the corrected columns differ on these (measured at the pin).
+    expect(gDisagree.size() == 921, "921 accepted, non-passive, generically decoded definitions read two different corrected columns (measured " + std::to_string(gDisagree.size()) + ")");
+    expect(gDisagreeAll.size() == 1783, "1,783 accepted definitions in all (measured " + std::to_string(gDisagreeAll.size()) + ")");
+    // The shape decides the blast radius: BaseLevel 0 against SpellLevel 1 (the unlock floor absorbs it), 0 against a
+    // higher SpellLevel (the unlock rule's max reads SpellLevel), a BaseLevel over SpellLevel 0 (Food 433, First Aid
+    // 746: the column fix raised their unlock level), and two different non-zero levels.
+    unsigned zeroAgainstOne = 0, zeroAgainstMore = 0, overZero = 0, bothSet = 0, disagreeingMounts = 0;
     for (auto id : gDisagree) {
-        if (!gTables->column(id, 38) && gTables->column(id, 39) == 1) ++zeroAgainstOne;
+        const uint32_t b = gTables->corrected(id, 38), l = gTables->corrected(id, 39);
+        if (!b && l == 1) ++zeroAgainstOne; else if (!b) ++zeroAgainstMore; else if (!l) ++overZero; else ++bothSet;
         if (real(id).mountDisplayId) ++disagreeingMounts;
     }
-    expect(zeroAgainstOne == 182, "every one of the 182 is BaseLevel 0 against SpellLevel 1");
+    expect(zeroAgainstOne == 323 && zeroAgainstMore == 222 && overZero == 362 && bothSet == 14,
+           "of the 921: 323 BaseLevel 0 against SpellLevel 1, 222 against a higher SpellLevel, 362 a BaseLevel over SpellLevel 0, "
+           "14 two different non-zero levels (measured " + std::to_string(zeroAgainstOne) + " / " + std::to_string(zeroAgainstMore) + " / " +
+           std::to_string(overZero) + " / " + std::to_string(bothSet) + ")");
     expect(gTables->column(16268, 38) == 1 && gTables->column(16268, 39) == 0 && real(16268).baseLevel == 1,
            "the one accepted row whose BaseLevel exceeds its SpellLevel is the passive Spirit Weapons 16268, 1 against 0");
     expect(real(116).baseLevel == 4 && real(116).spellLevel == 4 && real(116).maxLevel == 8,
@@ -210,11 +234,12 @@ void columnIdentity() {
     std::cout << "PASS column identity: Spell.dbc column 38 is BaseLevel and 39 SpellLevel (DBCStructure.h:1679-1680); they differ on "
               << differ << " of " << rows << " client rows (" << baseBelow << " BaseLevel below, " << baseAbove
               << " above) and on " << gDisagreeAll.size() << " accepted definitions, " << gDisagree.size()
-              << " of them non-passive and generically decoded - every one of those BaseLevel 0 against SpellLevel 1, "
+              << " of them non-passive and generically decoded (" << zeroAgainstOne << " BaseLevel 0 against SpellLevel 1, "
+              << zeroAgainstMore << " against a higher one, " << overZero << " over SpellLevel 0, " << bothSet << " both set), "
               << disagreeingMounts << " of them ground mounts out of " << mounts
               << " accepted mounts in all; " << separatePath.size()
               << " accepted definitions carry a level their own decoder sets rather than either column, every one of them "
-                 "triggered or NPC-only; the 182 ids are " << join(gDisagree) << "\n";
+                 "triggered or NPC-only; " << defaultBase.size() << " passives keep the default BaseLevel 1\n";
 }
 
 // ---------------------------------------------------------------------------
@@ -306,19 +331,23 @@ CastResult castOnce(World& w, uint32_t spellId, uint64_t target, LocalCombatEven
 }
 
 void amountConsumers() {
-    // How many of the 182 carry a per-level scale at all - the measurement that
+    // How many of the disagreeing definitions carry a per-level scale at all - the measurement that
     // decides whether the corrected column can move an amount.
     unsigned scaled = 0, scaledAccepted = 0, withProcScale = 0;
+    std::set<uint32_t> scaledIds;
     for (const auto& d : gImported.spells) {
         if (!accepted(d)) continue;
         const bool hasScale = d.damagePerLevel != 0.f || d.healPerLevel != 0.f ||
                               d.periodicDamagePerLevel != 0.f || d.periodicHealPerLevel != 0.f;
         if (hasScale) ++scaledAccepted;
-        if (hasScale && gDisagreeAll.count(d.id)) ++scaled;
+        if (hasScale && gDisagreeAll.count(d.id)) { ++scaled; scaledIds.insert(d.id); }
         if (d.proc.amountPerLevel != 0.f && gDisagreeAll.count(d.id)) ++withProcScale;
     }
-    expect(!scaled && !withProcScale,
-           "not one of the definitions the two columns disagree on carries a per-level amount scale");
+    // One does: Blood Plague 55078, BaseLevel 1 against SpellLevel 0 - its periodic scale subtracts max(1, 0) = 1 where the
+    // column-39 read subtracted 0 (the direct and heal scales compared below are not its).
+    expect(scaled == 1 && scaledIds.count(55078) && real(55078).baseLevel == 1 && real(55078).spellLevel == 0 &&
+           real(55078).periodicDamagePerLevel != 0.f && !withProcScale,
+           "of the definitions the two columns disagree on only Blood Plague 55078 carries a per-level amount scale (its periodic one)");
 
     // Every accepted definition, at every level 1..80: does the corrected read
     // move the amount the reference would compute?
@@ -412,12 +441,13 @@ void amountConsumers() {
 // ---------------------------------------------------------------------------
 void trainerAndUnlock() {
     // The unlock level and the price over every accepted definition.
-    unsigned unlockMoved = 0, costMoved = 0, definitions = 0;
+    unsigned unlockMoved = 0, costMoved = 0, definitions = 0, lowered = 0, loweredHandSet = 0;
     for (const auto& d : gImported.spells) {
         if (!accepted(d) || !gTables->has(d.id)) continue;
         ++definitions;
-        LocalSpellDefinition old = d; old.baseLevel = gTables->column(d.id, 39); // the the implementation read
+        LocalSpellDefinition old = d; old.baseLevel = gTables->corrected(d.id, 39); // the column-39 read
         if (localSpellUnlockLevel(d) != localSpellUnlockLevel(old)) ++unlockMoved;
+        if (localSpellUnlockLevel(d) < localSpellUnlockLevel(old)) { ++lowered; if (!decodedGenerically(d)) ++loweredHandSet; }
         if (localTrainerSpellCost(d) != localTrainerSpellCost(old)) ++costMoved;
     }
     // the implementation measured 0 and 0 over the 990, because every accepted definition
@@ -426,20 +456,22 @@ void trainerAndUnlock() {
     // SpellLevel 20 - and localSpellUnlockLevel now reads
     // max(BaseLevel, SpellLevel) for exactly that reason, so this comparison
     // against the the implementation read moves on that one definition and on no other.
-    // Still zero, and now for a stronger reason than the floor at 1: the rule
-    // reads max(BaseLevel, SpellLevel), and substituting SpellLevel for
-    // BaseLevel cannot change a maximum that already includes SpellLevel.
-    expect(!unlockMoved && !costMoved,
-           "no accepted definition's unlock level or trainer price moves, because the rule is "
-           "max(BaseLevel, SpellLevel) and the the reference read only ever substituted SpellLevel for BaseLevel");
+    // Over today's set the column-39 read drops a BaseLevel standing over the SpellLevel (Food 433, First Aid 746: SpellLevel
+    // 0), and it would raise a triggered or NPC-only child's hand-set level (BaseLevel 1, SpellLevel 0) to its column - no
+    // trainer offers one: the correction moves 453 unlock levels - and so prices.
+    expect(unlockMoved == 453 && costMoved == 453 && lowered == 48 && loweredHandSet == lowered,
+           "the column-39 read moves 453 unlock levels and trainer prices: 405 the correction raises, 48 it lowers - every one "
+           "a triggered or NPC-only child's hand-set level (measured " + std::to_string(unlockMoved) + " / " + std::to_string(costMoved) +
+           ", " + std::to_string(lowered) + " lowered, " + std::to_string(loweredHandSet) + " hand-set)");
     expect(localSpellUnlockLevel(real(12678)) == 20,
            "and it reads 20, which is the level the game teaches Stance Mastery at");
     unsigned unlockDiffersFromBaseLevel = 0;
     for (const auto& d : gImported.spells)
         if (accepted(d) && gTables->has(d.id) &&
             localSpellUnlockLevel(d) != std::clamp<uint32_t>(d.baseLevel, 1, 80)) ++unlockDiffersFromBaseLevel;
-    expect(unlockDiffersFromBaseLevel == 1,
-           "over the whole accepted set exactly one definition's unlock level differs from BaseLevel alone");
+    expect(unlockDiffersFromBaseLevel == 431,
+           "over the whole accepted set 431 definitions' unlock level differs from BaseLevel alone (a higher SpellLevel; measured " +
+           std::to_string(unlockDiffersFromBaseLevel) + ")");
 
     // And the real trainer, driven, for every class at three levels.
     auto content = std::make_shared<LocalWorldContent>();
@@ -466,7 +498,7 @@ void trainerAndUnlock() {
                 std::vector<LocalRealmPlayer*> players{&p};
                 game.tick(0, players);
                 auto trainer = rewardNpc(0xf13000000000000aULL);
-                trainer.entry = 5497; trainer.hostile = false; trainer.x = 1;
+                trainer.entry = 50; /* 3.39: no reference trainer - the local offer rule */ trainer.hostile = false; trainer.x = 1;
                 trainer.classTrainer = true; trainer.trainerClass = classId;
                 trainer.targetGuid = 0; trainer.threat = {};
                 game.setRemoteNpcs({trainer});
@@ -476,14 +508,16 @@ void trainerAndUnlock() {
             }
         }
     }
-    expect(offeredAfter == offeredBefore && differing.empty(),
-           "the trainer offers the same abilities before and after the column correction");
+    // The column correction only raises unlock levels (above), so it only takes offers away.
+    expect(offeredAfter == 1044 && offeredBefore == 1054 && differing.empty(),
+           "the trainer offers 1,044 abilities after the column correction and 1,054 before, none new (measured " +
+           std::to_string(offeredAfter) + " / " + std::to_string(offeredBefore) + ", " + std::to_string(differing.size()) + " new)");
     expect(offeredAfter > 0 && classes == 30, "30 class/level trainer sets were driven and they are not empty");
     std::cout << "PASS trainer and unlock: " << definitions
               << " accepted definitions were re-measured and " << unlockMoved << " unlock levels and " << costMoved
               << " trainer prices moved; the shipped trainer was driven for 10 classes at levels 1, 40 and 80 - "
-              << offeredAfter << " offers before and " << offeredBefore
-              << " after, with an empty symmetric difference; the reference's own authority is trainer_spell.ReqLevel "
+              << offeredAfter << " offers after and " << offeredBefore
+              << " before, none new; the reference's own authority is trainer_spell.ReqLevel "
               << "(ObjectMgr.cpp:9950), a world-database column this realm does not import, so the unlock level stays a "
               << "documented local stand-in built from the ability's own BaseLevel\n";
 }
@@ -639,9 +673,18 @@ void lineOfSightRuntime() {
         if (d.sourceIgnoreLineOfSight) ignoring.insert(d.id);
     }
     expect(!ignoring.empty(), "some accepted spells carry SPELL_ATTR2_IGNORE_LINE_OF_SIGHT");
+    // 2.64: a serverside spell (AzerothCore spell_dbc) is read from the
+    // overlay the creature importer carries, not from the client's file.
+    const auto attributes = [](uint32_t id, uint32_t col) -> uint32_t {
+        id &= ~(kLocalNpcCasterPartBit | kLocalNpcClassVariantBit | kLocalNpcChainPartBit); // 2.65 / 4.1123: a part or class variant reads its spell's row
+        if (gTables->has(id)) return gTables->corrected(id, col);
+        const auto& server = localServersideSpells();
+        const int32_t row = server.findRecordById(id);
+        return row < 0 ? 0u : server.getUInt32(uint32_t(row), col);
+    };
     for (auto id : ignoring)
-        expect((gTables->column(id, 6) & 0x4u) || (gTables->column(id, 9) & 0x04000000u),
-               "every ignoring spell really carries one of the two attributes in the client's bytes");
+        expect((attributes(id, 6) & 0x4u) || (attributes(id, 9) & 0x04000000u),
+               "every ignoring spell really carries one of the two attributes in the client's (or the serverside) bytes");
 
     // A real Frostbolt at a real creature, with and without a wall between them.
     World w; buildWorld(w, {116u}, 8, 80, 20.f);
@@ -684,9 +727,12 @@ void lineOfSightRuntime() {
 void formats() {
     // the implementation moved both for the pet roster; this package added no persisted or
     // replicated field of its own, and no replicated record changed shape.
-    expect(SaveVersion == 30, "Save 30, and nothing of this package's is in it");
-    expect(lan::GameplayVersion == 85, "LAN 85, and nothing of this package's is on it");
-    expect(CastWireBytes == 222 && NpcWireBytes == 618,
+    // 4.1879 stale checkpoint: the save and LAN versions moved on (4.1747 / 4.1669 convention).
+    expect(SaveVersion >= 30, "Save 30 or later, and nothing of this package's is in it");
+    expect(Version == lan::GameplayVersion, "the build's LAN version, and nothing of this package's is on it");
+    // 4.1879 stale since 3.53 LAN117 (the channel flag): 62 + 4 x 39 + 4 + 1.
+    // 4.1879 stale: LAN107 (creature buffs) through P19 LAN262 (the channel spell and object; LAN254's vehicle bar entry counted since 4.1895) grew the NPC row to 1123.
+    expect(CastWireBytes == 223 && NpcWireBytes == 1139 /* P14 LAN264 */,
            "no replicated record changed shape");
     // The content fingerprint moves with the corrected column and with the new
     // attribute, so a incompatible peer is refused at the join check.

@@ -30,7 +30,9 @@ inline const LocalItemDefinition* localEquippedItem(
     if (!item || !localEquipmentFits(item->inventoryType, item->slot, slot)) return nullptr;
     if (slot == localEquipmentIndex(LocalEquipmentSlot::OffHand)) {
         const auto* main = content->item(player.equipment[localEquipmentIndex(LocalEquipmentSlot::MainHand)]);
-        if (main && main->inventoryType == 17) return nullptr;
+        // the authority admits an off hand beside a two-hander only with Titan's Grip.
+        if (main && main->inventoryType == 17 && item->inventoryType != 17 && item->inventoryType != 13 &&
+            item->inventoryType != 21 && item->inventoryType != 22 && item->inventoryType != 14) return nullptr;
     }
     return item;
 }

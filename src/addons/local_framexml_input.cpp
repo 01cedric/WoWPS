@@ -1,15 +1,28 @@
+#include "ui/pad_lanes.hpp"
 #include "ui/local_game_menu_lua.hpp"
 #include "addons/local_framexml.hpp"
 #include "addons/lua_engine.hpp"
+#include "addons/lua_api_registrations.hpp"
+#include "addons/consoleport_bridge.hpp"
 #include "game/local_realm.hpp"
 #include "game/local_services.hpp"
 #include "core/logger.hpp"
+#include "core/config_paths.hpp"
+#include "ui/pad_binding_wheel.hpp"
+#include <fstream>
+#include <sstream>
 #include <vector>
 #ifdef WOWEE_PS4
 #include <orbis/Pad.h>
 #endif
 #include "ui/keybinding_manager.hpp"
 #include "ui/framexml_pad_navigation.hpp"
+#include "addons/panel_back.hpp"
+#include "ui/framexml_pad_tree_dump.hpp"
+#include <cstdio>
+#include <cstdlib>
+#include <set>
+#include <string>
 #include "ui/framexml_takeover.hpp"
 #include <imgui.h>
 #include <cmath>
@@ -45,6 +58,9 @@ const ui::Widget* panel(ui::WidgetTree& tree) {
     const ui::Widget* result=nullptr;
     for(auto name:ui::kPadPanels) {
         auto* w=tree.findByName(std::string(name));if(!w || !w->visible || !shown(tree,w))continue;
+        // The ready dialog is a child of a special popup. A previously
+        // raised queue panel must not receive the confirmation instead.
+        if (w->name=="LFDDungeonReadyDialog") return w;
         if(!result || w->effStrata>result->effStrata ||
             (w->effStrata==result->effStrata &&
              (w->effLevel>result->effLevel ||
@@ -293,8 +309,120 @@ bool LocalFrameXml::padWorldMapFrame() {
 #endif
 }
 
+#ifdef WOWEE_PS4
+namespace {
+// The binding layer's hands on the pad layer (lua_api_registrations.hpp).
+void holdClientKey(const std::string& wowKey, bool down) {
+    const int sc = consoleport::scancodeForWowKey(wowKey);
+    if (sc > 0) platform::ps4::setInputBindingHold(static_cast<SDL_Scancode>(sc), down);
+}
+void setClientMouselook(bool on) { platform::ps4::setInputMouselook(on); }
+bool clientMouselooking() { return platform::ps4::inputMouselook(); }
+}  // namespace
+#endif
+
+bool LocalFrameXml::padBindingWheel() {
+#ifdef WOWEE_PS4
+    if(!padWheelLoaded_){
+        // The user's layout replaces the default one (ui/pad_binding_wheel.hpp); read once.
+        padWheelLoaded_=true;
+        const std::string path=core::getConfigRoot()+"/"+ui::kPadWheelConfigFile;
+        std::ifstream in(path);
+        if(in){
+            std::stringstream text;text<<in.rdbuf();
+            std::vector<std::string> errors;
+            auto layout=ui::parsePadWheelLayout(text.str(),&errors);
+            for(const auto& e:errors)LOG_WARNING("[PAD_WHEEL] ",path," ",e);
+            if(layout.empty())LOG_WARNING("[PAD_WHEEL] ",path," gives no slot; the default layout stays");
+            else LOG_INFO("[PAD_WHEEL] layout from ",path,": ",layout.size()," pages");
+            padWheel_.setLayout(std::move(layout));
+        }
+    }
+    const auto& pad=platform::ps4::padState();
+    const bool wasOpen=padWheel_.open();
+    const bool chord=pad.connected && platform::ps4::padBindingWheelChord(pad.buttons);
+    const int step=((pad.pressed&ORBIS_PAD_BUTTON_R1)?1:0)-((pad.pressed&ORBIS_PAD_BUTTON_L1)?1:0);
+    static constexpr uint32_t kSlotButtons[ui::kPadWheelSlots]={
+        ORBIS_PAD_BUTTON_UP,ORBIS_PAD_BUTTON_RIGHT,ORBIS_PAD_BUTTON_DOWN,ORBIS_PAD_BUTTON_LEFT,
+        ORBIS_PAD_BUTTON_TRIANGLE,ORBIS_PAD_BUTTON_CIRCLE,ORBIS_PAD_BUTTON_CROSS,ORBIS_PAD_BUTTON_SQUARE};
+    int slot=-1;
+    for(int i=0;i<ui::kPadWheelSlots && chord;++i)if(pad.pressed&kSlotButtons[i]){slot=i;break;}
+    const std::string command=padWheel_.frame(chord,step,slot);
+    if(!padWheel_.open())return false;
+    // The first trigger's press stepped the menu lane a frame ago; the wheel is not that lane.
+    if(!wasOpen)padFocus_.clear();
+    if(!command.empty()){
+        // The stock Bindings.xml script, as the command's key would run it. Names are [A-Z0-9_].
+        engine_->executeString("if RunBinding then RunBinding('"+command+"') end");
+        LOG_INFO("[PAD_WHEEL] ",padWheel_.currentPage().title," ",ui::kPadWheelSlotNames[slot]," -> ",command);
+    }
+    for(const auto key:{ImGuiKey_GamepadDpadUp,ImGuiKey_GamepadDpadDown,ImGuiKey_GamepadDpadLeft,
+                        ImGuiKey_GamepadDpadRight,ImGuiKey_GamepadFaceUp,ImGuiKey_GamepadFaceDown,
+                        ImGuiKey_GamepadFaceLeft,ImGuiKey_GamepadFaceRight,ImGuiKey_GamepadL1,
+                        ImGuiKey_GamepadR1,ImGuiKey_GamepadL2,ImGuiKey_GamepadR2})
+        ui::noteInterfaceConsumedKey(key);
+    // Drawn over everything: the page, and each slot's button and command.
+    const auto& io=ImGui::GetIO();
+    auto* draw=ImGui::GetForegroundDrawList();
+    const ImVec2 centre(io.DisplaySize.x*0.5f,io.DisplaySize.y*0.5f);
+    const float radius=io.DisplaySize.y*0.22f;
+    draw->AddCircleFilled(centre,radius*1.25f,IM_COL32(10,10,14,200),48);
+    draw->AddCircle(centre,radius*1.25f,IM_COL32(255,215,100,255),48,2.0f);
+    const auto& page=padWheel_.currentPage();
+    const std::string head=page.title+"  ("+std::to_string(padWheel_.page()+1)+"/"+
+        std::to_string(padWheel_.layout().size())+")";
+    const std::string hint="L1 / R1: page";
+    const auto centred=[&](const ImVec2& at,const std::string& text,ImU32 colour){
+        const ImVec2 size=ImGui::CalcTextSize(text.c_str());
+        draw->AddText(ImVec2(at.x-size.x*0.5f,at.y-size.y*0.5f),colour,text.c_str());
+    };
+    centred(ImVec2(centre.x,centre.y-8.0f),head,IM_COL32(255,215,100,255));
+    centred(ImVec2(centre.x,centre.y+10.0f),hint,IM_COL32(200,200,200,255));
+    static constexpr const char* kSlotLabels[ui::kPadWheelSlots]={
+        "Up","Right","Down","Left","Triangle","Circle","Cross","Square"};
+    for(int i=0;i<ui::kPadWheelSlots;++i){
+        float dx=0,dy=0;ui::padWheelSlotDirection(i,dx,dy);
+        const ImVec2 at(centre.x+dx*radius,centre.y+dy*radius);
+        const std::string& cmd=page.commands[static_cast<size_t>(i)];
+        const bool lit=(pad.buttons&kSlotButtons[i])!=0;
+        centred(ImVec2(at.x,at.y-8.0f),kSlotLabels[i],IM_COL32(160,160,160,255));
+        centred(ImVec2(at.x,at.y+8.0f),cmd.empty()?std::string("-"):cmd,
+                lit?IM_COL32(255,255,255,255):IM_COL32(255,215,100,255));
+    }
+    return true;
+#else
+    return false;
+#endif
+}
+
+bool LocalFrameXml::refreshConsolePort() {
+    // ConsolePort, loaded and running: then the pad is a PC mapper's pad and
+    // the addon's own cursor and bars own it, exactly as on a PC.
+    consolePortActive_=false;
+    if(ready()) if(auto* L=engine_->getState()) {
+        lua_getglobal(L,"ConsolePort");
+        const bool present=!lua_isnil(L,-1);
+        lua_pop(L,1);
+        if(present) consolePortActive_=engine_->evaluateBoolean("IsAddOnLoaded('ConsolePort') and true or false");
+    }
+#ifdef WOWEE_PS4
+    auto& hooks = clientInputHooks();
+    hooks.holdKey = holdClientKey;
+    hooks.setMouselook = setClientMouselook;
+    hooks.mouselooking = clientMouselooking;
+    platform::ps4::setInputExternalMapper(consolePortActive_);
+#endif
+    if (consolePortActive_) { padFocus_.clear(); focus_ = 0; navigationRoot_ = 0; }
+    return consolePortActive_;
+}
+
 bool LocalFrameXml::navigateBars() {
 #ifdef WOWEE_PS4
+    if (refreshConsolePort()) {
+        platform::ps4::setInputActionBars(false);
+        ui::frameXmlClearPadCursorAnchor();
+        return false;
+    }
     // Wherever this leaves the selection, that is where the carried icon is
     // drawn. A guard rather than a line before each of the seven returns.
     struct Anchor{LocalFrameXml* self;~Anchor(){self->publishPadCursor();}}anchor{this};
@@ -312,10 +440,12 @@ bool LocalFrameXml::navigateBars() {
         if(const auto* player=realm->localPlayer();player && player->dead) {
             padFocus_.clear();
             const auto& deathPad=platform::ps4::padState();
-            if(player->ghost && deathPad.connected &&
+            if((player->ghost || (!player->resurrectGuid && !realm->canSelfRes())) &&
+               deathPad.connected &&
                (deathPad.pressed&ORBIS_PAD_BUTTON_SQUARE) &&
                !(deathPad.pressed&ORBIS_PAD_BUTTON_TRIANGLE)) {
-                realm->reclaimCorpse();
+                if(player->ghost) realm->reclaimCorpse();
+                else realm->respawn();
                 ui::noteInterfaceConsumedKey(ImGuiKey_GamepadFaceLeft);
                 ui::noteInterfaceConsumedKey(ImGuiKey_1);
                 return true;
@@ -338,6 +468,7 @@ bool LocalFrameXml::navigateBars() {
     // the map is up nothing else may read the pad.
     if(padWorldMapToggle())return true;
     if(padWorldMapFrame())return true;
+    if(padBindingWheel())return true;
     const auto& io=ImGui::GetIO();const auto& pad=platform::ps4::padState();
     if(!pad.connected || io.WantTextInput)return false;
     auto& tree=engine_->widgets();
@@ -345,7 +476,15 @@ bool LocalFrameXml::navigateBars() {
         w->rectW>0 && w->rectH>0 && shown(tree,w);};
     const auto* top=panel(tree);
     const bool modal=top && (ui::padModalPanel(top->name));
-    if(modal){padFocus_.clear();return false;}
+    if(modal || (top && top->name=="LootFrame")){padFocus_.clear();return false;}
+    if (top && top->name=="CharacterFrame" && !carrying(engine_) &&
+        (pad.pressed & (ORBIS_PAD_BUTTON_TRIANGLE | ORBIS_PAD_BUTTON_SQUARE))) {
+        const bool mounts=(pad.pressed & ORBIS_PAD_BUTTON_TRIANGLE)!=0;
+        padFocus_.clear();focus_=0;
+        ui::noteInterfaceConsumedKey(mounts?ImGuiKey_GamepadFaceUp:ImGuiKey_GamepadFaceLeft);
+        engine_->executeString(mounts?"WoWPS_LocalPetPanel(3)":"WoWPS_LocalPetPanel(2)");
+        return true;
+    }
     // The vehicle input bridge selects the original VehicleMenuBar buttons
     // (or its fallback) and owns shoulders/contextual Square in the world.
     // Open panels keep their existing navigation and close bindings.
@@ -361,23 +500,24 @@ bool LocalFrameXml::navigateBars() {
         ui::noteInterfaceConsumedKey(ImGuiKey_GamepadFaceRight);
     }
     bool nonCombatTarget=false;
-    if(const auto* realm=realm_?realm_():nullptr)
+    if(targetGuid) if(const auto* realm=realm_?realm_():nullptr)
         for(const auto& npc:realm->npcs())if(npc.guid==targetGuid){nonCombatTarget=!npc.hostile || npc.dead;break;}
-    // A nearby mailbox owns contextual Square unless an enemy or explicitly
-    // selected menu icon owns the action. Old spell focus must not hide mail access.
-    if(!top && !carrying(engine_) && (!targetGuid || nonCombatTarget) &&
-       padFocus_.lane!=ui::LocalPadFocus::Lane::Menus &&
-       !(pad.pressed&(ORBIS_PAD_BUTTON_L2|ORBIS_PAD_BUTTON_R2))) {
+    const bool holding=carrying(engine_);
+    const int bumpers=((pad.pressed&ORBIS_PAD_BUTTON_R1)?1:0)-((pad.pressed&ORBIS_PAD_BUTTON_L1)?1:0);
+    const int triggers=((pad.pressed&ORBIS_PAD_BUTTON_R2)?1:0)-((pad.pressed&ORBIS_PAD_BUTTON_L2)?1:0);
+    const bool menuLane=padFocus_.lane==ui::LocalPadFocus::Lane::Menus;
+    if(!holding && (pad.pressed&ORBIS_PAD_BUTTON_TRIANGLE)) { padFocus_.clear();return false; }
+    // Explicit shoulder navigation wins over a nearby service. Only clear stale
+    // spell focus, never the menu icon the player is currently navigating.
+    if(!top && !holding && !menuLane && !bumpers && !triggers && (!targetGuid || nonCombatTarget) &&
+       padFocus_.lane==ui::LocalPadFocus::Lane::Actions) {
         if(const auto* realm=realm_?realm_():nullptr)
-            if(const auto* player=realm->localPlayer();player && (player->vehicleGuid || realm->nearbyGameObject() || game::nearbyLocalMailbox(realm->content(),*player))) {
+            if(const auto* player=realm->localPlayer();player && (nonCombatTarget || realm->nearbyGameObject() ||
+               realm->nearbySpellcasterObject() || game::nearbyLocalMailbox(realm->content(),*player))) {
                 padFocus_.clear();return false;
             }
     }
-    if(!carrying(engine_) && ui::localTargetOwnsShoulders(targetGuid,top!=nullptr,(pad.pressed&ORBIS_PAD_BUTTON_TRIANGLE)!=0,nonCombatTarget)) {
-        padFocus_.clear();return false;
-    }
     const bool dpad=(pad.pressed&(ORBIS_PAD_BUTTON_UP|ORBIS_PAD_BUTTON_DOWN|ORBIS_PAD_BUTTON_LEFT|ORBIS_PAD_BUTTON_RIGHT))!=0;
-    const bool holding=carrying(engine_);
     if(top && dpad){
         // From icon focus into the opened panel - but while carrying, the two
         // are one navigation space rather than two lanes: the panel lane below
@@ -387,14 +527,12 @@ bool LocalFrameXml::navigateBars() {
         if(holding && padFocus_.lane==ui::LocalPadFocus::Lane::Actions)focus_=padFocus_.widget;
         padFocus_.clear();
     }
-    const int actions=(top && !holding)?0:
-        ((pad.pressed&ORBIS_PAD_BUTTON_R1)?1:0)-((pad.pressed&ORBIS_PAD_BUTTON_L1)?1:0);
-    const int menus=((pad.pressed&ORBIS_PAD_BUTTON_R2)?1:0)-((pad.pressed&ORBIS_PAD_BUTTON_L2)?1:0);
-    // Opening a panel through an action (for example talking to a quest NPC)
-    // hands Square over to that panel. L1/R1 now scroll the open panel unless
-    // carrying. Menu-icon ownership is retained so Square toggles it.
-    // Not while carrying: the bar is the destination then, and taking the
-    // selection away because the spellbook opened is taking away the target.
+    // In the world the shoulders navigate menu icons. Keep the combat and
+    // drag bindings, and leave panel scrolling to the focused widget.
+    const bool worldMenus=!holding && (!top || (menuLane && !dpad)) &&
+        (menuLane || !targetGuid || nonCombatTarget);
+    const int actions=worldMenus?triggers:((top && !holding)?0:bumpers);
+    const int menus=worldMenus?bumpers:triggers;
     if(top && top->id!=navigationRoot_ && !actions && !menus && !holding &&
        padFocus_.lane==ui::LocalPadFocus::Lane::Actions)padFocus_.clear();
     bool consumed=false;
@@ -410,30 +548,33 @@ bool LocalFrameXml::navigateBars() {
             // by position says "R2 moves right" once, for the micro buttons
             // too, and keeps saying it if an addon rearranges the bar.
             std::vector<std::pair<float,uint32_t>> row;
-            for(const char* name:{"CharacterMicroButton","SpellbookMicroButton","TalentMicroButton",
-                "AchievementMicroButton","QuestLogMicroButton","SocialsMicroButton","PVPMicroButton",
-                "LFDMicroButton","MainMenuMicroButton","HelpMicroButton","MainMenuBarBackpackButton",
-                "CharacterBag0Slot","CharacterBag1Slot","CharacterBag2Slot","CharacterBag3Slot"})
-                if(const auto* w=tree.findByName(name);visible(w))row.emplace_back(w->left,w->id);
+            for(const auto name:ui::kPadMenuLaneButtons)   // 4.1896 ui/pad_lanes.hpp
+                if(const auto* w=tree.findByName(std::string(name));visible(w))row.emplace_back(w->left,w->id);
             std::stable_sort(row.begin(),row.end(),
                 [](const auto& a,const auto& b){return a.first<b.first;});
             for(const auto& entry:row)ids.push_back(entry.second);
         }else{
-            for(const char* prefix:{"ActionButton","MultiBarBottomLeftButton","MultiBarBottomRightButton",
-                "MultiBarRightButton","MultiBarLeftButton"})for(int i=1;i<=12;++i){
+            for(const auto prefix:ui::kPadActionLanePrefixes)for(int i=1;i<=12;++i){   // 4.1896 ui/pad_lanes.hpp
                 const auto name=std::string(prefix)+std::to_string(i);
                 if(const auto* w=tree.findByName(name);visible(w))ids.push_back(w->id);
             }
         }
         if(!ids.empty())padFocus_.select(menus?ui::LocalPadFocus::Lane::Menus:ui::LocalPadFocus::Lane::Actions,
             ui::LocalPadFocus::step(ids,padFocus_.widget,menus?menus:actions));
-        if(actions){ui::noteInterfaceConsumedKey(ImGuiKey_GamepadL1);ui::noteInterfaceConsumedKey(ImGuiKey_GamepadR1);}
-        if(menus){ui::noteInterfaceConsumedKey(ImGuiKey_GamepadL2);ui::noteInterfaceConsumedKey(ImGuiKey_GamepadR2);}
+        if(bumpers){ui::noteInterfaceConsumedKey(ImGuiKey_GamepadL1);ui::noteInterfaceConsumedKey(ImGuiKey_GamepadR1);}
+        if(triggers){ui::noteInterfaceConsumedKey(ImGuiKey_GamepadL2);ui::noteInterfaceConsumedKey(ImGuiKey_GamepadR2);}
         consumed=true;
     }
     const auto* selected=tree.get(padFocus_.widget);
     if(!visible(selected)){padFocus_.clear();return consumed;}
     drawPadFocus(*selected,tree,tree.uiScale(),io.DisplaySize.y);
+    if(menuLane && padFocus_.lane==ui::LocalPadFocus::Lane::Menus && !menus && !actions &&
+       (pad.pressed&ORBIS_PAD_BUTTON_CROSS) && !(pad.buttons&ORBIS_PAD_BUTTON_TRIANGLE)) {
+        padCrossHandled_=true;
+        ui::noteInterfaceConsumedKey(ImGuiKey_GamepadFaceDown);
+        activatePadControl(selected->id);
+        return true;
+    }
     if((pad.pressed&ORBIS_PAD_BUTTON_CROSS) && !(pad.pressed&ORBIS_PAD_BUTTON_TRIANGLE) &&
        padFocus_.lane==ui::LocalPadFocus::Lane::Actions && !actions && !menus){
         // Cross is pick up / put down on the bars as it is inside a panel.
@@ -485,14 +626,34 @@ bool LocalFrameXml::navigate() {
     // Unconditionally, and before any early return: a press spent on a pickup
     // stays claimed only for as long as the button is held, and the frame that
     // released it may well be one where nothing is focused at all.
-    if(!ImGui::IsKeyDown(ImGuiKey_GamepadFaceDown))padCrossHandled_=false;
+#ifdef WOWEE_PS4
+    const auto& physical = platform::ps4::padState();
+    const bool heldCross = physical.connected ? (physical.buttons & ORBIS_PAD_BUTTON_CROSS) != 0 :
+        ImGui::IsKeyDown(ImGuiKey_GamepadFaceDown);
+    const bool newCross = physical.connected ? (physical.pressed & ORBIS_PAD_BUTTON_CROSS) != 0 :
+        ImGui::IsKeyPressed(ImGuiKey_GamepadFaceDown,false);
+    const bool backPressed = physical.connected ? (physical.pressed & ORBIS_PAD_BUTTON_CIRCLE) != 0 :
+        ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight,false) || ImGui::IsKeyPressed(ImGuiKey_Escape,false);
+#else
+    const bool heldCross=ImGui::IsKeyDown(ImGuiKey_GamepadFaceDown);
+    const bool newCross=ImGui::IsKeyPressed(ImGuiKey_GamepadFaceDown,false);
+    const bool backPressed=ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight,false) || ImGui::IsKeyPressed(ImGuiKey_Escape,false);
+#endif
+    if (!heldCross || newCross) padCrossHandled_=false;
+    // ConsolePort's own interface cursor walks the panels (its CP_L_* keys).
+    if(consolePortActive_){
+#ifdef WOWEE_PS4
+        platform::ps4::setInputMenuNavigation(platform::ps4::MenuOwner::FrameXml,false);
+#endif
+        return false;
+    }
     auto* root=ready()?panel(engine_->widgets()):nullptr;
 #ifdef WOWEE_PS4
     platform::ps4::setInputMenuNavigation(platform::ps4::MenuOwner::FrameXml,root!=nullptr);
 #endif
     if(!root){focus_=0;navigationRoot_=0;return false;}
 #ifdef WOWEE_PS4
-    if(platform::ps4::keyboardCapturesInput() || platform::ps4::inputTextFocus())return false;
+    if(platform::ps4::keyboardCapturesInput() || (platform::ps4::inputTextFocus() && !backPressed))return false;
 #endif
     const auto rootId=root->id;
     // Read before anything can run Lua: the tree owns a vector and a callback
@@ -502,13 +663,21 @@ bool LocalFrameXml::navigate() {
     const bool modalRoot=ui::padModalPanel(root->name);
     const bool rootChanged=navigationRoot_!=rootId;
     navigationRoot_=rootId;
-    if(modalRoot)padFocus_.clear();
+    if(modalRoot || root->name=="LootFrame")padFocus_.clear();
     auto& tree=engine_->widgets();const auto& io=ImGui::GetIO();
     if(rootChanged){
         focus_=0;
+        if (root->name.starts_with("ContainerFrame")) {
+            for (const auto* part : tree.drawOrder()) {
+                if (!part || (part->text!="Cancel" && part->text!="CANCEL")) continue;
+                const auto* owner=tree.get(part->parent);
+                LOG_INFO("[PAD_UI] bag overlay control=",owner?owner->name:part->name,
+                         " pos=",part->left,",",part->bottom);
+            }
+        }
         // A press opening a dialog belongs to the preceding screen. Keep it
         // consumed through release so holding Cross cannot accept the quest.
-        if(ImGui::IsKeyDown(ImGuiKey_GamepadFaceDown))padCrossHandled_=true;
+        if(heldCross)padCrossHandled_=true;
         engine_->dispatchMouse(-1,-1,io.DisplaySize.y,{false,false,false});
         if(!ready())return true;
     }
@@ -531,6 +700,20 @@ bool LocalFrameXml::navigate() {
         return w && active && ui::padPanelAllows(tree,*active,*w,
             holding && padPickupTargetForName(w->name).kind==PadPickupTarget::Kind::Action) && controlPoint(w).has_value();
     };
+    // one dump per panel per session of the live tree's eligible controls, for the pad walk test
+    // (ui/framexml_pad_tree_dump.hpp); only when WOWEE_PAD_TREE_DUMP_DIR names a directory.
+    if(rootChanged){
+        static const char* dumpDir=std::getenv("WOWEE_PAD_TREE_DUMP_DIR");
+        static std::set<std::string> dumped;
+        if(const auto* r=tree.get(rootId);dumpDir && *dumpDir && r && !r->name.empty() && dumped.insert(r->name).second){
+            const std::string path=std::string(dumpDir)+"/"+r->name+".padtree";
+            if(FILE* f=std::fopen(path.c_str(),"wb")){
+                const std::string text=ui::padDumpPanel(tree,rootId,eligible);
+                std::fwrite(text.data(),1,text.size(),f);std::fclose(f);
+                LOG_INFO("[PAD_UI] dumped ",r->name," to ",path);
+            }
+        }
+    }
     const ui::Widget* focused=tree.get(focus_);
     if(!eligible(focused)){
         // Buttons are containers whose child textures draw. drawOrder omits
@@ -552,19 +735,11 @@ bool LocalFrameXml::navigate() {
         if (!ready()) return true;
         focused=tree.get(sliderId);if (!eligible(focused)) focused=nullptr;dx=0;
     }
-    if(focused && (dx || dy)){
-        const float x=focused->left+focused->rectW*.5f,y=focused->bottom+focused->rectH*.5f;
-        const ui::Widget* best=nullptr;float score=std::numeric_limits<float>::max();
-        for(uint32_t id=1;id<tree.size();++id)if(const auto* w=tree.get(id);w!=focused && eligible(w)){
-            const float vx=w->left+w->rectW*.5f-x,vy=w->bottom+w->rectH*.5f-y;
-            const float along=vx*dx+vy*dy,across=std::abs(vx*dy-vy*dx);
-            if(along>1 && along+across*3<score){score=along+across*3;best=w;}
-        }
-        if(best)focused=best;
-    }
+    // the step is ui::padDirectionalStep (shared with tools/tests/framexml_pad_focus_walk_test.cpp).
+    if(focused && (dx || dy))focused=ui::padDirectionalStep(tree,focused,dx,dy,eligible);
     focus_=focused?focused->id:0;
-    if(ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight,false) ||
-            ImGui::IsKeyPressed(ImGuiKey_Escape,false)){
+    if(backPressed){
+        padFocus_.clear();
         ui::noteInterfaceConsumedKey(ImGuiKey_GamepadFaceRight);
         ui::noteInterfaceConsumedKey(ImGuiKey_Escape);
         // Only dismiss the active panel. Closing every bag and quest window
@@ -578,20 +753,9 @@ bool LocalFrameXml::navigate() {
         if (!ready()) return true;
         engine_->releaseMouseHover();
         if (ready() && !name.empty()) {
-            if (name.starts_with("StaticPopup")) {
-                // Match StaticPopup_EscapePressed's cancellation contract for
-                // this topmost popup only: Hide alone skips OnCancel, and some
-                // authored dialogs explicitly forbid cancellation via Escape.
-                engine_->executeString("local f=_G[\""+name+"\"]; if f and f.hideOnEscape then "
-                    "local info=StaticPopupDialogs and StaticPopupDialogs[f.which]; "
-                    "if info then if info.OnCancel and not info.noCancelOnEscape then "
-                    "info.OnCancel(f,f.data,\"clicked\") end; f:Hide(); "
-                    "elseif StaticPopupSpecial_Hide then StaticPopupSpecial_Hide(f) end end");
-            } else if (name.starts_with("DropDownList")) {
-                engine_->executeString("CloseDropDownMenus()");
-            } else {
-                engine_->executeString("local f=_G[\""+name+"\"]; if f then if HideUIPanel then HideUIPanel(f) else f:Hide() end end");
-            }
+            if (!engine_->executeString(panelBackScript(name)))
+                LOG_WARNING("[PAD_UI] Back failed panel=",name," ",engine_->lastError());
+            else LOG_INFO("[PAD_UI] Back panel=",name);
         }
         return true;
     }
@@ -613,7 +777,7 @@ bool LocalFrameXml::navigate() {
     // there, and puts a spell on a bar. Holding a left mouse button at the
     // control instead produced a drag nobody asked for and cancelled the
     // ordinary click, which is why the contract is explicit here.
-    if(focused && !rootChanged && ImGui::IsKeyPressed(ImGuiKey_GamepadFaceDown,false) &&
+    if(focused && !rootChanged && newCross && !padCrossHandled_ &&
        !ui::interfaceConsumedKey(ImGuiKey_GamepadFaceDown)){
         const auto target=padPickupTargetForName(focused->name);
         // Whether this control would take what is being carried: a bag item
@@ -680,8 +844,25 @@ bool LocalFrameXml::navigate() {
     // The press this frame may already have been spent on a pickup, in which
     // case the button must not also be held down here: a synthetic press at the
     // same control is exactly the accidental drag the contract above replaces.
+#ifdef WOWEE_PS4
+    if (physical.connected) {
+        if (!rootChanged && !padCrossHandled_ && newCross &&
+            !ui::interfaceConsumedKey(ImGuiKey_GamepadFaceDown)) {
+            padCrossHandled_=true;
+            ui::noteInterfaceConsumedKey(ImGuiKey_GamepadFaceDown);
+            engine_->dispatchMouse(centreX,centreY,io.DisplaySize.y,{false,false,false});
+            if (ready()) engine_->dispatchMouse(centreX,centreY,io.DisplaySize.y,{true,false,false});
+            if (ready()) engine_->dispatchMouse(centreX,centreY,io.DisplaySize.y,{false,false,false});
+            return true;
+        }
+        // The mapped ImGui press can arrive a frame after the physical press.
+        // Never turn it into a second click in the newly opened window.
+        if (rootChanged || heldCross || padCrossHandled_ || ImGui::IsKeyDown(ImGuiKey_GamepadFaceDown) ||
+            ImGui::IsKeyReleased(ImGuiKey_GamepadFaceDown)) return true;
+    }
+#endif
     const bool crossReleased=ImGui::IsKeyReleased(ImGuiKey_GamepadFaceDown);
-    const bool crossDown=!padCrossHandled_ && ImGui::IsKeyDown(ImGuiKey_GamepadFaceDown);
+    const bool crossDown=!padCrossHandled_ && heldCross;
     if(!rootChanged && (crossDown || crossReleased || dx || dy)) {
         engine_->dispatchMouse(centreX,centreY,io.DisplaySize.y,
             {crossDown,false,false});return true;

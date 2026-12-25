@@ -2,6 +2,8 @@
 #include "game/local_bots.hpp"
 #include "game/local_spell_import.hpp"
 #include "game/local_talents.hpp"
+#include <chrono>
+#include <random>
 #define private public
 #include "game/local_realm.hpp"
 #undef private
@@ -40,8 +42,12 @@ int main(){
  for(const auto& m:sites){city.x=m.x;city.y=m.y;city.z=m.z;assert(nearbyLocalMailbox(live.content(),city,m.guid));break;}
  std::cout<<"PASS shipped catalog mailbox lookup: Stormwind streamed inn spawns resolve to reachable local objects\n";
  auto c=rewardContent();c->quests.clear();LocalNpcDefinition inn;inn.id=51;inn.name="Inn";inn.npcFlags=kLocalNpcFlagInnkeeper;c->npcs.push_back(inn);c->spawns.push_back({1,51,0,0,0,0,0});
- auto p=rewardPlayer(1);p.level=80;p.quests.clear();const auto* m=nearbyLocalMailbox(*c,p);assert(m && m->x==3);auto mailbox=*m;
- p.x=8;assert(nearbyLocalMailbox(*c,p,mailbox.guid));p.x=8.01f;assert(!nearbyLocalMailbox(*c,p,mailbox.guid));p.x=0;p.instanceId=1;assert(!nearbyLocalMailbox(*c,p));p.instanceId=0;p.dead=true;assert(!nearbyLocalMailbox(*c,p));p.dead=false;
+ // No mailbox is synthesized at an innkeeper (local_services.cpp): the object is
+ // the authored Stormwind auction house site, whatever NPCs stand near it.
+ auto p=rewardPlayer(1);p.level=80;p.quests.clear();p.mapId=0;p.x=-8815.17f;p.y=652.927f;p.z=94.8966f;
+ const auto* m=nearbyLocalMailbox(*c,p);assert(m && m->guid==(0x0A1D000000000000ULL|100156ULL));auto mailbox=*m;
+ p.x=mailbox.x+4.99f;assert(nearbyLocalMailbox(*c,p,mailbox.guid));p.x=mailbox.x+5.02f;assert(!nearbyLocalMailbox(*c,p,mailbox.guid));p.x=mailbox.x;p.instanceId=1;assert(!nearbyLocalMailbox(*c,p));p.instanceId=0;p.dead=true;assert(!nearbyLocalMailbox(*c,p));p.dead=false;
+ // The character stays at the mailbox: the peers below collect mail there.
  std::cout<<"PASS mailbox: deterministic object identity, five-yard 3D range, wrong instance and death rejection\n";
  for(uint8_t rank=1;rank<=5;++rank){LocalSpellDefinition s;s.id=100+rank;s.name="Health talent";s.talentId=10;s.talentTab=1;s.talentRank=rank;s.passive=true;s.passiveHealth=rank*10;s.allowableClasses=1;c->spells.push_back(s);}
  LocalSpellDefinition active;active.id=201;active.name="Active talent";active.talentId=20;active.talentTab=1;active.talentRank=1;active.talentRow=1;active.talentPrerequisites[0]=10;active.talentPrerequisiteRanks[0]=4;active.allowableClasses=1;active.damage=20;active.range=30;c->spells.push_back(active);
@@ -53,15 +59,19 @@ int main(){
  const auto baseHealth=localResourcePools(p,*c).health;const auto talentBudget=localTalentPointsAvailable(p);
  assert(!run(LocalAction::LearnTalent,20));p.level=9;assert(!run(LocalAction::LearnTalent,10));p.level=80;p.classId=2;assert(!run(LocalAction::LearnTalent,10));p.classId=1;p.attackTarget=1;assert(!run(LocalAction::LearnTalent,10));p.attackTarget=0;
  assert(!run(LocalAction::LearnTalent,10,2));for(uint32_t rank=0;rank<5;++rank)assert(run(LocalAction::LearnTalent,10,rank));assert(p.maxHealth==baseHealth+50 && localTalentPointsAvailable(p)==talentBudget-5);assert(!run(LocalAction::LearnTalent,10,4));
- assert(run(LocalAction::LearnTalent,20) && std::find(p.knownSpells.begin(),p.knownSpells.end(),201)!=p.knownSpells.end());assert(run(LocalAction::ResetTalents));assert(p.talents.empty() && p.maxHealth==baseHealth && p.knownSpells==std::vector<uint32_t>{1});
+ assert(run(LocalAction::LearnTalent,20) && std::find(p.knownSpells.begin(),p.knownSpells.end(),201)!=p.knownSpells.end());// 4.1008 Player::resetTalents charges GetNextResetTalentsCost (1 gold the first time): the character carries exactly it.
+ p.money=localNextResetTalentsCost(p,uint32_t(std::time(nullptr)));assert(p.money==10000);
+ assert(run(LocalAction::ResetTalents));assert(p.talents.empty() && p.maxHealth==baseHealth && p.knownSpells==std::vector<uint32_t>{1} && p.money==0);
  std::cout<<"PASS talent authority: level/class/combat, exact next rank, tiers/prerequisites, derived health, active spell grant, duplicate rejection and complete reset\n";
  char temp[]="/tmp/wowps-0186-XXXXXX";auto* dir=mkdtemp(temp);assert(dir);LocalRealm host,guest;auto& h=*host.impl_;auto& g=*guest.impl_;h.state=LocalRealmState::Hosting;g.state=LocalRealmState::Connected;h.realmId=g.realmId=123;h.directory=dir;h.self=p;g.self=p;g.self.guid=2;h.gameplay.useContent(c);g.gameplay.useContent(c);h.saved={{{1,11},h.self},{{2,22},g.self}};h.refreshPlayers();g.players=h.players;
  assert(h.openSocket(0) && g.openSocket(0));g.host=loopback(h.port);g.session=987;LocalRealm::Impl::Peer peer;peer.guid=2;peer.identity={2,22};peer.address=loopback(g.port);peer.session=g.session;peer.loading=false;h.peers.push_back(peer);auto& member=h.saved[1].player;
- auto receive=[&]{for(;;){std::array<uint8_t,MaxPacket+1> bytes{};auto n=::recvfrom(g.socket,reinterpret_cast<char*>(bytes.data()),bytes.size(),net::datagramFlags(),nullptr,nullptr);if(n<0){assert(net::isWouldBlock(net::lastError()));break;}Reader r(bytes.data(),n);assert(r.u32()==WireMagic && r.u8()==Version);auto type=Message(r.u8());assert(r.u16()==n);auto seq=r.u32();auto token=r.u64();g.handleClient(type,r,g.host,token,seq);}};
+ auto receive=[&]{for(;;){std::array<uint8_t,MaxPacket+1> bytes{};auto n=::recvfrom(g.socket,reinterpret_cast<char*>(bytes.data()),bytes.size(),net::datagramFlags(),nullptr,nullptr);if(n<0){assert(net::isWouldBlock(net::lastError()));break;}Reader r(bytes.data(),n);assert(r.u32()==WireMagic && r.u8()==WireByte);auto type=Message(r.u8());assert(r.u16()==n);auto seq=r.u32();auto token=r.u64();g.handleClient(type,r,g.host,token,seq);}};
  auto settle=[&]{guest.update(.21f);h.receive();h.history(h.peers[0]);receive();assert(g.pendingCommands.empty());};const auto good=h.directory;
  h.directory+="/missing";assert(guest.learnTalent(10,0));settle();assert(member.talents.empty());h.directory=good;assert(guest.learnTalent(10,0));settle();assert(member.talents==g.self.talents && member.talents.size()==1);
  Writer replay;replay.u32(h.peers[0].lastCommand);replay.u8(uint8_t(LocalAction::LearnTalent));replay.u64(0);replay.u32(10);replay.u32(1);replay.u32(0);replay.u32(0);replay.u64(0);g.send(Message::Command,g.session,replay,g.host);h.receive();receive();assert(member.talents[0].second==1);
  LocalRealm::Impl loaded;loaded.gameplay.useContent(c);assert(loaded.parseSave(good+"/realm.wprs") && loaded.findSaved(2)->player.talents==member.talents);
+ // 4.1008 the reset is paid (the character reset once above, so the next costs 5 gold): host and guest copies carry it.
+ member.money=g.self.money=localNextResetTalentsCost(member,uint32_t(std::time(nullptr)));
  h.directory+="/missing";assert(guest.resetTalents());settle();assert(member.talents.size()==1);h.directory=good;assert(guest.resetTalents());settle();assert(member.talents.empty() && g.self.talents.empty());
  std::cout<<"PASS UDP/save17 talents: failed-save rollback, confirmed owner state, altered duplicate ignored, production reload and reset rollback\n";
  LocalMail mail;mail.recipient=2;mail.system=true;mail.senderName="Auction House";mail.subject="Won";mail.items[0]={117,2};assert(h.mailbox.append(mail));assert(h.mailReach(member,mailbox.guid));g.gameplay.useContent(c);

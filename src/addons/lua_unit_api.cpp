@@ -1,5 +1,6 @@
 // lua_unit_api.cpp - Unit query, stats, party/raid, and player state Lua API bindings.
 // Extracted from lua_engine.cpp as part of §5.1 (Tame LuaEngine).
+#include "game/raid_roster.hpp"
 #include "game/shapeshift_forms.hpp"
 #include "game/bg_score_defs.hpp"
 #include "addons/lua_api_helpers.hpp"
@@ -7,6 +8,10 @@
 #include "game/local_melee.hpp"
 #include "game/local_forms.hpp"
 #include "game/local_threat_view.hpp"
+#include "game/local_pvp_presentation.hpp"
+#include <cmath>
+#include <limits>
+#include <string_view>
 
 namespace wowee::addons {
 
@@ -119,7 +124,8 @@ static int lua_UnitHealthMax(lua_State* L) {
 /// this is a matter of reading the one asked for.
 static int lua_UnitPower(lua_State* L) {
     const char* uid = luaL_optstring(L, 1, "player");
-    if(const auto v=vehicleUnit(L,uid);v.hull){lua_pushnumber(L,!lua_isnumber(L,2) || lua_tonumber(L,2)==3?v.hull->vehiclePower:0);return 1;}
+    if(const auto v=vehicleUnit(L,uid);v.hull){const int pt=v.kit&&v.kit->powerType==game::LocalVehiclePowerType::Mana?0:3; // 4.1505 a mana hull
+        lua_pushnumber(L,!lua_isnumber(L,2) || lua_tonumber(L,2)==pt?v.hull->vehiclePower:0);return 1;}
     const bool byType = lua_isnumber(L, 2);
     const uint8_t want = byType ? static_cast<uint8_t>(lua_tonumber(L, 2)) : 0;
     auto* unit = resolveUnit(L, uid);
@@ -144,7 +150,8 @@ static int lua_UnitPower(lua_State* L) {
 /// before showing itself.
 static int lua_UnitPowerMax(lua_State* L) {
     const char* uid = luaL_optstring(L, 1, "player");
-    if(const auto v=vehicleUnit(L,uid);v.hull){lua_pushnumber(L,v.kit && (!lua_isnumber(L,2) || lua_tonumber(L,2)==3)?v.kit->maxPower:0);return 1;}
+    if(const auto v=vehicleUnit(L,uid);v.hull){const int pt=v.kit&&v.kit->powerType==game::LocalVehiclePowerType::Mana?0:3; // 4.1505
+        lua_pushnumber(L,v.kit && (!lua_isnumber(L,2) || lua_tonumber(L,2)==pt)?v.kit->maxPower:0);return 1;}
     const bool byType = lua_isnumber(L, 2);
     const uint8_t want = byType ? static_cast<uint8_t>(lua_tonumber(L, 2)) : 0;
     auto* unit = resolveUnit(L, uid);
@@ -460,10 +467,19 @@ bool threatStandingFor(game::GameHandler* gh, uint64_t unitGuid, uint64_t mobGui
 
 static game::LocalNpcThreatView localStanding(game::GameHandler* gh,uint64_t unit,uint64_t mob) {
     const auto* realm=gh->localServiceRealm();const auto* player=realm?realm->localPlayer():nullptr;
-    if(!player||unit!=player->guid)return {};
+    if(!player||!unit)return {};
     if(!mob)mob=gh->getTargetGuid();
-    for(const auto& npc:realm->npcs())if(npc.guid==mob)return game::localThreatView(npc,*player);
-    return {};
+    const game::LocalRealmNpc* creature=nullptr;
+    for(const auto& npc:realm->npcs())if(npc.guid==mob)creature=&npc;
+    if(!creature)return {};
+    if(unit==player->guid)return game::localThreatView(*creature,*player);
+    // P20 LAN268 a party member's, a pet's or another unit's standing from the creature's threat list (ThreatLists).
+    const auto* list=realm->threatList(mob);if(!list)return {};
+    bool melee=false;
+    const auto near=[&](float x,float y,float z){const double dx=double(creature->x)-x,dy=double(creature->y)-y,dz=double(creature->z)-z;return dx*dx+dy*dy+dz*dz<=4.5*4.5;};
+    for(const auto& p:realm->players())if(p.guid==unit)melee=near(p.x,p.y,p.z);
+    for(const auto& n:realm->npcs())if(n.guid==unit)melee=near(n.x,n.y,n.z);
+    return game::localThreatViewFromList(*list,unit,melee);
 }
 
 // UnitThreatSituation(unit, mobUnit) → 0=not tanking, 1=not tanking but threat, 2=insecurely tanking, 3=securely tanking
@@ -723,6 +739,36 @@ static int lua_UnitGroupRolesAssigned(lua_State* L) {
     return pushRoles(false, false, false);
 }
 
+// Pair-aware local PvP presentation. Unknown/crossworld humans never acquire
+// hostility from race or the second argument's player-relative Unit flag.
+static game::LocalPvpRelation unitPairRelation(lua_State* L) {
+    using R=game::LocalPvpRelation;
+    auto* gh=getGameHandler(L);if(!gh)return R::Invalid;
+    const char* first=luaL_checkstring(L,1);const char* second=luaL_checkstring(L,2);
+    std::string a(first),b(second);toLowerInPlace(a);toLowerInPlace(b);
+    const auto left=resolveUnitGuid(gh,a),right=resolveUnitGuid(gh,b);
+    auto* ua=resolveUnit(L,first);auto* ub=resolveUnit(L,second);
+    if(!left||!right||!ua||!ub)return R::Invalid;
+    if(auto* realm=gh->localServiceRealm();realm&&realm->localPlayer()&&
+       ua->getType()==game::ObjectType::PLAYER&&ub->getType()==game::ObjectType::PLAYER) {
+        const auto& owner=*realm->localPlayer();
+        const auto find=[&](uint64_t id)->const game::LocalRealmPlayer* {
+            if(id==owner.guid)return &owner;
+            for(const auto& player:realm->players())if(player.guid==id)return &player;
+            return nullptr;
+        };
+        const auto* p=find(left);const auto* q=find(right);if(!p||!q)return R::Invalid;
+        if(const auto& duel=realm->duelView();duel.state==3&&duel.side(left)>=0&&duel.side(right)>=0)return R::Enemy; // 4.850
+        const auto relation=game::localPvpViewPairRelation(owner,*p,*q,realm->battlegroundView());
+        if(relation!=R::Unrelated)return relation;
+    }
+    if(left==right)return R::Ally;
+    if(left==gh->getPlayerGuid())return ub->isHostile()?R::Enemy:R::Ally;
+    if(right==gh->getPlayerGuid())return ua->isHostile()?R::Enemy:R::Ally;
+    // Ordinary friendly party units cooperate. Two non-owner hostile units
+    // have no known pair reaction; do not invent one from a single Unit flag.
+    return !ua->isHostile()&&!ub->isHostile()?R::Ally:R::Invalid;
+}
 // UnitCanAttack(unit, otherUnit) → boolean
 static int lua_UnitCanAttack(lua_State* L) {
     auto* gh = getGameHandler(L);
@@ -735,13 +781,7 @@ static int lua_UnitCanAttack(lua_State* L) {
     uint64_t g1 = resolveUnitGuid(gh, u1);
     uint64_t g2 = resolveUnitGuid(gh, u2);
     if (g1 == 0 || g2 == 0 || g1 == g2) { return luaReturnFalse(L); }
-    // Check if unit2 is hostile to unit1
-    auto* unit2 = resolveUnit(L, uid2);
-    if (unit2 && unit2->isHostile()) {
-        lua_pushboolean(L, 1);
-    } else {
-        lua_pushboolean(L, 0);
-    }
+    lua_pushboolean(L,unitPairRelation(L)==game::LocalPvpRelation::Enemy);
     return 1;
 }
 
@@ -749,11 +789,12 @@ static int lua_UnitCanAttack(lua_State* L) {
 static int lua_UnitCanCooperate(lua_State* L) {
     auto* gh = getGameHandler(L);
     if (!gh) { return luaReturnFalse(L); }
-    (void)luaL_checkstring(L, 1); // unit1 (unused - cooperation is based on unit2's hostility)
-    const char* uid2 = luaL_checkstring(L, 2);
-    auto* unit2 = resolveUnit(L, uid2);
-    if (!unit2) { return luaReturnFalse(L); }
-    lua_pushboolean(L, !unit2->isHostile());
+    lua_pushboolean(L,unitPairRelation(L)==game::LocalPvpRelation::Ally);
+    return 1;
+}
+
+static int lua_UnitCanAssist(lua_State* L) {
+    lua_pushboolean(L,unitPairRelation(L)==game::LocalPvpRelation::Ally);
     return 1;
 }
 
@@ -987,7 +1028,8 @@ static int lua_UnitRace(lua_State* L) {
 
 static int lua_UnitPowerType(lua_State* L) {
     const char* uid = luaL_optstring(L, 1, "player");
-    if(const auto v=vehicleUnit(L,uid);v.hull){lua_pushnumber(L,3);lua_pushstring(L,"ENERGY");return 2;}
+    if(const auto v=vehicleUnit(L,uid);v.hull){const bool mana=v.kit&&v.kit->powerType==game::LocalVehiclePowerType::Mana; // 4.1505
+        lua_pushnumber(L,mana?0:3);lua_pushstring(L,mana?"MANA":"ENERGY");return 2;}
     auto* unit = resolveUnit(L, uid);
 
     if (unit) {
@@ -1956,8 +1998,10 @@ static int lua_UnitAffectingCombat(lua_State* L) {
 // on the spot - on a tab of the character frame, which is drawn by default.
 // Nothing here works out what a pet inherits, and zero is the honest figure
 // rather than a guess at a scaling rule.
+// PLAYER_PET_SPELL_POWER: the spell power the pet takes from its owner (AC Player::UpdateSpellDamageAndHealingBonus).
 static int lua_GetPetSpellBonusDamage(lua_State* L) {
-    lua_pushnumber(L, 0);
+    auto* gh = getGameHandler(L);
+    lua_pushnumber(L, gh ? gh->petSpellPower() : 0);
     return 1;
 }
 
@@ -2097,31 +2141,36 @@ static int lua_UnitInRaid(lua_State* L) {
 
 // GetRaidRosterInfo(index) → name, rank, subgroup, level, class, fileName, zone, online, isDead, role, isML
 static int lua_GetRaidRosterInfo(lua_State* L) {
+    // game::RaidRoster: rank from leader/assistant, MAINTANK / MAINASSIST from the member
+    // flags (AzerothCore Group.h), the class file name, the member's zone.
     auto* gh = getGameHandler(L);
-    int index = static_cast<int>(luaL_checknumber(L, 1));
-    if (!gh || index < 1) { return luaReturnNil(L); }
+    const int index = static_cast<int>(luaL_checknumber(L, 1));
+    if (!gh) return luaReturnNil(L);
     const auto& pd = gh->getPartyData();
-    if (index > static_cast<int>(pd.members.size())) { return luaReturnNil(L); }
-    const auto& m = pd.members[index - 1];
-    lua_pushstring(L, m.name.c_str());       // name
-    lua_pushnumber(L, m.guid == pd.leaderGuid ? 2 : (m.flags & 0x01 ? 1 : 0)); // rank (0=member, 1=assist, 2=leader)
-    lua_pushnumber(L, m.subGroup + 1);       // subgroup (1-indexed)
-    lua_pushnumber(L, m.level);              // level
-    // Class: resolve from entity if available
-    std::string className = "Unknown";
-    auto entity = gh->getEntityManager().getEntity(m.guid);
-    if (entity) {
-        uint32_t bytes0 = entity->getField(game::fieldIndex(game::UF::UNIT_FIELD_BYTES_0));
-        uint8_t classId = static_cast<uint8_t>((bytes0 >> 8) & 0xFF);
-        if (classId > 0 && classId < 12) className = kLuaClasses[classId];
+    game::RaidRoster roster(pd);
+    game::RaidRoster::Row r;
+    if (!roster.row(index, r)) return luaReturnNil(L);
+    const auto& m = pd.members[static_cast<size_t>(index) - 1];
+    uint8_t classId = 0;
+    if (auto entity = gh->getEntityManager().getEntity(m.guid))
+        classId = static_cast<uint8_t>((entity->getField(game::fieldIndex(game::UF::UNIT_FIELD_BYTES_0)) >> 8) & 0xFF);
+    lua_pushstring(L, r.name.c_str());
+    lua_pushnumber(L, r.rank);
+    lua_pushnumber(L, r.subgroup);
+    lua_pushnumber(L, r.level);
+    if (classId > 0 && classId < 12) {
+        lua_pushstring(L, kLuaClasses[classId]);
+        lua_pushstring(L, game::RaidRoster::classFile(classId));
+    } else {
+        lua_pushnil(L);
+        lua_pushnil(L);
     }
-    lua_pushstring(L, className.c_str());    // class (localized)
-    lua_pushstring(L, className.c_str());    // fileName
-    lua_pushstring(L, "");                   // zone
-    lua_pushboolean(L, m.isOnline);          // online
-    lua_pushboolean(L, m.curHealth == 0);    // isDead
-    lua_pushstring(L, "NONE");               // role
-    lua_pushboolean(L, pd.looterGuid == m.guid ? 1 : 0); // isML
+    const std::string zone = m.zoneId ? gh->getAreaName(m.zoneId) : std::string();
+    lua_pushstring(L, zone.c_str());
+    lua_pushboolean(L, r.online);
+    lua_pushboolean(L, r.dead);
+    if (r.role) lua_pushstring(L, r.role); else lua_pushnil(L);
+    lua_pushboolean(L, r.masterLooter);
     return 11;
 }
 
@@ -2383,15 +2432,9 @@ filteredBgScores(const game::BgScoreboardData& sb) {
     const std::string& column = battlefieldSortColumn();
     if (column.empty()) return rows;
 
-    // Only the columns this client has the numbers for. "class" is not one of
-    // them - the scoreboard packet carries no class.
-    //
-    // Damage and healing were excluded here for the same reason, back when the
-    // parser skipped their eight bytes and every row read zero; sorting by
-    // them would have rearranged nothing while looking like it worked. The
-    // parser reads them now and GetBattlefieldScore hands them to the frame,
-    // so the two columns show real numbers - and were the only two whose
-    // header did nothing when clicked.
+    // Native Arena rows now have historical class metadata. Sort by the same
+    // displayed class label as GetBattlefieldScore; legacy unknown classes
+    // remain equal/unknown and preserve their stable packet order.
     auto key = [&column](const game::BgPlayerScore* p) -> double {
         if (column == "kills")   return p->killingBlows;
         if (column == "deaths")  return p->deaths;
@@ -2403,11 +2446,17 @@ filteredBgScores(const game::BgScoreboardData& sb) {
         return 0.0;
     };
     const bool byName = (column == "name");
+    const bool byClass = (column == "class");
     const bool descending = battlefieldSortDescending();
     std::stable_sort(rows.begin(), rows.end(),
                      [&](const game::BgPlayerScore* a, const game::BgPlayerScore* b) {
                          if (byName) {
                              return descending ? a->name > b->name : a->name < b->name;
+                         }
+                         if (byClass) {
+                             const std::string_view left=luaClassToken(a->classId)?kLuaClasses[a->classId]:"";
+                             const std::string_view right=luaClassToken(b->classId)?kLuaClasses[b->classId]:"";
+                             return descending ? left > right : left < right;
                          }
                          return descending ? key(a) > key(b) : key(a) < key(b);
                      });
@@ -2489,7 +2538,7 @@ void registerUnitLuaAPI(lua_State* L) {
                 for(const auto& n:realm->npcs())if(n.guid==self->vehicleGuid){vehicle=&n;break;}
             if(!vehicle || seat<0 || seat>=vehicle->vehicleSeatCount){for(int i=0;i<5;++i)lua_pushnil(L);return 5;}
             bool gunner=false;
-            if(const auto* kit=realm->content().vehicleKit(vehicle->vehicleId))
+            if(const auto* kit=realm->content().vehicleKitFor(vehicle->vehicleId,localVehicleBarEntry(*vehicle)))
                 for(const auto& a:kit->abilities)if(a.spellId && (a.seatMask&(1u<<seat)))gunner=true;
             lua_pushstring(L,seat==vehicle->vehicleControllerSeat?"Root":gunner?"Child":"None");
             const game::LocalRealmPlayer* occupant=nullptr;
@@ -2671,11 +2720,7 @@ void registerUnitLuaAPI(lua_State* L) {
         }},
                 // Whether the first unit may help the second - true between
                 // anything not hostile to each other.
-                {"UnitCanAssist", [](lua_State* L) -> int {
-            auto* other = resolveUnit(L, luaL_optstring(L, 2, "target"));
-            lua_pushboolean(L, (other && !other->isHostile()) ? 1 : 0);
-            return 1;
-        }},
+                {"UnitCanAssist", lua_UnitCanAssist},
                 {"GetPVPRankInfo", [](lua_State* L) -> int {
             const int rank = static_cast<int>(luaL_optnumber(L, 1, 0));
             lua_pushstring(L, "");          // rank name
@@ -2685,12 +2730,16 @@ void registerUnitLuaAPI(lua_State* L) {
                 // Honour and arena totals, in the shapes their panels expect.
                 // Zeroes rather than nothing: every one of these is read
                 // straight into arithmetic or a format string.
+                // the lifetime honourable kills, dishonourable kills (none in 3.3.5) and the highest rank;
+                // the session's kills and honour (today's kills, the honour points held).
                 {"GetPVPLifetimeStats", [](lua_State* L) -> int {
-            lua_pushnumber(L, 0); lua_pushnumber(L, 0); lua_pushnumber(L, 0);
+            auto* gh = getGameHandler(L);
+            lua_pushnumber(L, gh ? gh->getLifetimeHonorableKills() : 0); lua_pushnumber(L, 0); lua_pushnumber(L, 0);
             return 3;
         }},
                 {"GetPVPSessionStats", [](lua_State* L) -> int {
-            lua_pushnumber(L, 0); lua_pushnumber(L, 0);
+            auto* gh = getGameHandler(L);
+            lua_pushnumber(L, gh ? gh->getTodayHonorableKills() : 0); lua_pushnumber(L, 0);
             return 2;
         }},
                 {"GetPVPYesterdayStats", [](lua_State* L) -> int {
@@ -2800,7 +2849,11 @@ void registerUnitLuaAPI(lua_State* L) {
                 // own and would otherwise show everyone under either tab.
                 {"SetBattlefieldScoreFaction", [](lua_State* L) -> int {
             if (lua_isnoneornil(L, 1)) battlefieldScoreFaction() = -1;
-            else battlefieldScoreFaction() = static_cast<int>(lua_tonumber(L, 1));
+            else {
+                const double faction=lua_tonumber(L,1);
+                if(std::isfinite(faction)&&(faction==-1||faction==0||faction==1))
+                    battlefieldScoreFaction()=static_cast<int>(faction);
+            }
             return 0;
         }},
                 // SortBattlefieldScoreData(column) - order the rows.
@@ -2831,7 +2884,9 @@ void registerUnitLuaAPI(lua_State* L) {
                 {"GetBattlefieldScore", [](lua_State* L) -> int {
             // GetBattlefieldScore(index) → name, killingBlows, honorableKills, deaths, honorGained, faction, rank, race, class, classToken, damageDone, healingDone
             auto* gh = getGameHandler(L);
-            int index = static_cast<int>(luaL_checknumber(L, 1));
+            const double indexValue=luaL_checknumber(L,1);
+            if(!std::isfinite(indexValue)||indexValue<1||indexValue>std::numeric_limits<int>::max()||std::floor(indexValue)!=indexValue)return luaReturnNil(L);
+            const int index=static_cast<int>(indexValue);
             const auto* sb = gh ? gh->getBgScoreboard() : nullptr;
             if (!sb) return luaReturnNil(L);
             const auto rows = filteredBgScores(*sb);
@@ -2846,8 +2901,9 @@ void registerUnitLuaAPI(lua_State* L) {
             lua_pushnumber(L, p.bonusHonor);        // honorGained
             lua_pushnumber(L, p.team);              // faction (0=Horde,1=Alliance)
             lua_pushnumber(L, 0);                   // rank
-            lua_pushstring(L, "");                  // race
-            lua_pushstring(L, "");                  // class
+            lua_pushstring(L,p.raceId>0&&p.raceId<12?kLuaRaces[p.raceId]:""); // native historical race; external unknown
+            const char* classToken=luaClassToken(p.classId);
+            lua_pushstring(L,classToken?kLuaClasses[p.classId]:"");
             // Nil, not a class. The packet carries none - AppendToPacket sends
             // a guid and six numbers - and the scoreboard asks for exactly
             // this case: `if (classToken) then ... else buttonClass:Hide()`.
@@ -2855,7 +2911,7 @@ void registerUnitLuaAPI(lua_State* L) {
             // safer default than nil but a wrong one that looks like data: it
             // drew a warrior's icon beside all forty players in the
             // battleground, every one of them.
-            lua_pushnil(L);                         // classToken
+            if(classToken)lua_pushstring(L,classToken);else lua_pushnil(L);
             lua_pushnumber(L, p.damageDone);        // damageDone
             lua_pushnumber(L, p.healingDone);       // healingDone
             return 12;
@@ -2887,7 +2943,9 @@ void registerUnitLuaAPI(lua_State* L) {
                 // has no artwork per column, and "" is how the frame is told so.
                 {"GetBattlefieldStatInfo", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
-            const int index = static_cast<int>(luaL_checknumber(L, 1));
+            const double indexValue=luaL_checknumber(L,1);
+            if(!std::isfinite(indexValue)||indexValue<1||indexValue>std::numeric_limits<int>::max()||std::floor(indexValue)!=indexValue)return luaReturnNil(L);
+            const int index=static_cast<int>(indexValue);
             const auto* sb = gh ? gh->getBgScoreboard() : nullptr;
             if (!sb || index < 1) return luaReturnNil(L);
             // The label is this client's to supply. BuildObjectivesBlock
@@ -2913,12 +2971,16 @@ void registerUnitLuaAPI(lua_State* L) {
                 // after it asks, so nil is not "no value" there, it is an error.
                 {"GetBattlefieldStatData", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
-            const int playerIndex = static_cast<int>(luaL_checknumber(L, 1));
-            const int statIndex   = static_cast<int>(luaL_checknumber(L, 2));
+            const double playerValue=luaL_checknumber(L,1),statValue=luaL_checknumber(L,2);
+            if(!std::isfinite(playerValue)||!std::isfinite(statValue)||playerValue<1||statValue<1||
+               playerValue>std::numeric_limits<int>::max()||statValue>std::numeric_limits<int>::max()||
+               std::floor(playerValue)!=playerValue||std::floor(statValue)!=statValue){lua_pushnumber(L,0);return 1;}
+            const int playerIndex=static_cast<int>(playerValue),statIndex=static_cast<int>(statValue);
             const auto* sb = gh ? gh->getBgScoreboard() : nullptr;
             double value = 0.0;
-            if (sb && playerIndex >= 1 && playerIndex <= static_cast<int>(sb->players.size())) {
-                const auto& stats = sb->players[static_cast<size_t>(playerIndex - 1)].bgStats;
+            const auto rows=sb?filteredBgScores(*sb):std::vector<const game::BgPlayerScore*>{};
+            if (playerIndex <= static_cast<int>(rows.size())) {
+                const auto& stats = rows[static_cast<size_t>(playerIndex - 1)]->bgStats;
                 if (statIndex >= 1 && statIndex <= static_cast<int>(stats.size()))
                     value = static_cast<double>(stats[static_cast<size_t>(statIndex - 1)].second);
             }
@@ -2932,20 +2994,25 @@ void registerUnitLuaAPI(lua_State* L) {
                 // change the server sent - which makes the subtraction come out
                 // as that change whichever way round the server means it.
                 //
-                // The matchmaker rating is not parsed, and nil is the right
+                // The matchmaker rating (WotLK only, 4.1552) when the server sent it; otherwise nil is the right
                 // answer for it: the frame prints "-------" for a rating it was
                 // not given, where a zero would read as a real one.
                 {"GetBattlefieldTeamInfo", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
-            const int faction = static_cast<int>(luaL_checknumber(L, 1));
+            const double factionValue=luaL_checknumber(L,1);
+            if(factionValue!=0&&factionValue!=1)return luaReturnNil(L);
+            const int faction=static_cast<int>(factionValue);
             const auto* sb = gh ? gh->getBgScoreboard() : nullptr;
             if (!sb || !sb->isArena || faction < 0 || faction > 1) return luaReturnNil(L);
             const auto& team = sb->arenaTeams[faction];
             lua_pushstring(L, team.teamName.c_str());
-            lua_pushnumber(L, static_cast<double>(team.newRating) -
-                              static_cast<double>(team.ratingChange));
-            lua_pushnumber(L, static_cast<double>(team.newRating));
-            lua_pushnil(L);
+            if(team.hasRatingData) {
+                lua_pushnumber(L,team.hasRatingBefore?static_cast<double>(team.ratingBefore):
+                    static_cast<double>(team.newRating)-static_cast<double>(team.ratingChange));
+                lua_pushnumber(L, static_cast<double>(team.newRating));
+            } else {lua_pushnil(L);lua_pushnil(L);}
+            if(team.hasMatchmakerRating)lua_pushnumber(L,static_cast<double>(team.matchmakerRating)); // 4.1552
+            else lua_pushnil(L);
             return 4;
         }},
                 // ReportPlayerIsPVPAFK(name) - flag someone as not taking part.
@@ -3315,6 +3382,12 @@ void registerUnitLuaAPI(lua_State* L) {
                     gh->cancelAura(c.spellId);
                     return 0;
                 }
+            }
+            // a critter has no aura: CMSG_DISMISS_CRITTER, or on the local realm its spell again
+            // (the realm puts the same companion away).
+            if (std::string(kind) != "MOUNT") {
+                if (gh->getActiveCritterGuid() != 0) gh->dismissCritter();
+                else if (const uint32_t spell = gh->localActiveCritterSpell()) gh->castSpell(spell, 0);
             }
             return 0;
         }},

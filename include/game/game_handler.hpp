@@ -4,6 +4,13 @@
 
 #include "game/quest_giver_status.hpp"
 #include "game/calendar_data.hpp"
+#include "game/gm_survey.hpp"
+#include "game/token_list.hpp"
+#include "game/glyph_sockets.hpp"
+#include "game/combat_log_store.hpp"
+#include "game/arena_opponents.hpp"
+#include "game/gm_chat.hpp"
+#include "game/battlefield_vehicles.hpp"
 #include "game/game_interfaces.hpp"
 #include "game/world_packets.hpp"
 #include "game/character.hpp"
@@ -12,9 +19,14 @@
 #include "game/inventory.hpp"
 #include "game/local_equipment.hpp"
 #include "game/local_presentation.hpp"
+#include "game/local_unit_movement.hpp" // P20 LAN267
 #include "game/spell_defines.hpp"
 #include "game/group_defines.hpp"
 #include "game/handler_types.hpp"
+#include "game/local_arena_scoreboard.hpp"
+#include "game/local_arena_teams.hpp"
+#include "game/local_bg_spirit_snapshot.hpp"
+#include "game/local_wsg_snapshot.hpp"
 #include "game/combat_handler.hpp"
 #include "game/spell_handler.hpp"
 #include "game/quest_handler.hpp"
@@ -215,11 +227,17 @@ public:
     void syncLocalExplorationPlayer(const Character& character, float serverOrientation);
     bool syncLocalRealmPlayer(const LocalRealmPlayer& player, const LocalWorldContent& content);
     void syncLocalRealmNpc(const LocalRealmNpc& npc);
+    void syncLocalRealmSpiritChannel(const LocalRealmNpc& npc, Unit& unit);
+    void clearLocalRealmSpiritChannel(uint64_t guid);
+    void clearLocalRealmSpiritChannels();
     /// The owned-creature half of syncLocalRealmNpc. A summon is not a spawn:
     /// it carries no transport, no auras, no threat and no loot, and it is the
     /// only unit the local realm gives UNIT_FIELD_SUMMONEDBY, which is what
     /// makes the Lua token "pet" resolve to it.
     void syncLocalRealmPet(const LocalRealmPet& pet);
+    /// P20 SMSG_MIRRORIMAGE_DATA of a mage's Mirror Image (a CLONE_CASTER guardian): drawn as its caster - the caster's
+    /// display, race, gender, appearance and visible armour with the copied weapons. Returns whether the pet is one.
+    bool presentLocalMirrorImage(const LocalRealmPet& pet, bool fresh);
     void greetLocalRealmNpc(const LocalRealmNpc& npc);
     /// Local realm stand state (chairs): no packet, same animation callback
     /// as a confirmed SMSG_STANDSTATE_UPDATE.
@@ -261,6 +279,15 @@ public:
 
     void createCharacter(const CharCreateData& data);
     void deleteCharacter(uint64_t characterGuid);
+    /// 4.1878 CMSG_CHAR_RENAME / CMSG_CHAR_CUSTOMIZE for a character the enum flagged (Character::needsRename /
+    /// needsCustomize); SMSG_CHAR_RENAME / SMSG_CHAR_CUSTOMIZE answer through the callback below.
+    void renameCharacter(uint64_t characterGuid, const std::string& newName);
+    void customizeCharacter(uint64_t characterGuid, const CharCustomizeData& data);
+    /// 4.1904 CMSG_CHAR_FACTION_CHANGE / CMSG_CHAR_RACE_CHANGE for a character the enum flagged; the answer is
+    /// SMSG_CHAR_FACTION_CHANGE through the rename callback.
+    void changeCharacterFactionOrRace(uint64_t characterGuid, const CharCustomizeData& data, uint8_t race, bool factionChange);
+    using CharRenameCallback = std::function<void(bool success, const std::string& message)>;
+    void setCharRenameCallback(CharRenameCallback cb) { charRenameCallback_ = std::move(cb); }
 
     using CharCreateCallback = std::function<void(bool success, const std::string& message)>;
     void setCharCreateCallback(CharCreateCallback cb) { charCreateCallback_ = std::move(cb); }
@@ -364,6 +391,17 @@ public:
     void joinChannel(const std::string& channelName, const std::string& password = "");
     void leaveChannel(const std::string& channelName);
     void requestChannelList(const std::string& channelName);
+    void requestChannelMemberCount(const std::string& channelName);  // 4.1966 CMSG_GET_CHANNEL_MEMBER_COUNT
+    void requestChannelDisplayList(const std::string& channelName);
+    void setChannelWatch(const std::string& channelName);  // P20 CMSG_SET_CHANNEL_WATCH
+    void clearChannelWatch();                              // P20 CMSG_CLEAR_CHANNEL_WATCH
+    /// P20 CMSG_BUG: the help frame's bug report (suggestion false) or suggestion.
+    void submitBugReport(bool suggestion, const std::string& text);
+    /// P20 CMSG_EMOTE: only EMOTE_ONESHOT_NONE (0) and EMOTE_ONESHOT_WAVE (3), the two AzerothCore accepts.
+    void sendClientEmote(uint32_t emoteId);
+    /// P20 the local player's own one-shot emote (SMSG_EMOTE for its guid) still playing.
+    void noteSelfOneShotEmote(bool playing);
+    bool takeSelfOneShotEmote();
     /// One guild bank tab's log; tab six is the money log.
     void requestGuildBankLog(uint8_t tab);
     const std::vector<GuildBankLogEntry>& getGuildBankLog(uint8_t tab) const;
@@ -371,6 +409,7 @@ public:
     void sendOptOutOfLoot(bool optOut);
     /// Ask an area spirit healer when the next mass resurrection is.
     void queryAreaSpiritHealer(uint64_t guid);
+    bool interactWithAreaSpiritHealer(uint64_t guid);
     /// Join that resurrection. Nothing happens without it.
     void queueAreaSpiritHeal();
     bool resurrectHasSickness() const { return resurrectHasSickness_; }
@@ -417,6 +456,10 @@ public:
         interfaceCommand_ = std::move(cb);
     }
     void runInterfaceCommand(const std::string& lua) const;
+    using LocalNpcDialogueCallback = std::function<void(uint64_t)>;
+    void setLocalNpcDialogueCallback(LocalNpcDialogueCallback cb) {
+        localNpcDialogueCallback_ = std::move(cb);
+    }
 
     /// An interface command whose answer decides what happens next.
     ///
@@ -509,6 +552,9 @@ public:
 
     // PvP currency (TBC/WotLK only)
     uint32_t getHonorPoints() const { return playerHonorPoints_; }
+    // PLAYER_FIELD_LIFETIME_HONORABLE_KILLS and the today kills (the local host's character).
+    uint32_t getLifetimeHonorableKills() const { return playerLifetimeHonorableKills_; }
+    uint32_t getTodayHonorableKills() const { return playerTodayHonorableKills_; }
     uint32_t getArenaPoints() const { return playerArenaPoints_; }
 
     // Server-authoritative armor (UNIT_FIELD_RESISTANCES[0])
@@ -650,6 +696,11 @@ public:
         auto it = otherPlayerVisibleItemEntries_.find(guid);
         return (it != otherPlayerVisibleItemEntries_.end()) ? &it->second : nullptr;
     }
+    /// 4.1547 the item entries a melee sound is chosen from (WeaponImpactSounds):
+    /// {attacker main hand, victim chest, victim off hand, victim main hand}.
+    /// The local player reads its inventory, other players their visible items,
+    /// creatures UNIT_VIRTUAL_ITEM_SLOT_ID; 0 where unknown. Defined in combat_handler.cpp.
+    std::array<uint32_t, 4> meleeSoundItems(uint64_t attackerGuid, uint64_t victimGuid) const;
 
     // Server info commands
     void queryServerTime(bool announce = false);
@@ -693,7 +744,7 @@ public:
     void requestBattlefieldList(uint32_t bgTypeId);
     void reportPvpAfk(uint64_t playerGuid);
     void joinBattlefield(uint64_t battlemasterGuid, uint32_t bgTypeId,
-                         uint32_t instanceId, bool asGroup);
+                         uint32_t instanceId, bool asGroup, uint8_t arenaSize = 0, bool rated = false);
     const std::array<BgQueueSlot, 3>& getBgQueues() const override;
     const std::vector<AvailableBgInfo>& getAvailableBgs() const override;
 
@@ -776,6 +827,7 @@ public:
     // GM Ticket
     void submitGmTicket(const std::string& text);
     void updateGmTicket(const std::string& text);
+    void reportGmLag(uint32_t lagType);   // 4.1906 CMSG_GM_REPORT_LAG
     void deleteGmTicket();
     void requestGmTicket();          ///< Send CMSG_GMTICKET_GETTICKET to query open ticket
     void requestGmSystemStatus();    ///< Send CMSG_GMTICKET_SYSTEMSTATUS to query the queue
@@ -800,7 +852,55 @@ public:
 
     // WotLK Calendar
     uint32_t getCalendarPendingInvites() const { return calendarPendingInvites_; }
+    const std::vector<uint64_t>& getCalendarMassInvitees() const { return calendarMassInvitees_; }
+    /// 4.920 on a local realm: hand a CMSG_CALENDAR_* body (LocalCalendarRequest) to the realm.
+    bool sendLocalCalendarRequest(uint8_t kind, const std::vector<uint8_t>& body);
+    bool sendLocalTicketRequest(uint8_t kind, const std::vector<uint8_t>& body); // P20 CMSG_GMTICKET_* to the local realm
     void requestCalendar(); ///< Send CMSG_CALENDAR_GET_CALENDAR to the server
+    /// 4.1490 external realm content sync: one account data slot (AccountDataType 0-7: global/per-character config,
+    /// bindings and macros, layout, chat cache) as this client last received or uploaded it.
+    struct AccountDataSlot {
+        uint32_t time = 0;        ///< unix time the slot was written (the server's, or ours on upload)
+        std::string data;         ///< decompressed text
+        bool loaded = false;      ///< received from the server or uploaded this session
+        bool uploadPending = false; ///< sent with CMSG_UPDATE_ACCOUNT_DATA, waiting for its _COMPLETE
+    };
+    static constexpr uint32_t kAccountDataSlots = 8;
+    const AccountDataSlot& getAccountDataSlot(uint32_t type) const { return accountData_[type < kAccountDataSlots ? type : 0]; }
+    /// The slot times the server announced (SMSG_ACCOUNT_DATA_TIMES), zero for slots it did not carry.
+    uint32_t getServerAccountDataTime(uint32_t type) const { return type < kAccountDataSlots ? serverAccountDataTimes_[type] : 0; }
+    /// Upload one slot (CMSG_UPDATE_ACCOUNT_DATA, zlib like the reference client). Empty text erases it.
+    bool uploadAccountData(uint32_t type, const std::string& text, uint32_t unixTime);
+    /// 4.1497 account data wiring. True while this client talks to an external realm (not the local realm), the only
+    /// case where account data is exchanged.
+    bool externalAccountDataSync() const { return socket && !localExploration_ && state == WorldState::IN_WORLD; }
+    /// How often a slot was replaced by the server's copy this session: the Lua layer re-applies the bindings and
+    /// CVar slots when this moves (macros are applied here).
+    uint32_t getAccountDataRevision(uint32_t type) const { return type < kAccountDataSlots ? accountDataRevision_[type] : 0; }
+    /// Queue an upload of one slot; the last text queued is sent once the slot has been quiet for two seconds
+    /// (the reference client also batches its account data writes).
+    void queueAccountDataUpload(uint32_t type, std::string text);
+    /// 4.1490 SMSG_UPDATE_INSTANCE_OWNERSHIP / SMSG_UPDATE_LAST_INSTANCE (Player::SendSavedInstances).
+    bool isSavedToAnInstance() const { return instanceOwnershipSaved_; }
+    const std::vector<uint32_t>& getSavedInstanceMaps() const { return savedInstanceMaps_; }
+    /// 4.1490 SMSG_LOOT_LIST: the group looters the server named for a corpse (0 when none).
+    struct CorpseLooters { uint64_t masterLooter = 0, roundRobinLooter = 0; };
+    CorpseLooters getCorpseLooters(uint64_t corpse) const {
+        auto it = corpseLooters_.find(corpse); return it == corpseLooters_.end() ? CorpseLooters{} : it->second;
+    }
+    /// 4.1490 SMSG_PET_UPDATE_COMBO_POINTS: a controlled vehicle's or pet's combo points on its target.
+    uint8_t getVehicleComboPoints() const { return vehicleComboPoints_; }
+    uint64_t getVehicleComboTarget() const { return vehicleComboTarget_; }
+    /// 4.1490 SMSG_FEATURE_SYSTEM_STATUS (CharacterHandler: uint8 2, uint8 voice chat enabled).
+    uint8_t getComplaintSystemStatus() const { return complaintSystemStatus_; }
+    bool isVoiceChatEnabledByServer() const { return voiceChatEnabledByServer_; }
+    /// 4.1490 SMSG_CORPSE_MAP_POSITION_QUERY_RESPONSE: the corpse's position on the entrance map, if any.
+    bool getCorpseMapPosition(float& x, float& y, float& z, float& o) const {
+        x = corpseMapPosition_[0]; y = corpseMapPosition_[1]; z = corpseMapPosition_[2]; o = corpseMapPosition_[3];
+        return corpseMapPositionKnown_;
+    }
+    /// 4.1490 SMSG_AUCTION_LIST_PENDING_SALES: the count of pending sales the server reported.
+    uint32_t getAuctionPendingSales() const { return auctionPendingSales_; }
     /// The calendar the server last sent, empty until it has answered one.
     const CalendarData& getCalendarData() const { return calendarData_; }
     /// The event the server last sent in full, empty until one is opened.
@@ -836,6 +936,21 @@ public:
     void delGuildRank();
     void deleteGuildRank();
     void requestPetitionShowlist(uint64_t npcGuid);
+    // the tabard designer session (MSG_TABARDVENDOR_ACTIVATE -> OPEN_TABARD_FRAME) and the TabardModel's design:
+    // emblem style, emblem color, border style, border color, background color.
+    void openTabardDesigner(uint64_t npcGuid);
+    void closeTabardDesigner() { tabardDesigner_ = 0; tabardSavePending_ = false; }
+    uint64_t tabardDesigner() const { return tabardDesigner_; }
+    /// 4.1940 CanSaveTabardNow: at a designer, as the guild's leader, with the emblem's price (AzerothCore
+    /// Guild::HandleSetEmblem's checks, Guild.cpp:1322-1331), and no save already waiting on its answer.
+    bool canSaveTabardNow() const;
+    std::array<uint8_t,5>& tabardDesign() { return tabardDesign_; }
+    bool saveTabardDesign();
+    bool localGuildEmblem(std::array<uint8_t,5>& emblem) const;
+    void presentLocalEmote(uint64_t guid, uint32_t emoteId); // 4.1085 an authority creature's one-shot emote (Emotes.dbc)
+    void presentZoneUnderAttack(uint32_t areaId); // SMSG_ZONE_UNDER_ATTACK; 4.1380 the local realm's too
+    void presentLocalMusic(uint32_t soundId) { if (playMusicCallback_ && soundId) playMusicCallback_(soundId); } // 4.1810 SMSG_PLAY_MUSIC
+    bool guildEmblemOf(uint64_t guid, std::array<uint8_t,5>& emblem) const; // 4.1071 a member of the local player's guild
     void buyPetition(uint64_t npcGuid, const std::string& guildName,
                      uint32_t clientIndex = 1);
 
@@ -888,6 +1003,7 @@ public:
     void closePetitionVendor();
     void acceptArenaTeamInvite();
     void declineArenaTeamInvite();
+    void createArenaTeam(uint8_t type, const std::string& name);
     void arenaTeamInvite(uint32_t teamId, const std::string& name);
     void arenaTeamLeave(uint32_t teamId);
     void arenaTeamRemove(uint32_t teamId, const std::string& name);
@@ -902,6 +1018,10 @@ public:
     /// Tell the server the GM's reply has been read and closed. Empty packet;
     /// the server answers by deciding whether to offer a survey.
     void resolveGMResponse();
+    /// 4.1894 the GM survey of the client's tables (loaded on first use), for Blizzard_GMSurveyUI.
+    GmSurvey& gmSurvey();
+    /// Send the recorded answers (CMSG_GMSURVEY_SUBMIT) and forget them.
+    void submitGmSurvey();
     /// Clears the petition list the social handler is holding.
     ///
     /// This set a flag of its own, which nothing read: hasPetitionShowlist
@@ -922,7 +1042,9 @@ public:
     const PetitionInfo& getPetitionInfo() const;
     bool hasPetitionSignaturesUI() const;
     void clearPetitionSignaturesUI() { petitionInfo_.showUI = false; }
+    void closeShownPetition();   // 4.1943 cleared, and PETITION_CLOSED
     void signPetition(uint64_t petitionGuid);
+    void declinePetition(uint64_t petitionGuid); // 4.962 MSG_PETITION_DECLINE
     void turnInPetition(uint64_t petitionGuid);
     void offerPetition(uint64_t petitionGuid, uint64_t targetGuid);
 
@@ -1140,6 +1262,11 @@ public:
     }
     // Send CMSG_PET_ACTION to issue a pet command
     void sendPetAction(uint32_t action, uint64_t targetGuid = 0);
+    /// 4.1878 swap two pet bar buttons (CMSG_PET_SET_ACTION with two pairs); false when nothing was sent.
+    bool swapPetActionSlots(int slotA, int slotB);
+    /// 4.1878 a pet spell with TARGET_FLAG_DEST_LOCATION waits for its ground point; the click sends
+    /// CMSG_PET_CAST_SPELL (external realm only).
+    void beginPetGroundTargeting(uint32_t spellId);
     // Toggle autocast for a pet spell via CMSG_PET_SPELL_AUTOCAST
     void togglePetSpellAutocast(uint32_t spellId);
     const std::unordered_set<uint32_t>& getKnownSpells() const {
@@ -1212,11 +1339,13 @@ public:
     }
 
     bool isCasting() const { return localExploration_ ? localCastPresentation_.activeSpell != 0 : spellHandler_ ? spellHandler_->isCasting() : false; }
-    bool isChanneling() const { return spellHandler_ ? spellHandler_->isChanneling() : false; }
+    bool isChanneling() const { return localExploration_ ? localCastPresentation_.activeSpell != 0 && localCastPresentation_.channel : spellHandler_ ? spellHandler_->isChanneling() : false; }
     bool isRestoring() const { return spellHandler_ ? spellHandler_->isRestoring() : false; }
     bool isGameObjectInteractionCasting() const {
         return spellHandler_ ? spellHandler_->isGameObjectInteractionCasting() : false;
     }
+    // the queued next-swing attack: IsCurrentSpell / IsCurrentAction light its button.
+    uint32_t getQueuedMeleeSpellId() const { return localExploration_ ? localQueuedMeleeSpell_ : 0; }
     uint32_t getCurrentCastSpellId() const { return localExploration_ ? (localCastCallbackSpellId_ ? localCastCallbackSpellId_ : localCastPresentation_.activeSpell) : spellHandler_ ? spellHandler_->getCurrentCastSpellId() : 0; }
     float getCastProgress() const { return localExploration_ ? (localCastPresentation_.totalMs ? 1.0f - float(localCastPresentation_.remainingMs) / float(localCastPresentation_.totalMs) : 0.0f) : spellHandler_ ? spellHandler_->getCastProgress() : 0.0f; }
     float getCastTimeRemaining() const { return localExploration_ ? localCastPresentation_.remainingMs / 1000.0f : spellHandler_ ? spellHandler_->getCastTimeRemaining() : 0.0f; }
@@ -1282,6 +1411,27 @@ public:
         return spellHandler_ ? spellHandler_->getTalentRank(talentId) : 0;
     }
     void learnTalent(uint32_t talentId, uint32_t requestedRank);
+    // the controlled hunter pet's talents as the local authority projects them.
+    void learnPetTalent(uint32_t talentId, uint32_t rank0);
+    /// 4.1951 on an external realm the tree is the pet's CreatureFamily petTalentType, from its entry's creature
+    /// query (or a learned talent's own tree while that has not arrived); the local realm projects it.
+    uint8_t localPetTalentTree() const;
+    /// 4.1951 the pet form of SMSG_TALENTS_INFO (AzerothCore Player::BuildPetTalentsInfoData, Player.cpp:14758-14826):
+    /// the free points, then each learned talent with its 0-based rank.
+    void applyOnlinePetTalents(uint32_t unspent, const std::vector<std::pair<uint32_t, uint8_t>>& talents);
+    uint8_t localPetTalentPointsMax() const { return localPetTalentPointsMax_; }
+    const std::vector<uint32_t>& localPetTalentSpells() const { return localPetTalentSpells_; }
+    const std::array<uint32_t, 4>& localPetBarSpells() const { return localPetBarSpells_; } // 4.385
+    /// 4.1497 the local realm's projection of the controlled pet's spellbook and running cooldowns (LAN241).
+    const std::vector<uint32_t>& localPetBookSpells() const { return localPetBookSpells_; }
+    /// Seconds left on a local pet spell's cooldown, 0 when it is ready (the realm's figure at its last snapshot,
+    /// counted down here between snapshots).
+    float getLocalPetCooldown(uint32_t spellId) const {
+        const auto it = localPetCooldowns_.find(spellId);
+        if (it == localPetCooldowns_.end()) return 0.0f;
+        const float left = it->second.first - std::chrono::duration<float>(std::chrono::steady_clock::now() - it->second.second).count();
+        return left > 0.0f ? left : 0.0f;
+    }
     void switchTalentSpec(uint8_t newSpec);
 
     // Talent DBC access
@@ -1310,6 +1460,14 @@ public:
     std::array<ActionBarSlot, ACTION_BAR_SLOTS>& getActionBar() { return actionBar; }
     const std::array<ActionBarSlot, ACTION_BAR_SLOTS>& getActionBar() const { return actionBar; }
     void setActionBarSlot(int slot, ActionBarSlot::Type type, uint32_t id);
+    void pushMultiCastSpells(); // 4.366 the totem bar to the local realm
+    /// 4.369 a destination spell waiting for its ground point.
+    uint32_t pendingGroundSpell() const { return pendingGroundSpell_; }
+    void castPendingGroundSpell(float x, float y, float z);
+    void cancelGroundTargeting();
+    /// 4.1543 a vehicle destination ability (bar slot) waiting for its ground point: the same targeting circle; the
+    /// click sends the vehicle ability with the point instead of a spell cast.
+    void beginVehicleGroundTargeting(uint8_t slot, uint32_t spellId);
 
     // Client-side macro text storage (server sends only macro index; text is stored locally)
     const std::string& getMacroText(uint32_t macroId) const;
@@ -1360,6 +1518,9 @@ public:
     // Resolves a unit GUID to its CharacterRenderer instance id (0 = not
     // rendered). Wired by AnimationCallbackHandler; used to bone-attach spell
     // visuals to the actual caster instead of the local player.
+    // a unit's object scale (OBJECT_FIELD_SCALE_X) for its rendered model.
+    using UnitScaleCallback = std::function<void(uint64_t guid, float scale)>;
+    void setUnitScaleCallback(UnitScaleCallback cb) { unitScaleCallback_ = std::move(cb); }
     using UnitRenderInstanceResolver = std::function<uint32_t(uint64_t guid)>;
     void setUnitRenderInstanceResolver(UnitRenderInstanceResolver cb) { unitRenderInstanceResolver_ = std::move(cb); }
     uint32_t resolveUnitRenderInstance(uint64_t guid) const {
@@ -1511,6 +1672,9 @@ public:
     // Weather state (updated by SMSG_WEATHER)
     // weatherType: 0=clear, 1=rain, 2=snow, 3=storm/fog
     uint32_t getWeatherType() const { return weatherType_; }
+    /// 4.1894 the WeatherState SMSG_WEATHER named (AzerothCore Weather.h ids = Weather.dbc rows).
+    uint32_t getWeatherState() const { return weatherState_; }
+    bool localWeatherKnown() const { return localExploration_ && localWeatherKnown_; } // 4.1030
     float getWeatherIntensity() const { return weatherIntensity_; }
     bool isRaining() const { return weatherType_ == 1 && weatherIntensity_ > 0.05f; }
     bool isSnowing() const { return weatherType_ == 2 && weatherIntensity_ > 0.05f; }
@@ -1544,6 +1708,9 @@ public:
     //   an upward launch - negate before applying as initial Y velocity).
     using KnockBackCallback = std::function<void(float vcos, float vsin, float hspeed, float vspeed)>;
     void setKnockBackCallback(KnockBackCallback cb) { knockBackCallback_ = std::move(cb); }
+    // a local charge: the canonical point and the speed (MoveCharge).
+    using LocalChargeCallback = std::function<void(float x, float y, float z, float speed)>;
+    void setLocalChargeCallback(LocalChargeCallback cb) { localChargeCallback_ = std::move(cb); }
 
     // Camera shake callback: called when server sends SMSG_CAMERA_SHAKE.
     // Parameters: magnitude (world units), frequency (Hz), duration (seconds).
@@ -1808,6 +1975,7 @@ public:
 
     // Instance difficulty (0=5N, 1=5H, 2=25N, 3=25H for WotLK)
     uint32_t getInstanceDifficulty() const;
+    uint32_t getRaidDifficulty() const; // 4.1051
 
     /// The bind-or-leave prompt raised on entering an instance in progress.
     /// False when nothing is pending, in which case the out-params are
@@ -1817,6 +1985,7 @@ public:
     void respondInstanceLock(bool accept);
     bool isInstanceHeroic() const;
     bool isInInstance() const;
+    bool isInRaidMap() const; // 4.1556 Map.dbc InstanceType 2
 
     /** True when ghost is within 40 yards of corpse position (same map). */
     bool canReclaimCorpse() const;
@@ -1843,6 +2012,7 @@ public:
     /** Send CMSG_RECLAIM_CORPSE; noop if not a ghost or not near corpse. */
     void reclaimCorpse();
     void releaseSpirit();
+    void hearthAndResurrect(); // 4.1665 CMSG_HEARTH_AND_RESURRECT, or the LAN realm's command
     void acceptResurrect();
     void declineResurrect();
 
@@ -1993,6 +2163,16 @@ public:
     const std::vector<LfgProposalMember>& getLfgProposalMembers() const;
     const std::unordered_map<uint32_t, uint32_t>& getLfgLocks() const;
     const std::vector<LfgReward>& getLfgRewards() const;
+    // the party's dungeon locks (SMSG_LFG_PARTY_INFO) and the raid browser (SMSG_UPDATE_LFG_LIST).
+    const std::vector<LfgPartyLock>& getLfgPartyLocks() const;
+    const std::vector<LfrBrowserPlayer>& getLfrPlayers() const;
+    const std::vector<LfrBrowserGroup>& getLfrGroups() const;
+    uint32_t getLfrJoinedDungeon() const;
+    void searchLfgJoin(uint32_t dungeonId);
+    void searchLfgLeave();
+    /// 4.1498 SMSG_SET_PHASE_SHIFT's mask (WorldSession::SendSetPhaseShift).
+    uint32_t getServerPhaseMask() const { return serverPhaseMask_; }
+    void setServerPhaseMask(uint32_t mask) { serverPhaseMask_ = mask; }
     int32_t  getLfgAvgWaitSec() const;
     int32_t  getLfgMyWaitSec() const;
     uint32_t getLfgQueuedSeconds() const;
@@ -2019,6 +2199,7 @@ public:
     using ArenaTeamStats = game::ArenaTeamStats;
     const std::vector<ArenaTeamStats>& getArenaTeamStats() const override;
     void requestArenaTeamRoster(uint32_t teamId);
+    void closeArenaTeamRoster();
 
     // Arena team roster (aliased from handler_types.hpp)
     using ArenaTeamMember = game::ArenaTeamMember;
@@ -2033,12 +2214,7 @@ public:
     /// ever shows one at a time.
     void sortArenaTeamRosters(const std::string& key);
 
-    const ArenaTeamRoster* getArenaTeamRoster(uint32_t teamId) const {
-        for (const auto& r : arenaTeamRosters_) {
-            if (r.teamId == teamId) return &r;
-        }
-        return nullptr;
-    }
+    const ArenaTeamRoster* getArenaTeamRoster(uint32_t teamId) const;
 
     // ---- Loot ----
     void lootTarget(uint64_t guid);
@@ -2064,6 +2240,7 @@ public:
     void activateSpiritHealer(uint64_t npcGuid);
     bool isLootWindowOpen() const;
     const LootResponseData& getCurrentLoot() const;
+    const LootResponseData& getLootLayout() const;
     void setAutoLoot(bool enabled);
     bool isAutoLoot() const;
     void setAutoSellGrey(bool enabled);
@@ -2099,6 +2276,8 @@ public:
     uint32_t getEquipmentSetIgnoreMask(uint32_t setId) const;
     /// The item an online guid refers to, or zero when it is not known here.
     uint32_t getItemIdByGuid(uint64_t guid) const {
+        // the local realm's equipment sets name their items by a local guid of the item id
+        if (localExploration_ && (guid & 0xFFFF000000000000ULL) == 0x4C0A000000000000ULL) return uint32_t(guid & 0xFFFFFFFFULL);
         auto it = onlineItems_.find(guid);
         return it == onlineItems_.end() ? 0u : it->second.entry;
     }
@@ -2136,6 +2315,8 @@ public:
     // Gossip POI (aliased from handler_types.hpp)
     using GossipPoi = game::GossipPoi;
     const std::vector<GossipPoi>& getGossipPois() const;
+    void addLocalGossipPoi(float x, float y, uint32_t icon, uint32_t data, const std::string& name); // 4.1029
+    void replaceLocalQuestPois(std::vector<GossipPoi> pois); // 4.1036
 
     // Quest turn-in
     bool isQuestRequestItemsOpen() const;
@@ -2191,13 +2372,15 @@ public:
         return pendingQuestQueryIds_.count(questId) > 0;
     }
     void clearQuestQueryPending(uint32_t questId) { pendingQuestQueryIds_.erase(questId); }
-    const std::unordered_map<uint32_t, uint32_t>& getWorldStates() const { return worldStates_; }
-    std::optional<uint32_t> getWorldState(uint32_t key) const {
-        auto it = worldStates_.find(key);
-        if (it == worldStates_.end()) return std::nullopt;
-        return it->second;
-    }
-    uint32_t getWorldStateMapId() const { return worldStateMapId_; }
+    const std::unordered_map<uint32_t, uint32_t>& getWorldStates() const;
+    std::optional<uint32_t> getWorldState(uint32_t key) const;
+    // the arena season, as Player::SendInitWorldStates sends it to every player (AzerothCore Player.cpp:8428/
+    // 8430, WorldStateDefines.h:43/46): whether a season is in progress, and its number. A change to either is
+    // ARENA_SEASON_WORLD_STATE; GetCurrentArenaSeason reads them.
+    static constexpr uint32_t kWorldStateArenaSeasonProgress = 3191;
+    static constexpr uint32_t kWorldStateArenaSeasonId = 3901;
+    uint32_t getWorldStateMapId() const;
+    std::optional<uint32_t> getLocalWsgRemainingMs() const;
     uint32_t getWorldStateZoneId() const { return worldStateZoneId_; }
     uint64_t getActiveCritterGuid() const { return activeCritterGuid_; }
     uint32_t getActiveCritterSpellId() const { return activeCritterSpellId_; }
@@ -2208,6 +2391,9 @@ public:
     /// Send the active companion away. No-op when none is out or the expansion
     /// has no opcode for it.
     void dismissCritter();
+    /// 4.1209 the local realm's companion of this character (no UNIT_FIELD_CRITTER there):
+    /// the spell that called the creature following it, 0 when none is out.
+    uint32_t localActiveCritterSpell() const;
 
     // Mirror timers (0=fatigue, 1=breath, 2=feigndeath)
     //
@@ -2245,6 +2431,8 @@ public:
      * scale is ms of timer per ms of real time: -1 while drowning, +1 while the
      * bar refills at the surface.
      */
+    /// 4.871 the local realm's breath timer (BREATH_TIMER) as SMSG_START_MIRROR_TIMER / SMSG_STOP_MIRROR_TIMER give it.
+    void applyLocalBreathTimer(int32_t value, int32_t maxValue, int32_t scale, int timer = 1);
     void tickMirrorTimers(float dt) {
         if (dt <= 0.0f) return;
         const float elapsedMs = dt * 1000.0f;
@@ -2746,8 +2934,37 @@ public:
     struct CurrencyType {
         uint32_t id = 0;
         uint32_t itemId = 0;
+        uint32_t categoryId = 0;   // 4.1895 CurrencyTypes field 2 (CurrencyCategory)
+        uint32_t bitIndex = 0;     // field 3 (PLAYER_FIELD_KNOWN_CURRENCIES bit + 1)
     };
     const std::vector<CurrencyType>& getCurrencyTypes();
+    /// 4.1895 the currency tab's rows and display choices (Blizzard_TokenUI, game/token_list.hpp).
+    TokenList& tokenList();
+    /// 4.1895 the stored combat log Blizzard_CombatLog refilters (game/combat_log_store.hpp).
+    CombatLogStore& combatLogStore() { return combatLogStore_; }
+    /// 4.1895 the arena1..arena5 slots (Blizzard_ArenaUI, game/arena_opponents.hpp).
+    const ArenaOpponents& arenaOpponents() const { return arenaOpponents_; }
+    void updateArenaOpponents();
+    void arenaUnitDestroyed(uint64_t guid);
+    /// 4.1895 the game master conversation behind GMChatFrame (game/gm_chat.hpp).
+    GmChat& gmChat() { return gmChat_; }
+    /// 4.1896 the vehicles the battlefield map shows (game/battlefield_vehicles.hpp); empty off a battlefield.
+    std::vector<BattlefieldVehicles::Info> battlefieldVehicles();
+    /// COMBATLOG_OBJECT_* flags of a unit as this player sees it.
+    uint32_t combatLogUnitFlags(uint64_t guid);
+    /// 4.1895 the glyph panel's rules (game/glyph_sockets.hpp); loaded with the glyph properties.
+    const GlyphSockets& glyphSockets() { ensureGlyphPropertiesLoaded(); return glyphSockets_; }
+    /// 4.1887 CurrencyCategory.dbc: the currency tab's headers.
+    struct CurrencyCategory {
+        uint32_t id = 0;
+        uint32_t flags = 0;
+        std::string name;
+    };
+    const std::vector<CurrencyCategory>& getCurrencyCategories();
+    /// 4.1887 the local realm character's PLAYER_FIELD_KNOWN_CURRENCIES and its honor and arena points (all 0 off a
+    /// local realm).
+    uint64_t localKnownCurrencies() const;
+    uint32_t localCurrencyPoints(uint32_t itemId) const;
 
     // ---- Achievement categories and criteria (Achievement_Category.dbc,
     // Achievement_Criteria.dbc). The panel is a tree of categories, so it needs
@@ -2766,6 +2983,22 @@ public:
         auto it = glyphSpellCache_.find(glyphPropertiesId);
         return it != glyphSpellCache_.end() ? it->second : 0u;
     }
+    /// 2.89: GlyphProperties.dbc TypeFlags (0 major, 1 minor; 255 unknown) and
+    /// GlyphSlot.dbc's type for socket 0-5 (255 before the table is read).
+    uint8_t getGlyphType(uint32_t glyphPropertiesId) const {
+        auto it = glyphTypeCache_.find(glyphPropertiesId);
+        return it != glyphTypeCache_.end() ? it->second : uint8_t(255);
+    }
+    uint8_t getGlyphSocketType(uint32_t socket) const { return socket < MAX_GLYPH_SLOTS ? glyphSocketTypes_[socket] : uint8_t(255); }
+    /// The glyph an item inscribes, when the local realm knows the item (0 otherwise).
+    uint16_t getLocalGlyphForItem(uint32_t itemId) const;
+    /// Talent groups the character has (1 or 2).
+    uint8_t getTalentGroupCount() const;
+    /// 2.89: a glyph item the player used and has not yet put in a socket
+    /// (the spell targeting a glyph socket in the real client).
+    uint32_t pendingGlyphItem() const { return pendingGlyphItem_; }
+    void clearPendingGlyph() { pendingGlyphItem_ = 0; }
+    bool placePendingGlyph(uint32_t socket);
     void ensureAchievementCriteriaLoaded();
     /// Category ids in the order the panel shows them. The two tabs are
     /// disjoint sets, not one list filtered at the call site: GetCategoryList
@@ -2881,6 +3114,14 @@ public:
     // SMSG_PLAY_SPELL_IMPACT. Includes sourceGuid so the receiver can look up world position.
     using PlayPositionalSoundCallback = std::function<void(uint32_t soundId, uint64_t sourceGuid)>;
     void setPlayPositionalSoundCallback(PlayPositionalSoundCallback cb) { playPositionalSoundCallback_ = std::move(cb); }
+
+    // a text emote's sound (EmotesTextSound.dbc) for a speaker of this
+    // race and gender, raised for every SMSG_TEXT_EMOTE including the player's own.
+    using TextEmoteSoundCallback = std::function<void(uint32_t textEmoteId, uint8_t race, bool female)>;
+    void setTextEmoteSoundCallback(TextEmoteSoundCallback cb) { textEmoteSoundCallback_ = std::move(cb); }
+    void notifyTextEmoteSound(uint32_t textEmoteId, uint8_t race, bool female) {
+        if (textEmoteSoundCallback_) textEmoteSoundCallback_(textEmoteId, race, female);
+    }
 
     // UI error frame: prominent on-screen error messages (spell can't be cast, etc.)
     using UIErrorCallback = std::function<void(const std::string& msg)>;
@@ -3013,6 +3254,8 @@ public:
     // Set the character pitch angle (radians) for movement packets (flight / swimming).
     // Positive = nose up, negative = nose down.
     void setMovementPitch(float radians) { movementInfo.pitch = radians; }
+    // CMSG_MOVE_SET_FLY: the camera controller's airborne state while the player can fly (external realm).
+    void syncPlayerFlying(bool airborne);
     void dismount();
 
     /// Accept the innkeeper's offer to make this the player's home. The prompt
@@ -3047,13 +3290,89 @@ public:
     // Vehicle (WotLK)
     bool isInVehicle() const { return vehicleId_ != 0; }
     bool localVehicleUiAvailable() const;
+    /// P16 4.1900 the override action bar (SPELL_AURA_OVERRIDE_SPELLS): the local player's OverrideSpellData row's spells
+    /// (zero where empty; all zero without an override), read from the client's OverrideSpellData.dbc.
+    std::array<uint32_t,10> localOverrideSpells() const;
+    bool localOverrideBarActive() const;
+    /// The transient bonus page 5 (actions 121-132) is shown: a vehicle's buttons or the override bar.
+    bool localBonusPageActive() const { return localVehicleUiAvailable() || localOverrideBarActive(); }
     bool localVehicleAimSettled() const;
     void requestLocalVehicleAim(float yaw,float pitch);
     void setLocalVehicleAimDirection(int direction);
     void syncLocalVehicleUi();
     ui::LocalVehicleAimInput& localVehicleAimInput(){return localVehicleAimInput_;}
     uint32_t getVehicleId() const { return vehicleId_; }
+    /// 4.1970 the external realm's vehicle aim (game/trajectory_cast.hpp): Vehicle.dbc's pitch limits for the
+    /// vehicle this character drives, and the pitch it last reported (MSG_MOVE_SET_PITCH).
+    struct ExternalVehicleAim { bool available = false; float pitchMin = 0, pitchMax = 0, pitch = 0; };
+    ExternalVehicleAim externalVehicleAim() const;
+    void requestExternalVehiclePitch(float pitch);
+    /// Holding aim up (1) / down (-1) / released (0): the pitch moves at Vehicle.dbc m_pitchSpeed, reported on
+    /// MSG_MOVE_SET_PITCH while it moves (at most every 250 ms) and when it stops.
+    void setExternalVehicleAimDirection(int direction);
+    void tickExternalVehicleAim(float deltaTime);
+    /// The ground height under a server (x, y), for the trajectory arc; set by the application from the terrain.
+    void setTerrainHeightQuery(std::function<std::optional<float>(float, float)> q) { terrainHeightQuery_ = std::move(q); }
+    const std::function<std::optional<float>(float, float)>& terrainHeightQuery() const { return terrainHeightQuery_; }
     void sendRequestVehicleExit();
+    // the external realm's client requests the 3.3.5a client sends and this client did not
+    // (WorldSession handlers of AzerothCore 4e80596; each a no-op in local mode unless noted).
+    void sendVehicleCycleSeat(bool next);                 // CMSG_REQUEST_VEHICLE_NEXT_SEAT / _PREV_SEAT
+    void sendVehicleSwitchSeat(int8_t seat);              // CMSG_REQUEST_VEHICLE_SWITCH_SEAT
+    void sendEjectPassenger(uint64_t passengerGuid);      // CMSG_CONTROLLER_EJECT_PASSENGER
+    void sendEnterPlayerVehicle(uint64_t playerGuid);     // CMSG_PLAYER_VEHICLE_ENTER
+    void sendPetStopAttack();                             // CMSG_PET_STOP_ATTACK
+    void sendPetCancelAura(uint32_t spellId);             // CMSG_PET_CANCEL_AURA
+    void sendLearnPreviewPetTalents(const std::vector<std::pair<uint32_t,uint32_t>>& talentRanks); // CMSG_LEARN_PREVIEW_TALENTS_PET
+    /// 4.1919 CMSG_LEARN_PREVIEW_TALENTS: the staged talents and the 0-based rank each ends on; false when not online.
+    bool sendLearnPreviewTalents(const std::vector<std::pair<uint32_t,uint32_t>>& talentRanks);
+    /// 4.1919 CMSG_GET_MIRRORIMAGE_DATA once per image (UNIT_FLAG2_MIRROR_IMAGE); SMSG_MIRRORIMAGE_DATA answers.
+    void requestMirrorImageData(uint64_t imageGuid);
+    void toggleSheath();                                  // CMSG_SET_SHEATHED
+    void sendTutorialFlag(uint32_t flag);                 // CMSG_TUTORIAL_FLAG
+    void sendChannelNameRequest(Opcode op, const std::string& channelName); // channel requests carrying only the name
+    void sendActionBarToggles(uint8_t mask);              // CMSG_SET_ACTIONBAR_TOGGLES
+    void sendLfgComment(const std::string& comment);      // CMSG_SET_LFG_COMMENT
+    void sendGrantLevel(uint64_t targetGuid);             // CMSG_GRANT_LEVEL
+    bool hasPendingLevelGrant() const { return levelGrantMentorGuid_ != 0; }
+    void acceptLevelGrant();                              // CMSG_ACCEPT_LEVEL_GRANT
+    void declineLevelGrant() { levelGrantMentorGuid_ = 0; }
+    void sendUninviteGuid(uint64_t memberGuid, const std::string& reason = {}); // CMSG_GROUP_UNINVITE_GUID
+    void sendQuestLogSwap(uint8_t slot1, uint8_t slot2);  // CMSG_QUESTLOG_SWAP_QUEST
+    void sendQuestPushResult(uint64_t senderGuid, uint32_t questId, uint8_t message); // MSG_QUEST_PUSH_RESULT
+    void sendStableSwapPet(uint64_t npcGuid, uint32_t petNumber);   // CMSG_STABLE_SWAP_PET
+    void sendCalendarEventSignup(uint64_t eventId, bool tentative); // CMSG_CALENDAR_EVENT_SIGNUP
+    void sendCalendarRemoveInvite(uint64_t invitee, uint64_t inviteId, uint64_t ownerInviteId, uint64_t eventId); // CMSG_CALENDAR_EVENT_REMOVE_INVITE
+    void sendCalendarCopyEvent(uint64_t eventId, uint64_t inviteId, uint32_t packedTime); // CMSG_CALENDAR_COPY_EVENT
+    void sendMountSpecialAnim();                          // CMSG_MOUNTSPECIAL_ANIM
+    void sendRequestPartyMemberStats(uint64_t memberGuid); // CMSG_REQUEST_PARTY_MEMBER_STATS
+    void sendSetAmmo(uint32_t itemId);                    // CMSG_SET_AMMO
+    void sendAutoStoreBagItem(uint8_t srcBag, uint8_t srcSlot, uint8_t dstBag); // CMSG_AUTOSTORE_BAG_ITEM
+    void sendWrapItem(uint8_t giftBag, uint8_t giftSlot, uint8_t itemBag, uint8_t itemSlot); // CMSG_WRAP_ITEM
+    void sendFarSight(bool apply);                        // CMSG_FAR_SIGHT
+    void sendWorldStateUiTimerRequest();                  // CMSG_WORLD_STATE_UI_TIMER_UPDATE
+    void sendZoneUpdate(uint32_t zoneId);                 // CMSG_ZONEUPDATE
+    // the remaining external client requests (AzerothCore 4e80596 handlers named at each definition).
+    void sendBattlemasterHello(uint64_t npcGuid);         // CMSG_BATTLEMASTER_HELLO
+    void sendBattlemasterJoinArena(uint64_t npcGuid, uint8_t arenaSlot, bool asGroup, bool rated); // CMSG_BATTLEMASTER_JOIN_ARENA
+    void sendBusyTrade();                                 // CMSG_BUSY_TRADE
+    void sendIgnoreTrade();                               // CMSG_IGNORE_TRADE
+    void sendChatIgnored(uint64_t senderGuid);            // CMSG_CHAT_IGNORED
+    void sendBuyItemInSlot(uint64_t vendorGuid, uint32_t itemId, uint32_t vendorSlot, uint64_t bagGuid,
+                           uint8_t bagSlot, uint32_t count); // CMSG_BUY_ITEM_IN_SLOT
+    void sendCalendarComplain(uint64_t eventId, uint64_t complainGuid); // CMSG_CALENDAR_COMPLAIN
+    void sendCalendarArenaTeam(uint32_t arenaTeamId);     // CMSG_CALENDAR_ARENA_TEAM
+    void sendTutorialReset();                             // CMSG_TUTORIAL_RESET
+    void sendTutorialClear();                             // CMSG_TUTORIAL_CLEAR (showTutorials off)
+    void sendTaxiBenchmarkMode(bool on);                  // CMSG_SET_TAXI_BENCHMARK_MODE (/timetest)
+    /// 4.1968 an item-set piece's name for the tooltip's set block: cached, the local catalog, or (external realm)
+    /// CMSG_ITEM_NAME_QUERY once per item. Empty until known.
+    std::string itemSetPieceName(uint32_t itemId);
+    // the account's tutorial bits as SMSG_TUTORIAL_FLAGS sent them (external realm), with the bits flagged since.
+    bool hasServerTutorialFlags() const { return hasServerTutorialFlags_; }
+    bool serverTutorialFlagged(uint32_t id) const {
+        return hasServerTutorialFlags_ && id < 256 && (serverTutorialFlags_[id / 32] & (1u << (id % 32))) != 0;
+    }
 
     // Vendor
     void openVendor(uint64_t npcGuid);
@@ -3083,6 +3402,7 @@ public:
     bool equipWouldBindFromBag(int bagIndex, int slotIndex) const;
     void equipPendingItem();
     void cancelPendingEquip();
+    void setPendingEquipSwap(uint8_t srcBag, uint8_t srcSlot, uint8_t dstSlot); // 4.1914 EQUIP_BIND_CONFIRM
     void useItemBySlot(int backpackIndex, bool confirmed = false,
                        uint64_t unitTarget = 0);
     void useKeyringItem(int index, bool confirmed = false);
@@ -3099,10 +3419,16 @@ public:
     void completeItemUseOnUnit(uint64_t targetUnitGuid);
     /// Arm the item-picking cursor for a spell that must be cast at an item.
     void beginSpellItemTargeting(uint32_t spellId, const std::string& spellName);
+    void beginWrapItemTargeting(uint32_t paperId, const std::string& paperName); // P13 CMSG_WRAP_ITEM
     uint32_t getPendingItemTargetSourceItemId() const;
     void cancelItemTargeting();
     void completeItemUseOnItem(uint64_t targetItemGuid, bool confirmed = false);
     void replaceEnchant();
+    /// 4.1945 the waiting spell at the trade partner's "will not be traded" item (InventoryHandler).
+    bool castOnTradeTargetItem();
+    void replaceTradeEnchant();
+    uint32_t getTradeSpellOnPeerItem() const;
+    uint32_t getTradeSpellOnMyItem() const;
 
     /// Seconds until the server teleports the player out of an instance they
     /// are not valid for, or 0 when no such timer is running. The server sends
@@ -3115,6 +3441,7 @@ public:
     void openItemInBag(int bagIndex, int slotIndex);
     void readItemBySlot(int backpackIndex);
     void readItemInBag(int bagIndex, int slotIndex);
+    bool readLocalItem(uint32_t itemId); // 4.1027
     void destroyItem(uint8_t bag, uint8_t slot, uint8_t count = 1);
     void splitItem(uint8_t srcBag, uint8_t srcSlot, uint8_t count);
     void splitItemTo(uint8_t srcBag, uint8_t srcSlot,
@@ -3239,6 +3566,19 @@ public:
 
     // Guild Bank
     void openGuildBank(uint64_t guid);
+    /// 4.860 the local realm's guild bank requests: 0 buy tab, 1 deposit, 2 withdraw, 3 tab info.
+    void localGuildBankCommand(uint8_t kind, uint64_t vault, uint32_t amount, const std::string& text);
+    /// 4.861 a guild bank slot to or from the backpack (`cell` the backpack cell of a deposit; `item` the slot's item of a withdrawal).
+    void localLootRollVote(uint32_t roll, uint8_t vote); // 4.862
+    // the local realm's socketing: the paperdoll's item, a backpack cell's item, the worn item's gems, the request.
+    void openLocalSocketing(int equipSlot);
+    uint32_t localBackpackItemId(int cell) const;
+    std::array<uint32_t, 3> localSocketEnchantIds(uint64_t guid) const;
+    bool localSocketPrismatic(uint64_t guid) const; // P13 the worn item's PRISMATIC_ENCHANTMENT_SLOT (an extra socket)
+    void localSocketGems(int equipSlot, const std::array<uint32_t, 3>& gems);
+    /// 4.864 the local realm's equipment sets: 0 save (index, name, icon), 1 delete, 2 use.
+    void localEquipmentSetCommand(uint8_t kind, uint32_t index, const std::string& name = {}, const std::string& icon = {});
+    void localGuildBankItem(bool deposit, uint8_t tab, uint8_t slot, uint8_t cell, uint32_t item, uint32_t count);
     void closeGuildBank();
     void queryGuildBankTab(uint8_t tabId);
     void buyGuildBankTab();
@@ -3255,14 +3595,30 @@ public:
     void guildBankDepositFromInventory(uint8_t srcBag, uint8_t srcSlot);
     bool isGuildBankOpen() const;
     const GuildBankData& getGuildBankData() const;
+    /// 4.1874 MSG_GUILD_BANK_MONEY_WITHDRAWN's remaining gold (-1 unlimited); INT32_MIN when the server has not said.
+    int32_t getGuildBankRemainingMoney() const;
     uint8_t getGuildBankActiveTab() const;
     void setGuildBankActiveTab(uint8_t tab);
 
     // Auction House
-    void setLocalAuctionRealm(std::function<LocalRealm*()> provider) { localAuctionRealm_ = std::move(provider); localPartyDataRevision_=UINT64_MAX; localPartyDataRealm_=nullptr; localReadyDismissed_=0; }
+    void setLocalAuctionRealm(std::function<LocalRealm*()> provider) { localAuctionRealm_ = std::move(provider); localPartyDataRevision_=UINT64_MAX; localPartyDataRealm_=nullptr; localArenaTeamStatsRevision_=UINT64_MAX; localArenaTeamStatsRealm_=nullptr; localArenaTeamEventRevision_=UINT64_MAX; localArenaTeamEventOwner_=0; localArenaTeamEventView_={}; localArenaRosterEventRevision_=UINT64_MAX; localArenaRosterEventOwner_=0; localArenaTeamRosterRevision_=UINT64_MAX; localArenaTeamRosterRealm_=nullptr; localReadyDismissed_=0; }
     LocalRealm* localServiceRealm() const { return localExploration_ && localAuctionRealm_ ? localAuctionRealm_() : nullptr; }
+    uint64_t tabardDesigner_ = 0; std::array<uint8_t,5> tabardDesign_{}; // 4.1071
+    // a MSG_SAVE_GUILD_EMBLEM sent and not yet answered (TABARD_SAVE_PENDING), and the last CanSaveTabardNow
+    // answer announced (TABARD_CANSAVE_CHANGED) - TabardFrame_UpdateButtons runs on both.
+    bool tabardSavePending_ = false;
+    bool tabardCanSaveAnnounced_ = false;
+    // the last HasLFGRestrictions answer announced: PARTY_LFG_RESTRICTED, on which RaidFrame.lua:61 redraws (its
+    // convert-to-raid button is offered only without the dungeon finder's restrictions).
+    bool lfgRestrictedAnnounced_ = false;
+    bool openLocalBattlemaster(uint64_t guid);
+    void closeLocalBattlemaster();
+    uint64_t getLocalBattlemasterGuid() const;
+    bool isLocalBattlemasterArena() const;
     void refreshLocalAuctions(bool force = false);
     const ItemSlot* localBagSlot(int index, uint64_t* guid = nullptr);
+    /// 4.1004 a (container, 1-based slot) of the local backpack (0) or bag (1-4) as its 0-based cell, else -1.
+    int localContainerCell(int bag, int slot) const;
     void cacheLocalAuctionItem(uint32_t itemId);
     bool submitLocalAuction(uint32_t itemId, uint16_t count, uint32_t bid, uint32_t buyout,
                             uint32_t minutes, uint16_t stacks = 1);
@@ -3281,6 +3637,9 @@ public:
     void auctionPlaceBid(uint32_t auctionId, uint32_t amount);
     void auctionBuyout(uint32_t auctionId, uint32_t buyoutPrice);
     void auctionCancelItem(uint32_t auctionId);
+    void auctionMultisell(uint64_t itemGuid, uint32_t itemId, uint32_t stackCount, uint32_t numStacks, uint32_t bid,
+                          uint32_t buyout, uint32_t duration); // 4.1930
+    void cancelAuctionMultisell(); // 4.1930
     void auctionListOwnerItems(uint32_t offset = 0);
     void auctionListBidderItems(uint32_t offset = 0);
     bool isAuctionHouseOpen() const;
@@ -3381,11 +3740,17 @@ public:
         return itemRefundAsked_.count(itemGuid) != 0;
     }
 
+    /// 4.1931 ITEM_FIELD_FLAGS of a carried item (0 when unknown): REFUNDABLE 0x1000, BOP_TRADEABLE 0x100.
+    uint32_t getItemInstanceFlags(uint64_t guid) const {
+        auto it = onlineItems_.find(guid);
+        return it != onlineItems_.end() ? it->second.flags : 0u;
+    }
     bool isItemSoulbound(uint64_t guid) const {
         auto it = onlineItems_.find(guid);
         return it != onlineItems_.end() && (it->second.flags & 0x1u) != 0;
     }
     uint32_t getItemEntryByGuid(uint64_t guid) const {
+        if (localExploration_ && (guid & 0xFFFF000000000000ULL) == 0x4C0A000000000000ULL) return uint32_t(guid & 0xFFFFFFFFULL); // 4.864
         auto it = onlineItems_.find(guid);
         return (it != onlineItems_.end()) ? it->second.entry : 0;
     }
@@ -3448,6 +3813,7 @@ public:
     }
     // Returns the socket gem enchant IDs (3 slots; 0 = empty socket) for an item by GUID.
     std::array<uint32_t, 3> getItemSocketEnchantIds(uint64_t guid) const {
+        if (localExploration_) return localSocketEnchantIds(guid); // 4.863
         auto it = onlineItems_.find(guid);
         if (it == onlineItems_.end()) return {};
         return it->second.socketEnchantIds;
@@ -3598,6 +3964,14 @@ public:
     auto& comboPointsRef() { return comboPoints_; }
     auto& comboTargetRef() { return comboTarget_; }
     auto& isRestingRef() { return isResting_; }
+    /// 4.1927 PLAYER_FLAGS_PARTIAL_PLAY_TIME (0x1000) / _NO_PLAY_TIME (0x2000), which AzerothCore sets as the play time
+    /// limits pass (WorldSession::Update's SendPlayTimeWarning branch); PartialPlayTime() / NoPlayTime() answer them.
+    uint32_t& playTimeFlagsRef() { return playTimeFlags_; }
+    /// 4.1929 PLAYER_PET_SPELL_POWER, which GetPetSpellBonusDamage answers.
+    int32_t& petSpellPowerRef() { return petSpellPower_; }
+    [[nodiscard]] int32_t petSpellPower() const { return petSpellPower_; }
+    [[nodiscard]] bool partialPlayTime() const { return (playTimeFlags_ & 0x1000u) != 0; }
+    [[nodiscard]] bool noPlayTime() const { return (playTimeFlags_ & 0x2000u) != 0; }
     auto& playerArenaPointsRef() { return playerArenaPoints_; }
     auto& playerArmorRatingRef() { return playerArmorRating_; }
     auto& playerBlockPctRef() { return playerBlockPct_; }
@@ -3763,6 +4137,7 @@ public:
     auto& creatureSpawnCallbackRef() { return creatureSpawnCallback_; }
     auto& emoteAnimCallbackRef() { return emoteAnimCallback_; }
     auto& gameObjectDespawnCallbackRef() { return gameObjectDespawnCallback_; }
+    auto& gameObjectCustomAnimCallbackRef() { return gameObjectCustomAnimCallback_; }
     auto& gameObjectInfoCallbackRef() { return gameObjectInfoCallback_; }
     auto& gameObjectMoveCallbackRef() { return gameObjectMoveCallback_; }
     auto& gameObjectSpawnCallbackRef() { return gameObjectSpawnCallback_; }
@@ -3837,6 +4212,8 @@ public:
     /// mattered: "Not ready", "Not enough rage" and "You can't do that right
     /// now" arrive once per rejected keypress.
     void raiseUiError(const std::string& message);
+    /// 4.869 a fishing cast the application turns into the bobber's water point (the client's liquid heights).
+    uint32_t takeLocalFishingRequest() { const uint32_t spell = localFishingRequest_; localFishingRequest_ = 0; return spell; }
     void sendPing();
     void setTransportAttachment(uint64_t childGuid, ObjectType type,
                                 uint64_t transportGuid, const glm::vec3& localOffset,
@@ -3844,6 +4221,27 @@ public:
                                 bool offsetNeedsTransportResolution = false);
     void clearTransportAttachment(uint64_t childGuid);
     std::string guidToUnitId(uint64_t guid) const;
+    void syncLocalCharacterChannel(const LocalRealmPlayer& snapshot, Unit& unit); // P15
+    void presentLocalRemoteCast(const LocalRealmPlayer& snapshot, const LocalWorldContent& content); // P20 LAN267
+    void updateLocalPlayerEmotes(); // P20 LAN267 SMSG_EMOTE of the other characters
+    void updateLocalInspect(); // P20 LAN267 SMSG_INSPECT_TALENT
+    float updateLocalUnitMovement(uint64_t guid, float distance); // P20 LAN267 MSG_MOVE_* / SMSG_SPLINE_MOVE_* of another unit
+    void updateLocalQuestPushResults(); // P20 LAN267 MSG_QUEST_PUSH_RESULT of a shared quest's answers
+    void updateLocalLogout(); // P20 SMSG_LOGOUT_RESPONSE / SMSG_LOGOUT_COMPLETE / SMSG_LOGOUT_CANCEL_ACK from the realm's logout state
+    void updateLocalInstanceOwnership(); // P20 SMSG_UPDATE_INSTANCE_OWNERSHIP / SMSG_UPDATE_LAST_INSTANCE after a far teleport
+    void updateLocalThreatLists(); // P20 LAN268 SMSG_THREAT_UPDATE / SMSG_HIGHEST_THREAT_UPDATE / SMSG_THREAT_REMOVE / SMSG_THREAT_CLEAR
+    void updateLocalKillLog(); // P20 LAN268 SMSG_PVP_CREDIT / SMSG_PARTYKILLLOG from the owner's kill notices
+    void updateLocalCombatLogs(); // P20 LAN268 the log packets of the fights around this console (CombatLogs)
+    void updateLocalUnitNotices(); // P20 LAN268 SMSG_CANCEL_COMBAT / CANCEL_AUTO_REPEAT / FISH_ESCAPED / BREAK_TARGET / CLEAR_TARGET
+    void updateLocalSpellMods(); // P20 SMSG_SET_FLAT_SPELL_MODIFIER / SMSG_SET_PCT_SPELL_MODIFIER from the owner's modifiers
+    void updateLocalLootWindow(); // P20 LAN269 SMSG_LOOT_RESPONSE / LOOT_REMOVED / LOOT_CLEAR_MONEY / LOOT_RELEASE_RESPONSE of the open loot window
+    LocalLootWindowView localLootWindowShown_;
+    uint64_t localLootWindowsGuid_ = 0; // P20 LAN270 the character this client's LootWindows command was accepted for
+    float localCollisionHeight(uint8_t race, uint8_t gender, uint32_t mountDisplay, float scale); // P20 Unit::GetCollisionHeight
+    std::map<std::tuple<bool, uint8_t, uint8_t>, int32_t> localSpellModsShown_; uint64_t localSpellModsOwner_ = 0;
+    uint64_t localKillLogOwner_ = 0; uint32_t localKillLogSerial_ = 0;
+    uint64_t localOwnershipGuid_ = 0; uint32_t localOwnershipMap_ = 0;
+    uint32_t localLogoutSerial_ = 0; uint8_t localLogoutPhase_ = 0; uint64_t localLogoutOwner_ = 0; bool localLogoutRooted_ = false;
     Unit* getUnitByGuid(uint64_t guid);
     uint64_t resolveOnlineItemGuid(uint32_t itemId) const;
     void rebuildOnlineInventory();
@@ -4205,14 +4603,29 @@ private:
     bool localActionRanksInitialized_=false;
     bool localCombatInitialized_=false,localCombatState_=false;
     bool localExploration_ = false;
+    std::unordered_set<uint32_t> itemNameQueried_;  // 4.1968 CMSG_ITEM_NAME_QUERY sent once per item
+    uint32_t serverPhaseMask_ = 1; // 4.1498 SMSG_SET_PHASE_SHIFT (PHASEMASK_NORMAL until the server says otherwise)
+    uint32_t localDuelId_ = 0; uint8_t localDuelState_ = 0; // 4.850 the duel view last reported
+    bool localDuelOutside_ = false; // P20 LAN267 the out-of-bounds state last reported
+    bool localContactsPrimed_ = false; // 4.851 online/offline notices after the first list
+    std::set<uint32_t> localLootRollsStarted_, localLootRollsFinished_; uint64_t localLootRollRevision_ = 0; // 4.862
+    uint64_t localMasterLootRevision_ = 0; // 4.1492
+    uint64_t localEquipmentSetRevision_ = 0; // 4.864
+    bool localGuildBankShown_ = false; uint64_t localGuildBankRevision_ = 0; // 4.860
+    bool localChannelsJoined_ = false; // 4.857 the default channels' join once the realm knows the zone
+    uint64_t localGuildRevision_ = UINT64_MAX; uint32_t localGuildInviteId_ = 0; // 4.852
+    uint64_t localPetitionRevision_ = 0; uint32_t localPetitionOfferId_ = 0, localPetitionDeclineSerial_ = 0; // 4.962
     bool localAuctionRefreshing_ = false;
     std::unordered_map<uint64_t, std::array<uint32_t, kLocalEquipmentSlotCount>> localEquipmentVisuals_;
+    std::unordered_map<uint64_t, std::array<uint32_t, 19>> localMirrorImageVisuals_; // P20 the images drawn as their caster
+    std::unordered_map<uint64_t, std::array<uint8_t, 6>> localEmblemSeen_; // 4.1079 presence + the five emblem values
     std::unordered_map<uint64_t, LocalUnitPresentationState> localPresentationStates_;
     std::unordered_set<uint64_t> localGhostUnits_;
     uint64_t localCorpseVisualGuid_ = 0;
     LocalCastPresentationState localCastPresentation_;
     LocalProgressPresentationState localProgressPresentation_;
     uint32_t localCastCallbackSpellId_ = 0;
+    uint32_t localQueuedMeleeSpell_ = 0; // 3.41 the owner's CURRENT_MELEE_SPELL (a next-swing attack)
     uint32_t localMeleePresentationSerial_ = 0;
     std::array<float,2> localMeleePresentationSpeeds_{};
     bool localCastCommittedThisFrame_ = false;
@@ -4247,6 +4660,7 @@ private:
     ChatBubbleCallback chatBubbleCallback_;
     AddonEventCallback addonEventCallback_;
     InterfaceCommand   interfaceCommand_;
+    LocalNpcDialogueCallback localNpcDialogueCallback_;
     InterfaceQuery     interfaceQuery_;
     SpellIconPathResolver spellIconPathResolver_;
     IconPathResolver iconPathResolver_;
@@ -4391,6 +4805,7 @@ private:
 
     WorldEntryCallback worldEntryCallback_;
     KnockBackCallback knockBackCallback_;
+    LocalChargeCallback localChargeCallback_;
     CameraShakeCallback cameraShakeCallback_;
     AutoFollowCallback autoFollowCallback_;
     UnstuckCallback unstuckCallback_;
@@ -4496,8 +4911,26 @@ private:
 
     // Shapeshift form (from UNIT_FIELD_BYTES_1 byte 3)
     std::unordered_map<uint64_t,uint32_t> localFormVisuals_;
+    std::unordered_map<uint64_t,uint32_t> localTransformVisuals_; // 4.221
+    std::unordered_map<uint64_t,float> localScaleVisuals_; // 4.222
+    std::unordered_map<uint64_t,uint8_t> localNpcCastFails_; // P20 LAN273 the last Spell::SendInterrupted counter seen per creature
     float localRealmRunMultiplier_=-1.f;
+    uint8_t localPetTalentTree_ = 3, localPetTalentPointsMax_ = 0; // 4.382
+    std::vector<uint32_t> localPetTalentSpells_;
+    std::array<uint32_t, 4> localPetBarSpells_{};
+    std::vector<uint32_t> localPetBookSpells_; // 4.1497
+    std::unordered_map<uint32_t, std::pair<float, std::chrono::steady_clock::time_point>> localPetCooldowns_; // 4.1497 spell -> {seconds, at}
+    bool localRealmCanFly_ = false; // 4.373 CAN_FLY last applied from the authority
+    // P20 the DISABLE_GRAVITY / CAN_FLY a script gave the unit this client controls (applyLocalControlledMovement).
+    bool localControlledGravityOff_ = false, localControlledCanFly_ = false;
+    void applyLocalControlledMovement(uint32_t flags);
     uint8_t localRealmSlowPercent_=0; // strongest creature MOD_DECREASE_SPEED on the local character
+    int32_t localRealmSwimBonus_=0; // 4.870 the largest MOD_INCREASE_SWIM_SPEED
+    int32_t localBreathMs_=-1; int8_t localBreathScale_=0; // 4.871
+    int32_t localFatigueMs_=-1; int8_t localFatigueScale_=0; // 4.992
+    // the create values (Player::GetCreateHealth/Mana/Stat) of the last level seen, for SMSG_LEVELUP_INFO's deltas.
+    uint8_t localLevelUpLevel_=0; uint32_t localLevelUpHealth_=0, localLevelUpMana_=0; std::array<int32_t,5> localLevelUpStats_{};
+    std::array<uint32_t,19> localWornDurability_{}; // 4.872
     bool localControlRooted_=false;   // a creature stun/root holds MOVEMENTFLAG_ROOT
     // 2.36: a creature's fear (1) or confuse (2) drives the character, and the
     // last creature knockback applied.
@@ -4505,6 +4938,7 @@ private:
     bool localForcedMoveHasSource_=false,localKnockbackSeen_=false;
     glm::vec3 localForcedMoveFrom_{0.f};
     uint32_t localKnockbackSequence_=0;
+    uint32_t localChargeSequence_=0;bool localChargeSeen_=false; // 4.51
     uint8_t  shapeshiftFormId_ = 0;
     // Combo points (rogues/druids)
     uint8_t  comboPoints_ = 0;
@@ -4549,6 +4983,9 @@ private:
 
     // Summon state
     bool        pendingSummonRequest_ = false;
+    uint32_t    pendingGroundSpell_ = 0; // 4.369
+    bool        pendingGroundPetSpell_ = false;  // 4.1878 the pending ground spell is the pet's (CMSG_PET_CAST_SPELL)
+    uint8_t     pendingGroundVehicleSlot_ = 0; // 4.1543 the vehicle bar slot + 1 of a destination ability, 0: a spell
     uint64_t    summonerGuid_         = 0;
     std::string summonerName_;
     float       summonTimeoutSec_     = 0.0f;
@@ -4609,6 +5046,7 @@ private:
     std::unordered_map<uint64_t, float> recentLootMoneyAnnounceCooldowns_;
     uint64_t playerMoneyCopper_ = 0;
     uint32_t playerHonorPoints_ = 0;
+    uint32_t playerLifetimeHonorableKills_ = 0, playerTodayHonorableKills_ = 0; bool honorKillsSynced_ = false; // 4.888
     uint32_t playerArenaPoints_ = 0;
     int32_t playerArmorRating_ = 0;
     int32_t playerResistances_[6] = {};  // [0]=Holy,[1]=Fire,[2]=Nature,[3]=Frost,[4]=Shadow,[5]=Arcane
@@ -4667,6 +5105,18 @@ private:
 
     // Vehicle (WotLK): non-zero when player is seated in a vehicle
     uint32_t vehicleId_ = 0;
+    float externalVehiclePitch_ = 0.0f;  // 4.1970 the aim pitch reported for the driven vehicle
+    int externalAimDirection_ = 0;
+    float externalAimSendTimer_ = 0.0f;
+    float externalAimPending_ = 0.0f;
+    std::function<std::optional<float>(float, float)> terrainHeightQuery_;
+    std::unordered_map<uint64_t, uint32_t> playerVehicleIds_; // 4.1512 other players' own vehicle kits (SMSG_PLAYER_VEHICLE_DATA)
+    uint64_t levelGrantMentorGuid_ = 0;   // 4.1502 SMSG_PROPOSE_LEVEL_GRANT's mentor, answered by AcceptLevelGrant
+    uint32_t sheathState_ = 0;            // 4.1502 the SheathState this client last asked for (SHEATH_STATE_UNARMED at login)
+    uint32_t lastSentZoneId_ = 0;         // 4.1502 the zone CMSG_ZONEUPDATE last told the server
+    std::array<uint32_t, 8> serverTutorialFlags_{}; // 4.1508 SMSG_TUTORIAL_FLAGS' eight words (Player::m_Tutorials)
+    bool hasServerTutorialFlags_ = false;
+    bool accountDataTimesRequested_ = false; // 4.1502 CMSG_READY_FOR_ACCOUNT_DATA_TIMES sent on this connection
     struct LocalVehicleUiState {
         uint64_t guid=0,roster=0;
         uint8_t seat=0,usableMask=0;
@@ -4675,6 +5125,7 @@ private:
         std::array<uint32_t,6> cooldowns{};
         float yaw=0,pitch=0;
     } localVehicleUiState_;
+    uint32_t localOverrideSpellsSeen_ = 0; // P16 the override bar's OverrideSpellData id last shown (its page events)
     int localVehicleAimDirection_=0;
     double localVehicleAimLastTick_=0;
     ui::LocalVehicleAimInput localVehicleAimInput_;
@@ -4684,6 +5135,7 @@ private:
     bool arenaSortAscending_ = true;
 
     // Taxi / Flight Paths
+    std::chrono::steady_clock::time_point selfOneShotEmoteUntil_{};  // P20 noteSelfOneShotEmote
     std::unordered_map<uint64_t, bool> taxiNpcHasRoutes_;  // guid -> has new/available routes
     std::unordered_map<uint32_t, TaxiNode> taxiNodes_;
     std::vector<TaxiPathEdge> taxiPathEdges_;
@@ -4747,11 +5199,19 @@ private:
     std::vector<AuctionSortKey> localAuctionSort_;
     uint32_t localReadyDismissed_=0;
     std::function<LocalRealm*()> localAuctionRealm_;
+    uint32_t localFishingRequest_ = 0; // 4.869
+    mutable std::vector<game::ArenaTeamStats> localArenaTeamStats_;
+    mutable uint64_t localArenaTeamStatsRevision_ = UINT64_MAX;
+    mutable const LocalRealm* localArenaTeamStatsRealm_ = nullptr;
+    LocalArenaTeamView localArenaTeamEventView_;
+    mutable ArenaTeamRoster localArenaTeamRoster_;
+    mutable uint64_t localArenaTeamRosterRevision_ = UINT64_MAX;
+    mutable const LocalRealm* localArenaTeamRosterRealm_ = nullptr;
     mutable GroupListData localPartyData_;
     mutable uint64_t localPartyDataRevision_ = UINT64_MAX;
     mutable const LocalRealm* localPartyDataRealm_ = nullptr;
     uint64_t localAuctionFingerprint_ = 0;
-    std::array<ItemSlot, 24> localBagSlots_;
+    std::array<ItemSlot, 192> localBagSlots_; // 4.1004 a cell per backpack and bag slot (4.1007 and keyring slot)
     std::unordered_map<uint64_t, std::string> localAuctionNames_;
     // Routing: which result vector to populate from next SMSG_AUCTION_LIST_RESULT
     enum class AuctionResultTarget { BROWSE, OWNER, BIDDER };
@@ -4825,10 +5285,41 @@ private:
     int selectedGuildRank_ = 1;
     PendingGuildRank pendingGuildRank_;
     std::vector<CurrencyType> currencyTypes_;
+    std::vector<CurrencyCategory> currencyCategories_; // 4.1887 CurrencyCategory.dbc, in its record order
     bool currencyTypesLoaded_ = false;
     std::unordered_map<uint32_t, BattlemasterEntry> battlemasterList_;
     std::vector<BattlemasterEntry> battlegroundTypes_;  // arenas filtered out, id-ordered
     bool battlemasterListLoaded_ = false;
+    mutable std::array<BgQueueSlot, 3> localBgUiQueues_{};
+    mutable std::array<uint64_t, 3> localBgUiTickets_{};
+    mutable uint64_t localBgUiOwner_ = 0;
+    mutable std::vector<AvailableBgInfo> localBgAvailable_;
+    uint32_t localBgRequestedProfile_ = 0;
+    uint64_t localBgBattlemasterGuid_ = 0;
+    uint64_t localBgEventRevision_ = UINT64_MAX, localBgEventOwner_ = 0;
+    uint64_t localArenaTeamEventRevision_ = UINT64_MAX, localArenaTeamEventOwner_ = 0;
+    uint64_t localArenaRosterEventRevision_ = UINT64_MAX, localArenaRosterEventOwner_ = 0;
+    mutable BgScoreboardData localArenaScoreboard_;
+    LocalArenaScoreView localArenaScoreEventView_;
+    mutable std::unordered_map<uint32_t,uint32_t> localWsgWorldStates_;
+    mutable uint32_t localWsgWorldStateMap_=0;
+    mutable std::optional<uint32_t> localWsgRemainingMs_;
+    std::unordered_map<uint32_t,uint32_t> localWsgEventStates_;
+    uint32_t localWsgEventMap_=0,localWsgEventSecond_=0;
+    bool refreshLocalWsgWorldStates() const;
+    void updateLocalWsgWorldStateEvents();
+    uint64_t localBgSpiritEventGuid_=0;
+    uint32_t localBgSpiritEventPosition_=0;
+    bool refreshLocalBattlegroundQueues() const;
+    void updateLocalBattlegroundClientEvents();
+    void updateLocalLfgClientEvents(); // 4.917
+    void updateLocalCalendarClientEvents(); // 4.920
+    void updateLocalTicketClientEvents(); // P20 SMSG_GMTICKET_*
+    void presentLocalLoginFeatures(); // P20 SMSG_FEATURE_SYSTEM_STATUS / SMSG_LEARNED_DANCE_MOVES at the local login
+    uint32_t localTicketLastSerial_ = 0; // P20
+    uint32_t localLfgLastSerial_ = 0;
+    uint32_t localCalendarLastSerial_ = 0; // 4.920
+    void updateLocalArenaTeamClientEvents();
     std::unordered_map<uint32_t, uint32_t>    achievementCategoryCache_;  // achievementId → Achievement_Category.dbc ID
     // Achievement ids per category, in the DBC's own order - the panel lists a
     // category by index, so the order has to be stable across calls.
@@ -4841,6 +5332,15 @@ private:
     bool achievementCategoriesLoaded_ = false;
     bool glyphPropertiesLoaded_ = false;
     std::unordered_map<uint32_t, uint32_t> glyphSpellCache_;
+    std::unordered_map<uint32_t, uint8_t> glyphTypeCache_;
+    std::array<uint8_t, MAX_GLYPH_SLOTS> glyphSocketTypes_{255, 255, 255, 255, 255, 255};
+    // per-specialization action bars (the reference keeps character_action
+    // rows per spec): the bar of the group not in use, and which group `actionBar`
+    // belongs to. Saved in the character config beside the bar.
+    std::array<ActionBarSlot, ACTION_BAR_SLOTS> inactiveActionBar_{};
+    bool inactiveActionBarValid_ = false;
+    uint8_t actionBarGroup_ = 0;
+    uint32_t pendingGlyphItem_ = 0;
     std::unordered_map<uint32_t, std::vector<AchievementCriterion>> achievementCriteria_;
     std::unordered_map<uint32_t, AchievementCriterionIndex> achievementCriterionById_;
     bool achievementCriteriaLoaded_ = false;
@@ -4853,6 +5353,12 @@ private:
     std::unordered_map<uint32_t, uint32_t> achievementDates_;
     // Criteria progress: criteriaId → current value (from SMSG_CRITERIA_UPDATE)
     std::unordered_map<uint32_t, uint64_t> criteriaProgress_;
+    // the local realm's achievements already handed to the interface (SMSG_ALL_ACHIEVEMENT_DATA once, then
+    // SMSG_ACHIEVEMENT_EARNED / SMSG_CRITERIA_UPDATE as they change).
+    size_t localAchievementsSeen_ = 0; uint64_t localCriteriaDigest_ = 0; bool localAchievementsSynced_ = false;
+    uint32_t localExploredRevision_ = 0; // 4.877 the latest discovery already announced
+    uint32_t localXpLogRevision_ = 0; // 4.1016 the latest experience gain already announced
+    void syncLocalAchievements(const LocalRealmPlayer& snapshot);
     void handleAllAchievementData(network::Packet& packet);
 
     // Per-player achievement data from SMSG_RESPOND_INSPECT_ACHIEVEMENTS
@@ -4904,6 +5410,7 @@ private:
     WorldConnectFailureCallback onFailure;
     CharCreateCallback charCreateCallback_;
     CharDeleteCallback charDeleteCallback_;
+    CharRenameCallback charRenameCallback_;
     CharLoginFailCallback charLoginFailCallback_;
     uint8_t lastCharDeleteResult_ = 0xFF;
     bool pendingCharDeleteResponse_ = false;
@@ -4967,6 +5474,24 @@ private:
 
     // ---- Weather state (SMSG_WEATHER) ----
     uint32_t weatherType_ = 0;       // 0=clear, 1=rain, 2=snow, 3=storm
+    GmSurvey gmSurvey_;              // 4.1894
+    TokenList tokenList_;            // 4.1895
+    GlyphSockets glyphSockets_;      // 4.1895
+    CombatLogStore combatLogStore_;  // 4.1895
+    ArenaOpponents arenaOpponents_;  // 4.1895
+    GmChat gmChat_;                  // 4.1895
+    BattlefieldVehicles battlefieldVehicles_;   // 4.1896
+    bool battlefieldVehiclesLoaded_ = false;
+    bool tokenCategoriesLoaded_ = false;
+    bool gmSurveyLoaded_ = false;
+    uint32_t weatherState_ = 0;      // 4.1894 the WeatherState as sent (0 fine, 1 fog, 3..8, 22/41/42, 86, 90, 106)
+    bool localWeatherKnown_ = false; // 4.1030 the local realm sent a zone weather
+    uint32_t localDrunkState_ = UINT32_MAX; // 4.1032 the last inebriation threshold shown
+    uint64_t localQuestPoiKey_ = 0; // 4.1036 the quest log and map the quest POIs were built for
+    bool localInstanceInvalid_ = false;
+    bool localPendingBind_ = false; // 4.1043 the instance lock prompt shown
+    std::unordered_map<uint64_t,uint32_t> localAddonPoses_; // 4.1055 the creatures held in their stand state (4.1088 its animation)
+    std::unordered_map<uint64_t, uint8_t> localAppearanceHidden_; // 4.1040 PLAYER_FLAGS_HIDE_HELM / HIDE_CLOAK by character // 4.1035 the homebind timer message shown
     float weatherIntensity_ = 0.0f;  // 0.0 to 1.0
 
     // ---- Light override (SMSG_OVERRIDE_LIGHT) ----
@@ -5003,6 +5528,7 @@ private:
 
     NpcDeathCallback npcDeathCallback_;
     UnitRenderInstanceResolver unitRenderInstanceResolver_;
+    UnitScaleCallback unitScaleCallback_;
     NpcAggroCallback npcAggroCallback_;
     NpcRespawnCallback npcRespawnCallback_;
     StandStateCallback standStateCallback_;
@@ -5016,6 +5542,17 @@ private:
     bool suppressMeleeSwingAnim_ = false;
     // lastMeleeSwingMs_ moved to CombatHandler
     SpellCastAnimCallback spellCastAnimCallback_;
+    std::unordered_map<uint64_t,uint32_t> localSpiritChannelUnits_;
+    std::unordered_map<uint64_t,uint32_t> localCharacterChannels_; // P15 character -> the script channel shown (syncLocalCharacterChannel)
+    // P20 another character's cast as presented (presentLocalRemoteCast): the spell, its cast sequence and pushback, the
+    // last successful cast's revision.
+    struct LocalRemoteCastShown { uint32_t spell=0, sequence=0, pushback=0, revision=0; bool channel=false; };
+    std::unordered_map<uint64_t,LocalRemoteCastShown> localRemoteCasts_;
+    std::unordered_map<uint64_t,std::array<float,4>> localDancingPlayers_; // P20 EMOTE_STATE_DANCE: where each dancer stood
+    uint32_t localInspectRevisionSeen_=0; uint64_t localInspectPending_=0; // P20 LAN267
+    std::unordered_map<uint64_t,LocalUnitMovement> localUnitMovements_; // P20 LAN267 each unit's movement state as presented
+    std::unordered_map<uint64_t,LocalNpcThreatList> localThreatShown_; // P20 LAN268 each creature's threat list as presented
+    uint32_t localInspectAchievementsSeen_=0; uint64_t localInspectAchievementsPending_=0; // P20 LAN267
     SpellCastFailedCallback spellCastFailedCallback_;
     UnitAnimHintCallback unitAnimHintCallback_;
     UnitMoveFlagsCallback unitMoveFlagsCallback_;
@@ -5054,6 +5591,7 @@ private:
     OpenLfgCallback openLfgCallback_;
     uint32_t currentMountDisplayId_ = 0;
     uint32_t mountAuraSpellId_ = 0;       // Spell ID of the aura that caused mounting (for CMSG_CANCEL_AURA fallback)
+    uint8_t localAuthorityStandState_ = 0; // 3.72 the local realm's last stand state for this character
     bool playerDead_ = false;
     bool releasedSpirit_ = false;
     uint32_t corpseMapId_ = 0;
@@ -5068,6 +5606,12 @@ private:
     // event; CORPSE_IN_RANGE and CORPSE_OUT_OF_RANGE are edges, and FrameXML
     // raises its reclaim prompt from them.
     bool corpseInRangeAnnounced_ = false;
+    // MSG_CORPSE_QUERY named the corpse's own map apart from the map of the walk-to point: the corpse lies in a
+    // dungeon and the point is its entrance (AzerothCore QueryHandler.cpp:243-269). Reaching that entrance raises
+    // CORPSE_IN_INSTANCE, FrameXML's RECOVER_CORPSE_INSTANCE prompt ("enter the instance"), and leaving it the
+    // CORPSE_OUT_OF_RANGE that hides it.
+    bool corpseInInstance_ = false;
+    bool corpseInInstanceAnnounced_ = false;
     // Where the server says the spirit healer is - the graveyard a release
     // would send the player to. SMSG_DEATH_RELEASE_LOC carries it and it used
     // to be read and logged and nothing else, so this client knew exactly where
@@ -5122,6 +5666,7 @@ private:
 
     // ---- UI error frame callback ----
     UIErrorCallback uiErrorCallback_;
+    TextEmoteSoundCallback textEmoteSoundCallback_;
 
     // ---- Reputation change callback ----
     RepChangeCallback repChangeCallback_;
@@ -5161,10 +5706,43 @@ private:
     uint64_t    areaSpiritHealerGuid_ = 0;
     float       areaSpiritHealerSeconds_ = 0.0f;
 
+    // ---- 4.1490 external realm sync state (see the accessors above) ----
+    std::array<AccountDataSlot, kAccountDataSlots> accountData_{};
+    std::array<uint32_t, kAccountDataSlots> serverAccountDataTimes_{};
+    bool instanceOwnershipSaved_ = false;
+    std::vector<uint32_t> savedInstanceMaps_;
+    std::unordered_map<uint64_t, CorpseLooters> corpseLooters_;
+    uint8_t  vehicleComboPoints_ = 0;
+    uint64_t vehicleComboTarget_ = 0;
+    uint8_t  complaintSystemStatus_ = 0;
+    bool     voiceChatEnabledByServer_ = false;
+    float    corpseMapPosition_[4] = {0, 0, 0, 0};
+    bool     corpseMapPositionKnown_ = false;
+    std::unordered_set<uint64_t> mirrorImageRequested_; // 4.1919 images already asked about (CMSG_GET_MIRRORIMAGE_DATA)
+    uint32_t playTimeFlags_ = 0; // 4.1927 the player's PARTIAL_PLAY_TIME / NO_PLAY_TIME bits
+    int32_t petSpellPower_ = 0;  // 4.1929 PLAYER_PET_SPELL_POWER
+    uint32_t auctionPendingSales_ = 0;
+    void registerExternalSyncHandlers(); ///< 4.1490 the server messages above
+    void handleUpdateAccountData(network::Packet& packet);
+    // account data wiring: the WTF cache files, the upload queue and the macro slots.
+    std::array<uint32_t, kAccountDataSlots> accountDataRevision_{};
+    std::array<std::string, kAccountDataSlots> accountDataQueued_{};
+    std::array<float, kAccountDataSlots> accountDataQueuedAge_{};
+    uint32_t accountDataQueuedMask_ = 0;
+    std::string accountDataCachePath(uint32_t type) const;
+    void loadAccountDataCache(uint32_t type);
+    void writeAccountDataCache(uint32_t type) const;
+    void applyAccountMacros(uint32_t type);
+    std::string serializeMacroSlot(uint32_t type) const;
+    void flushAccountDataUploads(float deltaTime);
+
     // ---- WotLK Calendar: pending invite counter ----
+    std::vector<uint64_t> calendarMassInvitees_; ///< SMSG_CALENDAR_FILTER_GUILD / ARENA_TEAM members to invite (4.920)
     uint32_t    calendarPendingInvites_ = 0; ///< Unacknowledged calendar invites (SMSG_CALENDAR_SEND_NUM_PENDING)
     /// The whole calendar, as of the server's last answer to a request for it.
     CalendarData calendarData_;
+    std::set<uint64_t> calendarAlarmed_;   // 4.1928 events whose CALENDAR_EVENT_ALARM has rung
+    float calendarAlarmTimer_ = 0.f;
     /// One event in full, as of the last one opened.
     CalendarEventDetail calendarEventDetail_;
 
@@ -5173,6 +5751,9 @@ private:
     std::unordered_map<SpellModKey, int32_t, SpellModKeyHash> spellFlatMods_;
     std::unordered_map<SpellModKey, int32_t, SpellModKeyHash> spellPctMods_;
 };
+
+/// 4.1905 a ResponseCodes value (character create / rename / customize / faction change) as text, or nullptr.
+const char* charResponseText(uint8_t code);
 
 } // namespace game
 } // namespace wowee

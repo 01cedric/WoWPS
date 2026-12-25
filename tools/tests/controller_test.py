@@ -17,21 +17,33 @@ with tempfile.TemporaryDirectory() as d:
 #include <cstdint>
 #include <cassert>
 #include <iostream>
-namespace game { struct ActionBarSlot {enum Type{EMPTY,SPELL,ITEM,MACRO};Type type=EMPTY;uint32_t id=0;bool isEmpty()const{return type==EMPTY||!id;}};namespace slots {constexpr int kCursorNoSource=-99;}}
+#include <vector>
+namespace game { struct ActionBarSlot {enum Type{EMPTY,SPELL,ITEM,MACRO,EQUIPMENT_SET};Type type=EMPTY;uint32_t id=0;bool isEmpty()const{return type==EMPTY||!id;}};namespace slots {constexpr int kCursorNoSource=-99;}}
 struct lua_State {int slot=1;};
 int luaL_checknumber(lua_State* L,int){return L->slot;}
-enum class CursorType{NONE,SPELL,ITEM,MACRO,ACTION,MONEY};
+enum class CursorType{NONE,SPELL,ITEM,MACRO,ACTION,MONEY,EQUIPMENTSET};
 CursorType s_cursorType=CursorType::NONE;uint32_t s_cursorId=0;int s_cursorSlot=0,s_cursorBag=0,s_cursorSplit=0;uint64_t s_cursorMoney=0;
-std::string icon;struct Held{int n=0;};Held held;Held& cursorItemSlot(){return held;}
+std::string icon;struct CursorItemSlot{int bag=-1;int slot=0;bool equipped=false;};CursorItemSlot held;CursorItemSlot& cursorItemSlot(){return held;}
 namespace wowee::ui {void frameXmlSetCursorItem(const std::string& s){icon=s;}}
 void setCursorType(lua_State*,CursorType t){s_cursorType=t;if(t==CursorType::NONE){assert(icon.empty()&&s_cursorId==0&&s_cursorSlot==0);}}
 struct Info{int displayInfoId=1;};
 struct Handler {std::array<game::ActionBarSlot,12> bar{};int changes=0;
 const auto& getActionBar(){return bar;}void setActionBarSlot(int i,game::ActionBarSlot::Type t,uint32_t id){bar[i]={t,id};++changes;}
 std::string getSpellIconPath(uint32_t){return "spell";}const Info* getItemInfo(uint32_t){static Info i;return &i;}std::string getItemIconPath(int){return "item";}
+const void* localServiceRealm(){return nullptr;}
+bool localBonusPageActive()const{return false;}void fireAddonEvent(const std::string&,const std::vector<std::string>&){}
 }handler;
 Handler* getGameHandler(lua_State*){return &handler;}
+// 4.1516 the production functions now reconcile the local spell cursor and leave the vehicle bar alone while a
+// vehicle is driven: no vehicle and nothing to reconcile in this fixture.
+void reconcileLocalSpellCursor(lua_State*,Handler*){}
+struct VehicleView{bool active()const{return false;}};
+VehicleView localVehicleView(const void*){return {};}
+int localVehicleActionIndex(int){return -1;}
 bool localRealmSpell(lua_State*,int,uint32_t&,std::string&){return false;}
+// 4.1948 equipment-set actions: none in this fixture.
+const void* equipmentSetById(Handler*,uint32_t){return nullptr;}
+std::string equipmentSetIcon(const void*){return {};}
 '''+function('clearCursorItem')+'\n'+function('lua_PickupAction')+'\n'+function('lua_PlaceAction')+'''
 int main(){lua_State L;handler.bar[0]={game::ActionBarSlot::SPELL,10};lua_PickupAction(&L);assert(handler.bar[0].isEmpty()&&s_cursorId==10&&icon=="spell");
 L.slot=2;handler.bar[1]={game::ActionBarSlot::SPELL,20};lua_PlaceAction(&L);assert(handler.bar[1].id==10&&s_cursorType==CursorType::NONE&&icon.empty());

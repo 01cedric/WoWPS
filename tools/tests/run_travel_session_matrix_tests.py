@@ -76,7 +76,11 @@ for token in (
     "p.transportEntry = 0;", "p.transportOffsetX = p.transportOffsetY = p.transportOffsetZ = 0;",
 ):
     assert token in travel_clear, token
-assert local.count("clearLocalTravelMotion(*p);") >= 1
+# 4.1546 the fall death runs through Player::EnvironmentalDamage (environmentalDamage in
+# local_npc_spell_impact.inc), which ends the travel motion and captures the corpse there.
+impact = (root / "include/game/local_npc_spell_impact.inc").read_text()
+environmental = body(impact, "uint32_t environmentalDamage(", "\n    }\n")
+assert "clearLocalTravelMotion(p);localCaptureCorpse(p);" in environmental
 assert local.count("clearLocalTravelMotion(*target);") >= 1
 assert local.count("localCaptureCorpse(*p);") >= 1
 assert local.count("localCaptureCorpse(*target);") >= 1

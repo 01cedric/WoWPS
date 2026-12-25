@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Fetch the pinned, hash-verified original world script SQL inputs.
 
-No SQL is executed. The manifest beside this script pins every downloaded byte.
+No SQL is executed. The manifest beside this script pins every downloaded byte (baseSha256: the base dump).
+The archive it writes holds the base dumps; run build_updated_source_archives.py <azerothcore checkout> afterwards
+to apply the pin's data/sql/updates/db_world (the manifest's sha256 is then the updated member's).
 The emitted tar.gz has deterministic filenames, timestamps and ownership.
 """
 from __future__ import annotations
@@ -58,7 +60,8 @@ def main():
         else:
             with urllib.request.urlopen(row["url"], timeout=60) as response:
                 data = response.read(64 * 1024 * 1024 + 1)
-        verify(data, row, name)
+        # the download is the base dump; build_updated_source_archives.py applies the pin's updates afterwards
+        verify(data, {"bytes": row.get("baseBytes", row["bytes"]), "sha256": row.get("baseSha256", row["sha256"])}, name)
         return name, data
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:

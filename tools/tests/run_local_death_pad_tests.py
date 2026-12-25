@@ -13,8 +13,11 @@ prefix=r'''
 #include <cstdio>
 constexpr unsigned ORBIS_PAD_BUTTON_SQUARE=1,ORBIS_PAD_BUTTON_TRIANGLE=2;
 constexpr int ImGuiKey_GamepadFaceLeft=1,ImGuiKey_1=2;
-struct Player {bool dead=false,ghost=false;};
+struct Player {bool dead=false,ghost=false;unsigned resurrectGuid=0;};
 struct Realm { Player player;int requests=0;bool near=false;
+ int releases=0;
+ bool canSelfRes(){return false;}
+ bool respawn(){++releases;return player.ghost=true;}
  Player* localPlayer(){return &player;}
  bool reclaimCorpse(){++requests;if(near){player.dead=player.ghost=false;}return near;}
 } authority;
@@ -42,7 +45,9 @@ int main(){
  // Living characters retain normal world/bar input.
  c.navigate();assert(c.actions==1&&authority.requests==2);
  // Unreleased body never reclaims or executes combat/bar input.
- authority.player={true,false};c.navigate();assert(authority.requests==2&&c.actions==1);
+ authority.player={true,false};assert(c.navigate());assert(authority.requests==2&&c.actions==1);
+ assert(authority.releases==1&&authority.player.ghost);
+ authority.player={true,false,42};assert(!c.navigate());assert(authority.releases==1);
  // Ghost movement itself does not emit a recovery request; map stays usable.
  authority.player={true,true};platform::ps4::pad.pressed=0;c.map=true;
  assert(c.navigate()&&authority.requests==2);c.map=false;

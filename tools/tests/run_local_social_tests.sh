@@ -13,3 +13,6 @@ if [ "${SANITIZE:-0}" = 1 ]; then SAN_FLAGS=(-fsanitize=address,undefined -fno-o
     "$ROOT/src/pipeline/dbc_loader.cpp" "$ROOT/src/core/logger.cpp" \
     -Wl,--gc-sections -pthread -o "$TEST_DIR/local_social_test"
 "$TEST_DIR/local_social_test"
+"${CXX:-c++}" -std=c++20 -O1 -g "${SAN_FLAGS[@]}" -I"$ROOT/include" -I"$ROOT/extern" -I"$ROOT/extern/glm" \
+    "$ROOT/tools/tests/local_friend_info_test.cpp" -o "$TEST_DIR/local_friend_info_test"
+"$TEST_DIR/local_friend_info_test"

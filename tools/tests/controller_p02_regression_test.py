@@ -33,25 +33,65 @@ extern "C" {
 #include "ui/local_pad_focus.hpp"
 #include "game/local_target_selection.hpp"
 #include <vector>
-struct Npc { uint64_t guid=5; bool dead=false,hostile=true; int mapId=0,instanceId=0; float x=0,y=0,z=0; };
-struct Player { int mapId=0,instanceId=0; float x=0,y=0,z=0; };
+#include <optional>
+#include <string>
+// 4.1516 the production policy now also covers corpse recovery, vehicles, battleground flags and nodes, nearby
+// objects, summoned questgivers, barber chairs, guild vaults and Lightwells; this fixture stubs them as absent.
+struct Npc { uint64_t guid=5; bool dead=false,hostile=true,npcSpiritHealer=false; int mapId=0,instanceId=0; float x=0,y=0,z=0; };
+struct Player { int mapId=0,instanceId=0; float x=0,y=0,z=0; bool dead=false,ghost=false; uint64_t resurrectGuid=0,vehicleGuid=0; };
 struct Mailbox { uint64_t guid=99; };
-namespace game { bool mailboxAvailable=true; const Mailbox* nearbyLocalMailbox(int, Player) { static Mailbox m; return mailboxAvailable?&m:nullptr; } }
-struct Handler { int mail=0; void openMailbox(uint64_t id) { assert(id==99); ++mail; } } handler;
-struct Realm { int attacks=0; uint64_t last=0; void attack(uint64_t id) { ++attacks; last=id; } } realm;
+struct NearbyObject { uint64_t guid=0; uint32_t entry=0,id=0; std::string name; };
+namespace game { enum class LocalPetKind { Pet, Totem }; }
+struct Pet { game::LocalPetKind kind=game::LocalPetKind::Pet; uint32_t entry=0; bool dead=false; int mapId=0,instanceId=0; float x=0,y=0,z=0; uint64_t guid=0; };
+struct ImVec2 { float x=0,y=0; ImVec2(float a,float b):x(a),y(b){} };
+struct DrawList { void AddText(ImVec2,unsigned,const char*){} };
+namespace ImGui { inline DrawList* GetForegroundDrawList(){ static DrawList d; return &d; } }
+#define IM_COL32(r,g,b,a) 0u
+struct Io { ImVec2 DisplaySize{0.f,0.f}; } io;
+namespace game {
+bool mailboxAvailable=true;
+const Mailbox* nearbyLocalMailbox(int, Player) { static Mailbox m; return mailboxAvailable?&m:nullptr; }
+struct LocalObjectTemplate { std::string name; };
+inline int localLightwellRank(uint32_t){ return 0; }
+constexpr float kLocalObjectInteractionDistance=5.f, kLocalBarberChairUseDistance=2.f;
+struct Chair {}; struct Vault {};
+inline const Chair* localBarberChairNear(const Player&,float){ return nullptr; }
+inline uint64_t localBarberChairGuid(const Chair&){ return 0; }
+inline const Vault* localGuildVaultNear(const Player&){ return nullptr; }
+inline uint64_t localGuildVaultGuid(const Vault&){ return 0; }
+}
+struct Handler { int mail=0; void openMailbox(uint64_t id) { assert(id==99); ++mail; }
+    void interactWithGameObject(uint64_t){ assert(false); } void openGuildBank(uint64_t){ assert(false); } } handler;
+struct Realm { int attacks=0; uint64_t last=0; void attack(uint64_t id) { ++attacks; last=id; }
+    void answerResurrect(bool){} bool canReclaimCorpse()const{return false;} void spiritResurrect(uint64_t){} void reclaimCorpse(){}
+    bool canSelfRes()const{return false;} void selfRes(){}
+    std::optional<NearbyObject> nearbyBattlegroundFlag()const{return std::nullopt;}
+    std::optional<NearbyObject> nearbyArathiBasinNode()const{return std::nullopt;}
+    bool objectTemplate(uint32_t,game::LocalObjectTemplate&)const{return false;}
+    const NearbyObject* nearbyGameObject()const{return nullptr;}
+    std::optional<NearbyObject> nearbyTransientQuestgiver()const{return std::nullopt;}
+    void useArathiBasinNode(uint64_t){ assert(false); }
+    std::vector<Pet> pets()const{return {};} void interact(uint64_t){ assert(false); } } realm;
 int interactions=0;
 void dispatch(bool hostile, bool dead, bool exists, bool mail, bool contextual) {
     Npc npc; npc.hostile=hostile; npc.dead=dead;
     auto target=[&]() -> const Npc* { return exists?&npc:nullptr; };
     auto interactWith=[&](const Npc&) { ++interactions; };
+    auto leaveVehicle=[&]() { assert(false); };
+    auto useVehicleSlot=[&](int) { assert(false); };
+    auto useLocalRealmObject=[&](uint32_t) { assert(false); };
+    auto interact=[&]() { assert(false); };
+    int localVehicleAbilitySlot_=0;
     auto* gameHandler=&handler; auto* localRealm_=&realm;
     uint64_t localRealmTarget_=exists?npc.guid:0;
-    int content=0; Player self;
+    int content=0; Player self; const bool keys=true;
     game::mailboxAvailable=mail;
+    (void)localVehicleAbilitySlot_; (void)keys;
 ''' + mail_policy + primary + r'''
     primaryAction(contextual);
 }
-namespace platform::ps4 { bool text=false,keyboard=false; bool inputTextFocus(){return text;} bool keyboardCapturesInput(){return keyboard;} }
+namespace platform::ps4 { bool text=false,keyboard=false,mapper=false; bool inputTextFocus(){return text;} bool keyboardCapturesInput(){return keyboard;}
+    bool inputExternalMapper(){return mapper;} }
 struct Frame { bool enabled=true; bool ready()const{return enabled;} } localFrameXml_;
 struct Pad { bool connected=true; unsigned pressed=1; } targetPad;
 constexpr unsigned ORBIS_PAD_BUTTON_TRIANGLE=1;
@@ -59,6 +99,7 @@ bool targetPress(bool keys) { bool toggleTarget=false;
 ''' + triangle + r'''
 return toggleTarget; }
 bool s_relativeMode=false,s_lookEngaged=false,s_inWorld=true,s_cursorMode=false,s_textFocus=false,s_uiFocus=false,s_applicationKeyboardOpen=false;
+bool s_externalMapper=false,s_mouselook=true;
 unsigned s_menuOwners=0;
 ''' + r'''
 struct LuaEngine { lua_State* L; lua_State* getState(){return L;} };
@@ -94,13 +135,21 @@ int main() {
     platform::ps4::keyboard=true; assert(!targetPress(true)); platform::ps4::keyboard=false;
     targetPad.connected=false; assert(!targetPress(true)); targetPad.connected=true;
     targetPad.pressed=0; assert(!targetPress(true));
-    std::cout << "PASS production Triangle ownership: blocked by panels, text focus, keyboard and disconnected pad\n";
+    targetPad.pressed=1; platform::ps4::mapper=true; assert(!targetPress(true)); platform::ps4::mapper=false;
+    assert(targetPress(true));
+    std::cout << "PASS production Triangle ownership: blocked by panels, text focus, keyboard, disconnected pad and ConsolePort's mapper\n";
     assert(!inputCameraLooking() && !inputCursorVisible());
     s_cursorMode=true; assert(inputCursorVisible());
     s_relativeMode=true; assert(inputCameraLooking() && !inputCursorVisible());
     s_relativeMode=false; s_lookEngaged=true; assert(inputCameraLooking() && !inputCursorVisible());
     s_menuOwners=1; s_applicationKeyboardOpen=true; assert(!inputCursorVisible());
     s_lookEngaged=false; assert(!inputCameraLooking() && inputCursorVisible());
+    s_menuOwners=0; s_applicationKeyboardOpen=false; s_cursorMode=false;
+    assert(!inputCursorVisible());
+    s_externalMapper=true; assert(!inputCursorVisible());   // mapper, mouse-look on: no cursor
+    s_mouselook=false; assert(inputCursorVisible());        // MouselookStop: the cursor comes back
+    s_externalMapper=false; assert(!inputCursorVisible());  // and without the mapper it is ignored
+    s_mouselook=true;
     std::cout << "PASS production cursor policy: pointer mode visible, relative/stick camera look hidden, UI restored after look\n";
     using wowee::ui::localTargetOwnsShoulders;
     assert(localTargetOwnsShoulders(5,false,false,true));

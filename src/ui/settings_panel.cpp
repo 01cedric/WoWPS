@@ -1084,6 +1084,20 @@ constexpr FieldBinding kFieldBindings[] = {
     {.key = "autoloot",     .asBool = &SettingsPanel::pendingAutoLoot},
     {.key = "autosellgrey", .asBool = &SettingsPanel::pendingAutoSellGrey},
     {.key = "autorepair",   .asBool = &SettingsPanel::pendingAutoRepair},
+    {.key = "solobalance",     .asBool = &SettingsPanel::pendingSoloBalance},
+    {.key = "solocompanion",   .asBool = &SettingsPanel::pendingSoloCompanion},
+    {.key = "solodanger",      .asBool = &SettingsPanel::pendingSoloDanger},
+    {.key = "soloskillgain",   .asBool = &SettingsPanel::pendingSoloSkillGain},
+    {.key = "soloprofessions", .asBool = &SettingsPanel::pendingSoloProfessions},
+    {.key = "soloxprate",      .asInt  = &SettingsPanel::pendingSoloXpRate},
+    {.key = "soloinstances",   .asBool = &SettingsPanel::pendingSoloInstances},
+
+    // --- Controller and Playerbots ---
+    {.key = "stickdeadzone",   .asFloat = &SettingsPanel::pendingStickDeadzone},
+    {.key = "lookspeed",       .asFloat = &SettingsPanel::pendingLookSpeed},
+    {.key = "cursorspeed",     .asFloat = &SettingsPanel::pendingCursorSpeed},
+    {.key = "worldbotcount",   .asInt   = &SettingsPanel::pendingWorldBotCount},
+    {.key = "botfollowextra",  .asFloat = &SettingsPanel::pendingBotFollowExtra},
 };
 
 /// The same, for the settings that belong to the chat panel rather than to

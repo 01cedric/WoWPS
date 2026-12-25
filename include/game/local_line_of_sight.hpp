@@ -23,15 +23,23 @@
 // geometry authored in the test, and the inert answer with nothing installed.
 
 #include "game/local_collision.hpp"
+#include "game/local_ground_height.hpp" // 4.1659 LocalLineOfSightSampler
 
+#include <algorithm>
 #include <cstdio>
 #include <filesystem>
+#include <functional>
+#include <optional>
 #include <fstream>
 #include <iterator>
 #include <set>
 #include <sstream>
 
 namespace wowee::game {
+
+/// 4.1896 the dynamic tree's answer for one segment (mapId, x1, y1, z1, x2, y2, z2): the distance to the first game
+/// object model it hits, nothing when none does.
+using LocalDynamicLineOfSight = std::function<std::optional<float>(uint32_t, float, float, float, float, float, float)>;
 
 /// DEFAULT_COLLISION_HEIGHT, ObjectDefines.h:49. The reference computes a real
 /// per-model height from CreatureDisplayInfo and CreatureModelData
@@ -44,8 +52,14 @@ inline constexpr float kLocalCollisionHeight = 2.03128f;
 /// a generous view of one map without holding a continent in memory.
 inline constexpr size_t kLocalCollisionResidentTiles = 16;
 
+/// 4.1659 how far short of the segment's end a scene sampler's first hit may
+/// land and still count as clear: the sampler resolves a hit to about a tenth of
+/// a yard, and a target standing against a wall must not hide behind it.
+inline constexpr float kLocalLineOfSightSampleSlack = 0.1f;
+
 /// The installed pack. Absent, empty, or covering a different map than the one
-/// asked about, every test answers "visible".
+/// asked about, every test answers "visible" - unless the scene sampler (4.1659)
+/// knows the spot.
 class LocalCollisionData {
 public:
     /// Read `<directory>/collision.manifest`. Tile bytes are read on first use.
@@ -118,6 +132,14 @@ public:
 
     bool empty() const { return entries_.empty(); }
     bool covers(uint32_t mapId) const { return maps_.count(mapId) != 0; }
+    /// 4.1659 the scene sampler, asked for maps no installed tile covers.
+    void setSampler(LocalLineOfSightSampler sampler) { sampler_ = std::move(sampler); }
+    const LocalLineOfSightSampler& sampler() const { return sampler_; }
+    /// Whether a test for this map can answer anything but "visible": a pack
+    /// tile covers it, or the scene sampler may.
+    bool answers(uint32_t mapId) const { return covers(mapId) || static_cast<bool>(sampler_) || static_cast<bool>(dynamic_); }
+    /// Neither a pack nor a scene sampler nor a dynamic tree: every test answers "visible" / "clear".
+    bool inert() const { return entries_.empty() && !sampler_ && !dynamic_; }
     size_t tileCount() const { return entries_.size(); }
     uint64_t triangleCount() const {
         uint64_t total = 0; for (const auto& e : entries_) total += e.triangles; return total;
@@ -130,7 +152,32 @@ public:
     /// answer for a pack whose tiles do not overlap.
     bool isInLineOfSight(uint32_t mapId, float x1, float y1, float z1,
                          float x2, float y2, float z2, bool ignoreM2) const {
-        if (!covers(mapId)) return true; // inert without data
+        if (!staticLineOfSight(mapId, x1, y1, z1, x2, y2, z2, ignoreM2)) return false;
+        // Map::isInLineOfSight (Map.cpp:1568-1579): then the dynamic tree, with CheckGameObjectLoS = 1 and
+        // LINEOFSIGHT_ALL_CHECKS - every caller here asks with them - so with ModelIgnoreFlags::Nothing whatever the
+        // static test was asked with.
+        if (dynamic_) {
+            const float dx = x2 - x1, dy = y2 - y1, dz = z2 - z1, length = std::sqrt(dx * dx + dy * dy + dz * dz);
+            if (const auto hit = dynamic_(mapId, x1, y1, z1, x2, y2, z2); hit && *hit < length - kLocalLineOfSightSampleSlack)
+                return false;
+        }
+        return true;
+    }
+    /// 4.1896 the dynamic tree (DynamicMapTree over the game objects' GameObjectModels): the first hit along the
+    /// segment, nothing when no object stands in it. Set by the realm, which knows the objects and their states.
+    void setDynamicTree(LocalDynamicLineOfSight tree) { dynamic_ = std::move(tree); }
+    const LocalDynamicLineOfSight& dynamicTree() const { return dynamic_; }
+
+    bool staticLineOfSight(uint32_t mapId, float x1, float y1, float z1,
+                           float x2, float y2, float z2, bool ignoreM2) const {
+        if (!covers(mapId)) {
+            // no pack tile: the host's loaded scene when it knows the spot, inert otherwise.
+            if (!sampler_) return true;
+            const auto hit = sampler_(mapId, x1, y1, z1, x2, y2, z2, ignoreM2);
+            if (!hit) return true;
+            const float dx = x2 - x1, dy = y2 - y1, dz = z2 - z1;
+            return *hit >= std::sqrt(dx * dx + dy * dy + dz * dz) - kLocalLineOfSightSampleSlack;
+        }
         const LocalCollisionVec3 p1{x1, y1, z1}, p2{x2, y2, z2};
         const LocalCollisionVec3 delta = p2 - p1;
         const float maxDist = std::sqrt(localCollisionDot(delta, delta));
@@ -146,6 +193,42 @@ public:
             if (tile->intersectRay(p1, dir, distance, true, ignoreM2)) return false;
         }
         return true;
+    }
+
+    /// 3.75 the distance along the segment to its first static hit, or the
+    /// segment's length when nothing is hit (VMapManager2::getObjectHitPos's
+    /// ray for WorldObject::MovePositionToFirstCollision): every tile the
+    /// segment enters, the nearest hit.
+    float firstHitDistance(uint32_t mapId, float x1, float y1, float z1,
+                           float x2, float y2, float z2, bool ignoreM2) const {
+        const LocalCollisionVec3 p1{x1, y1, z1}, p2{x2, y2, z2};
+        const LocalCollisionVec3 delta = p2 - p1;
+        const float maxDist = std::sqrt(localCollisionDot(delta, delta));
+        if (!std::isfinite(maxDist)) return 0.f;
+        if (maxDist < 1e-10f) return maxDist;
+        if (!covers(mapId)) {
+            // no pack tile: the host's loaded scene when it knows the spot.
+            if (!sampler_) return dynamicNearest(mapId, x1, y1, z1, x2, y2, z2, maxDist);
+            const auto hit = sampler_(mapId, x1, y1, z1, x2, y2, z2, ignoreM2);
+            return dynamicNearest(mapId, x1, y1, z1, x2, y2, z2, hit ? std::clamp(*hit, 0.f, maxDist) : maxDist);
+        }
+        const LocalCollisionVec3 dir = delta * (1.f / maxDist);
+        float nearest = maxDist;
+        for (const auto& e : entries_) {
+            if (e.mapId != mapId || !e.triangles) continue;
+            if (!segmentEntersBox(p1, dir, maxDist, e)) continue;
+            const LocalCollisionTile* tile = resident(e);
+            if (!tile) continue;
+            float distance = nearest;
+            if (tile->intersectRay(p1, dir, distance, false, ignoreM2) && distance < nearest) nearest = distance;
+        }
+        return dynamicNearest(mapId, x1, y1, z1, x2, y2, z2, nearest);
+    }
+    /// 4.1896 Map::getObjectHitPos: the nearer of the static and the dynamic hit.
+    float dynamicNearest(uint32_t mapId, float x1, float y1, float z1, float x2, float y2, float z2, float nearest) const {
+        if (!dynamic_) return nearest;
+        const auto hit = dynamic_(mapId, x1, y1, z1, x2, y2, z2);
+        return hit ? std::min(nearest, std::max(0.f, *hit)) : nearest;
     }
 
     static std::string localCollisionTileFileName(uint32_t mapId, uint32_t tileY, uint32_t tileX) {
@@ -206,6 +289,8 @@ private:
     }
 
     std::vector<Entry> entries_;
+    LocalLineOfSightSampler sampler_;
+    LocalDynamicLineOfSight dynamic_; // 4.1896
     std::string directory_;
     uint32_t fingerprint_ = 0;
     std::set<uint32_t> maps_;
@@ -213,6 +298,22 @@ private:
     mutable std::map<uint64_t, LocalCollisionTile> cache_;
     mutable std::vector<uint64_t> order_;
 };
+
+/// 4.1659 the first-hit distance a scene sampler reports, from a test that only
+/// says whether the segment's first `d` yards are blocked (the renderer's
+/// WMORenderer::segmentBlocked): the whole segment when it is clear, else the
+/// longest clear prefix halved down to kLocalLineOfSightSampleSlack (twelve
+/// halvings cover 400 yd).
+template <class BlockedPrefix>
+inline float localSceneFirstHit(float length, BlockedPrefix blockedPrefix) {
+    if (!(length > 0.f) || !std::isfinite(length) || !blockedPrefix(length)) return length;
+    float clear = 0.f, blocked = length;
+    for (int step = 0; step < 12 && blocked - clear > kLocalLineOfSightSampleSlack; ++step) {
+        const float mid = (clear + blocked) * 0.5f;
+        if (blockedPrefix(mid)) blocked = mid; else clear = mid;
+    }
+    return clear;
+}
 
 /// The point each end of the segment contributes.
 /// WorldObject::IsWithinLOSInMap (Object.cpp:1412-1435) with
@@ -239,7 +340,7 @@ inline void localLineOfSightHitSpherePoint(float fromX, float fromY, float fromZ
 inline bool localLineOfSightReady(const LocalCollisionData* collision, uint32_t mapId,
                                   float casterX, float casterY, float casterZ,
                                   float targetX, float targetY, float targetZ, float targetReach) {
-    if (!collision || !collision->covers(mapId)) return true;
+    if (!collision || !collision->answers(mapId)) return true;
     const float eyeZ = casterZ + kLocalCollisionHeight;
     float tx = targetX, ty = targetY, tz = targetZ;
     localLineOfSightHitSpherePoint(casterX, casterY, eyeZ, targetX, targetY, targetZ, targetReach, tx, ty, tz);
@@ -253,7 +354,7 @@ inline bool localLineOfSightReady(const LocalCollisionData* collision, uint32_t 
 inline bool localLineOfSightReadyPlayers(const LocalCollisionData* collision, uint32_t mapId,
                                          float casterX, float casterY, float casterZ,
                                          float targetX, float targetY, float targetZ) {
-    if (!collision || !collision->covers(mapId)) return true;
+    if (!collision || !collision->answers(mapId)) return true;
     return collision->isInLineOfSight(mapId, casterX, casterY, casterZ + kLocalCollisionHeight,
                                       targetX, targetY, targetZ + kLocalCollisionHeight, true);
 }

@@ -212,7 +212,7 @@ bool QuestMarkerRenderer::createDescriptorResources() {
     poolInfo.poolSizeCount = 1;
     poolInfo.pPoolSizes = &poolSize;
 
-    if (vkCreateDescriptorPool(device, &poolInfo, nullptr, &descriptorPool_) != VK_SUCCESS) {
+    if (trackedVkCreateDescriptorPool(device, &poolInfo, nullptr, &descriptorPool_) != VK_SUCCESS) {
         LOG_ERROR("Failed to create quest marker descriptor pool");
         return false;
     }
@@ -226,7 +226,7 @@ bool QuestMarkerRenderer::createDescriptorResources() {
     allocInfo.descriptorSetCount = 3;
     allocInfo.pSetLayouts = layouts;
 
-    if (vkAllocateDescriptorSets(device, &allocInfo, texDescSets_) != VK_SUCCESS) {
+    if (trackedVkAllocateDescriptorSets(device, &allocInfo, texDescSets_) != VK_SUCCESS) {
         LOG_ERROR("Failed to allocate quest marker descriptor sets");
         for (auto& set : texDescSets_) set = VK_NULL_HANDLE;
         return false;
@@ -377,10 +377,10 @@ void QuestMarkerRenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSe
     const glm::vec3 cameraForward = glm::cross(cameraRight, cameraUp);
 
     // Bind pipeline
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_);
+    countedCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_);
 
     // Bind per-frame descriptor set (set 0)
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_,
+    countedCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_,
         0, 1, &perFrameSet, 0, nullptr);
 
     // Bind quad vertex buffer
@@ -438,7 +438,7 @@ void QuestMarkerRenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSe
 
         // Bind material descriptor set (set 1) for this marker's texture
         if (marker.type < 0 || marker.type >= 3 || !texDescSets_[marker.type]) continue;
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_,
+        countedCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_,
             1, 1, &texDescSets_[marker.type], 0, nullptr);
 
         // Push constants: model matrix + alpha + grayscale tint
@@ -452,7 +452,7 @@ void QuestMarkerRenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSe
             0, sizeof(push), &push);
 
         // Draw the quad (6 vertices, 2 triangles)
-        vkCmdDraw(cmd, 6, 1, 0, 0);
+        countedCmdDraw(cmd, 6, 1, 0, 0);
     }
 }
 

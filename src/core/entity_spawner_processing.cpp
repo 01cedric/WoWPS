@@ -35,6 +35,7 @@
 #include <algorithm>
 #include <cctype>
 #include <sstream>
+#include <optional>
 #include <cstdio>
 #include <cstring>
 #include <limits>
@@ -601,121 +602,22 @@ void EntitySpawner::processCreatureSpawnQueue(bool unlimited) {
             uint32_t modelId = nextCreatureModelId_++;
             auto* am = assetManager_;
 
-            // Collect display skin texture paths for background pre-decode
-            std::vector<std::string> displaySkinPaths;
-            {
-                auto itDD = displayDataMap_.find(s.displayId);
-                if (itDD != displayDataMap_.end()) {
-                    std::string modelDir;
-                    size_t lastSlash = m2Path.find_last_of("\\/");
-                    if (lastSlash != std::string::npos) modelDir = m2Path.substr(0, lastSlash + 1);
-
-                    auto resolveForAsync = [&](const std::string& skinField) {
-                        if (skinField.empty()) return;
-                        std::string raw = skinField;
-                        std::replace(raw.begin(), raw.end(), '/', '\\');
-                        while (!raw.empty() && std::isspace(static_cast<unsigned char>(raw.front()))) raw.erase(raw.begin());
-                        while (!raw.empty() && std::isspace(static_cast<unsigned char>(raw.back()))) raw.pop_back();
-                        if (raw.empty()) return;
-                        bool hasExt = raw.size() >= 4 && raw.substr(raw.size()-4) == ".blp";
-                        bool hasDir = raw.find('\\') != std::string::npos;
-                        std::vector<std::string> candidates;
-                        if (hasDir) {
-                            candidates.push_back(raw);
-                            if (!hasExt) candidates.push_back(raw + ".blp");
-                        } else {
-                            candidates.push_back(modelDir + raw);
-                            if (!hasExt) candidates.push_back(modelDir + raw + ".blp");
-                            candidates.push_back(raw);
-                            if (!hasExt) candidates.push_back(raw + ".blp");
-                        }
-                        for (const auto& c : candidates) {
-                            if (am->fileExists(c)) { displaySkinPaths.push_back(c); return; }
-                        }
-                    };
-                    resolveForAsync(itDD->second.skin1);
-                    resolveForAsync(itDD->second.skin2);
-                    resolveForAsync(itDD->second.skin3);
-
-                    // Pre-decode humanoid NPC textures (bake, skin, face, underwear, hair, equipment)
-                    if (itDD->second.extraDisplayId != 0) {
-                        auto itHE = humanoidExtraMap_.find(itDD->second.extraDisplayId);
-                        if (itHE != humanoidExtraMap_.end()) {
-                            const auto& he = itHE->second;
-                            // Baked texture
-                            if (!he.bakeName.empty()) {
-                                const auto bake = pipeline::resolveNpcBakePath(he.bakeName,
-                                    [am](const std::string& path) { return am->fileExists(path); });
-                                if (!bake.empty()) displaySkinPaths.push_back(bake);
-                            }
-                            // CharSections, through the one reader in
-                            // pipeline/char_sections.hpp. This was a fifth
-                            // hand-written copy of that scan, and a prefetch
-                            // that names different paths than the spawn will
-                            // ask for is a prefetch that does nothing - it
-                            // never collected the skin row's second texture,
-                            // so the head detail sheet was always decoded on
-                            // the main thread at spawn time.
-                            auto csDbc = am->loadDBC("CharSections.dbc");
-                            if (csDbc) {
-                                const auto* csL = pipeline::getActiveDBCLayout()
-                                    ? pipeline::getActiveDBCLayout()->getLayout("CharSections") : nullptr;
-                                const auto csF = pipeline::detectCharSectionsFields(csDbc.get(), csL);
-                                pipeline::CharacterAppearance who;
-                                who.raceId = he.raceId;
-                                who.sexId = he.sexId;
-                                who.skinId = he.skinId;
-                                who.faceId = he.faceId;
-                                who.hairStyleId = he.hairStyleId;
-                                who.hairColorId = he.hairColorId;
-                                const auto sections =
-                                    pipeline::resolveCharacterSections(csDbc.get(), csF, who);
-                                for (const std::string* path : {&sections.bodySkin, &sections.skinExtra,
-                                                                &sections.faceLower, &sections.faceUpper,
-                                                                &sections.hair}) {
-                                    if (!path->empty()) displaySkinPaths.push_back(*path);
-                                }
-                                for (const auto& uw : sections.underwear) displaySkinPaths.push_back(uw);
-                            }
-                            // Equipment region textures
-                            auto idiDbc = am->loadDBC("ItemDisplayInfo.dbc");
-                            if (idiDbc) {
-                                const auto* idiL = pipeline::getActiveDBCLayout()
-                                    ? pipeline::getActiveDBCLayout()->getLayout("ItemDisplayInfo") : nullptr;
-                                // Through the shared resolver, which reconciles
-                                // the layout against the file's own field count.
-                                // Written out here instead, this path read the
-                                // eight names one column to the left of where
-                                // the 25-field file keeps them - the chest
-                                // texture on the legs, the sleeves on the
-                                // hands, and nothing on the upper arm - while
-                                // the other reader of the same eight columns
-                                // went through the resolver and was right.
-                                uint32_t trf[8];
-                                pipeline::getItemDisplayInfoTextureFields(*idiDbc, idiL, trf);
-                                const bool isFem = (he.sexId == 1);
-                                for (uint32_t did : he.equipDisplayId) {
-                                    if (did == 0) continue;
-                                    int32_t recIdx = idiDbc->findRecordById(did);
-                                    if (recIdx < 0) continue;
-                                    for (int region = 0; region < 8; region++) {
-                                        std::string texName = idiDbc->getString(static_cast<uint32_t>(recIdx), trf[region]);
-                                        if (texName.empty()) continue;
-                                        std::string path = pipeline::resolveItemRegionTexture(
-                                            *am, region, texName, isFem);
-                                        if (!path.empty()) displaySkinPaths.push_back(path);
-                                    }
-                                }
-                            }
-                        }
-                    }
+            // Snapshot the two small records. Workers never borrow spawner map
+            // iterators across a despawn, transfer or shutdown.
+            CreatureDisplayData display{};
+            std::optional<HumanoidDisplayExtra> extra;
+            if (const auto it = displayDataMap_.find(s.displayId); it != displayDataMap_.end()) {
+                display = it->second;
+                if (display.extraDisplayId) {
+                    const auto row = humanoidExtraMap_.find(display.extraDisplayId);
+                    if (row != humanoidExtraMap_.end()) extra = row->second;
                 }
             }
-
             AsyncCreatureLoad load;
             load.guid = s.guid; load.displayId = s.displayId;
             load.future = std::async(std::launch::async,
-                [am, m2Path, modelId, s, cache = creatureAssetCache_, skinPaths = std::move(displaySkinPaths)]() -> PreparedCreatureModel {
+                [am, m2Path, modelId, s, cache = creatureAssetCache_,
+                 display = std::move(display), extra = std::move(extra)]() -> PreparedCreatureModel {
                     PreparedCreatureModel result;
                     result.guid = s.guid;
                     result.displayId = s.displayId;
@@ -787,35 +689,144 @@ void EntitySpawner::processCreatureSpawnQueue(bool unlimited) {
                         std::lock_guard<std::mutex> lock(cache->mutex);
                         cache->models[m2Path] = model;
                     }
-                    // Pre-decode model textures on background thread
-                    for (const auto& tex : model->textures) {
-                        if (tex.filename.empty()) continue;
-                        std::string texKey = tex.filename;
-                        std::replace(texKey.begin(), texKey.end(), '/', '\\');
-                        std::transform(texKey.begin(), texKey.end(), texKey.begin(),
-                                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-                        if (result.predecodedTextures.find(texKey) != result.predecodedTextures.end()) continue;
-                        auto blp = am->loadTexture(texKey);
-                        if (blp.isValid()) {
-                            result.predecodedTextures[texKey] = std::move(blp);
-                        }
-                    }
-
-                    // Pre-decode display skin textures (skin1/skin2/skin3 from CreatureDisplayInfo)
-                    for (const auto& sp : skinPaths) {
-                        std::string key = sp;
-                        std::replace(key.begin(), key.end(), '/', '\\');
-                        std::transform(key.begin(), key.end(), key.begin(),
-                                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-                        if (result.predecodedTextures.count(key)) continue;
-                        auto blp = am->loadTexture(key);
-                        if (blp.isValid()) {
-                            result.predecodedTextures[key] = std::move(blp);
-                        }
-                    }
-
-                    result.model = std::move(model);
+                    // Mesh preparation is required. Speculative skin reads
+                    // share one budget and never crowd out the prepared body.
+                    result.model = model;
                     result.valid = true;
+#ifdef WOWEE_PS4
+                    const auto room = platform::ps4::queryAvailableCpuMemory();
+                    constexpr size_t reserve = platform::ps4::kCpuStreamResumeHeadroom;
+                    if (room.measured && room.bytes <= reserve) return result;
+                    size_t remaining = platform::ps4::kPredecodedSkinReserveLimit;
+                    if (room.measured) remaining = std::min(remaining, (room.bytes - reserve) / 2);
+#endif
+                    try {
+                        std::vector<std::string> displaySkinPaths;
+                        std::string modelDir;
+                        size_t lastSlash = m2Path.find_last_of("\\/");
+                        if (lastSlash != std::string::npos) modelDir = m2Path.substr(0, lastSlash + 1);
+
+                        auto resolveForAsync = [&](const std::string& skinField) {
+                            if (skinField.empty()) return;
+                            std::string raw = skinField;
+                            std::replace(raw.begin(), raw.end(), '/', '\\');
+                            while (!raw.empty() && std::isspace(static_cast<unsigned char>(raw.front()))) raw.erase(raw.begin());
+                            while (!raw.empty() && std::isspace(static_cast<unsigned char>(raw.back()))) raw.pop_back();
+                            if (raw.empty()) return;
+                            bool hasExt = raw.size() >= 4 && raw.substr(raw.size()-4) == ".blp";
+                            bool hasDir = raw.find('\\') != std::string::npos;
+                            std::vector<std::string> candidates;
+                            if (hasDir) {
+                                candidates.push_back(raw);
+                                if (!hasExt) candidates.push_back(raw + ".blp");
+                            } else {
+                                candidates.push_back(modelDir + raw);
+                                if (!hasExt) candidates.push_back(modelDir + raw + ".blp");
+                                candidates.push_back(raw);
+                                if (!hasExt) candidates.push_back(raw + ".blp");
+                            }
+                            for (const auto& c : candidates) {
+                                if (am->fileExists(c)) { displaySkinPaths.push_back(c); return; }
+                            }
+                        };
+                        resolveForAsync(display.skin1);
+                        resolveForAsync(display.skin2);
+                        resolveForAsync(display.skin3);
+
+                        // Pre-decode humanoid NPC textures (bake, skin, face, underwear, hair, equipment)
+                        if (display.extraDisplayId != 0) {
+                            if (extra) {
+                                const auto& he = *extra;
+                                // Baked texture
+                                if (!he.bakeName.empty()) {
+                                    const auto bake = pipeline::resolveNpcBakePath(he.bakeName,
+                                        [am](const std::string& path) { return am->fileExists(path); });
+                                    if (!bake.empty()) displaySkinPaths.push_back(bake);
+                                }
+                                // CharSections, through the one reader in
+                                // pipeline/char_sections.hpp. This was a fifth
+                                // hand-written copy of that scan, and a prefetch
+                                // that names different paths than the spawn will
+                                // ask for is a prefetch that does nothing - it
+                                // never collected the skin row's second texture,
+                                // so the head detail sheet was always decoded on
+                                // the main thread at spawn time.
+                                auto csDbc = am->loadDBC("CharSections.dbc");
+                                if (csDbc) {
+                                    const auto* csL = pipeline::getActiveDBCLayout()
+                                        ? pipeline::getActiveDBCLayout()->getLayout("CharSections") : nullptr;
+                                    const auto csF = pipeline::detectCharSectionsFields(csDbc.get(), csL);
+                                    pipeline::CharacterAppearance who;
+                                    who.raceId = he.raceId;
+                                    who.sexId = he.sexId;
+                                    who.skinId = he.skinId;
+                                    who.faceId = he.faceId;
+                                    who.hairStyleId = he.hairStyleId;
+                                    who.hairColorId = he.hairColorId;
+                                    const auto sections =
+                                        pipeline::resolveCharacterSections(csDbc.get(), csF, who);
+                                    for (const std::string* path : {&sections.bodySkin, &sections.skinExtra,
+                                                                    &sections.faceLower, &sections.faceUpper,
+                                                                    &sections.hair}) {
+                                        if (!path->empty()) displaySkinPaths.push_back(*path);
+                                    }
+                                    for (const auto& uw : sections.underwear) displaySkinPaths.push_back(uw);
+                                }
+                                // Equipment region textures
+                                auto idiDbc = am->loadDBC("ItemDisplayInfo.dbc");
+                                if (idiDbc) {
+                                    const auto* idiL = pipeline::getActiveDBCLayout()
+                                        ? pipeline::getActiveDBCLayout()->getLayout("ItemDisplayInfo") : nullptr;
+                                    // Through the shared resolver, which reconciles
+                                    // the layout against the file's own field count.
+                                    // Written out here instead, this path read the
+                                    // eight names one column to the left of where
+                                    // the 25-field file keeps them - the chest
+                                    // texture on the legs, the sleeves on the
+                                    // hands, and nothing on the upper arm - while
+                                    // the other reader of the same eight columns
+                                    // went through the resolver and was right.
+                                    uint32_t trf[8];
+                                    pipeline::getItemDisplayInfoTextureFields(*idiDbc, idiL, trf);
+                                    const bool isFem = (he.sexId == 1);
+                                    for (uint32_t did : he.equipDisplayId) {
+                                        if (did == 0) continue;
+                                        int32_t recIdx = idiDbc->findRecordById(did);
+                                        if (recIdx < 0) continue;
+                                        for (int region = 0; region < 8; region++) {
+                                            std::string texName = idiDbc->getString(static_cast<uint32_t>(recIdx), trf[region]);
+                                            if (texName.empty()) continue;
+                                            std::string path = pipeline::resolveItemRegionTexture(
+                                                *am, region, texName, isFem);
+                                            if (!path.empty()) displaySkinPaths.push_back(path);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        const auto prefetch = [&](std::string key) {
+                            if (key.empty()) return;
+                            std::replace(key.begin(), key.end(), '/', '\\');
+                            std::transform(key.begin(), key.end(), key.begin(),
+                                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                            if (result.predecodedTextures.count(key)) return;
+#ifdef WOWEE_PS4
+                            if (!remaining) return;
+#endif
+                            auto blp = am->loadTexture(key);
+                            if (!blp.isValid()) return;
+#ifdef WOWEE_PS4
+                            const auto bytes = blp.approxUploadBytes();
+                            if (bytes > remaining) { remaining = 0; return; }
+                            remaining -= bytes;
+#endif
+                            result.predecodedTextures.emplace(std::move(key), std::move(blp));
+                        };
+                        for (const auto& tex : model->textures) prefetch(tex.filename);
+                        for (const auto& path : displaySkinPaths) prefetch(path);
+                    } catch (const std::bad_alloc&) {
+                        result.predecodedTextures.clear();
+                    }
                     return result;
                 });
             asyncCreatureLoads_.push_back(std::move(load));
@@ -1068,8 +1079,8 @@ void EntitySpawner::processDeferredEquipmentQueue() {
 
 void EntitySpawner::processAsyncGameObjectResults() {
     for (auto it = asyncGameObjectLoads_.begin(); it != asyncGameObjectLoads_.end(); ) {
-        if (!it->retrieved && (!it->future.valid() ||
-            it->future.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready)) {
+        if (!it->future.valid() ||
+            it->future.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) {
             ++it;
             continue;
         }
@@ -1077,15 +1088,9 @@ void EntitySpawner::processAsyncGameObjectResults() {
         // A loader that threw (a corrupt model, bad_alloc on the console's
         // 4 GB budget) must cost one creature, not the whole client: get()
         // rethrows on this thread and nothing above the frame loop catches.
+        decltype(it->future.get()) result;
         try {
-            if (!it->retrieved) {
-                it->prepared = it->future.get();
-                it->retrieved = true;
-            }
-        } catch (const std::bad_alloc&) {
-            it->retrieved = true;
-            it->retryLoad = true;
-            throw;
+            result = it->future.get();
         } catch (const std::exception& e) {
             LOG_ERROR("Async model load failed: ", e.what());
             it = asyncGameObjectLoads_.erase(it);
@@ -1095,31 +1100,22 @@ void EntitySpawner::processAsyncGameObjectResults() {
             it = asyncGameObjectLoads_.erase(it);
             continue;
         }
-        auto& result = it->prepared;
-        if (it->retryLoad) {
-            const auto generation = gameObjectGenerations_.find(it->guid);
-            if (generation != gameObjectGenerations_.end() && generation->second == it->generation)
-                pendingGameObjectSpawns_.push_back(it->request);
-            it = asyncGameObjectLoads_.erase(it);
-            continue;
-        }
+        it = asyncGameObjectLoads_.erase(it);
 
         if (result.generation != gameObjectGenerations_[result.guid]) {
             LOG_DEBUG("[TRANSPORT_RETIRE] discarded superseded load guid=", result.guid);
-            it = asyncGameObjectLoads_.erase(it);
             continue;
         }
         if (!result.valid || !result.isWmo || !result.wmoModel) {
             // Fallback: spawn via sync path (likely an M2 or failed WMO)
             spawnOnlineGameObject(result.guid, result.entry, result.displayId,
                                  result.x, result.y, result.z, result.orientation, result.scale);
-            it = asyncGameObjectLoads_.erase(it);
             continue;
         }
 
         // WMO parsed on background thread - do GPU upload + instance creation on main thread
         auto* wmoRenderer = renderer_ ? renderer_->getWMORenderer() : nullptr;
-        if (!wmoRenderer) { it = asyncGameObjectLoads_.erase(it); continue; }
+        if (!wmoRenderer) continue;
 
         uint32_t modelId = 0;
         auto itCache = gameObjectDisplayIdWmoCache_.find(result.displayId);
@@ -1128,18 +1124,15 @@ void EntitySpawner::processAsyncGameObjectResults() {
             // pushing the whole model through here, which stalled the frame for
             // as long as 40ms on a transport. The spawn finishes in
             // finishWmoSpawn once every texture and group is up.
-            // Allocate the destination before moving the only parsed result.
-            pendingWmoUploads_.emplace_back();
-            auto& pending = pendingWmoUploads_.back();
+            PendingWmoUpload pending;
             pending.result = std::move(result);
             pending.modelId = nextGameObjectWmoModelId_++;
-            it = asyncGameObjectLoads_.erase(it);
+            pendingWmoUploads_.push_back(std::move(pending));
             continue;
         }
         modelId = itCache->second;
 
-        finishWmoSpawn(result, modelId);
-        it = asyncGameObjectLoads_.erase(it);
+    finishWmoSpawn(result, modelId);
     }
 }
 
@@ -1147,31 +1140,20 @@ void EntitySpawner::processAsyncGameObjectResults() {
 // is fully uploaded. Split out so both the cached path and the incremental
 // uploader end the same way.
 void EntitySpawner::finishWmoSpawn(const PreparedGameObjectWMO& result, uint32_t modelId) {
-    const auto generation = gameObjectGenerations_.find(result.guid);
-    if (generation == gameObjectGenerations_.end() || result.generation != generation->second) return;
+    if (result.generation != gameObjectGenerations_[result.guid] ||
+        isGameObjectSpawned(result.guid)) return;
     auto* wmoRenderer = renderer_ ? renderer_->getWMORenderer() : nullptr;
     if (!wmoRenderer) return;
 
-    auto [owner, inserted] = gameObjectInstances_.try_emplace(result.guid);
-    if (!inserted && owner->second.presentationComplete) return;
-    uint32_t instanceId = owner->second.instanceId;
-    try {
-        if (inserted) {
-            glm::vec3 renderPos = core::coords::canonicalToRender(
-                glm::vec3(result.x, result.y, result.z));
-            instanceId = wmoRenderer->createInstance(
-                modelId, renderPos, glm::vec3(0.0f, 0.0f, result.orientation), result.scale);
-        }
-    } catch (...) {
-        gameObjectInstances_.erase(owner);
-        throw;
-    }
-    if (instanceId == 0) { gameObjectInstances_.erase(owner); return; }
-    owner->second = {.modelId = modelId, .instanceId = instanceId, .isWmo = true,
-                     .presentationComplete = false};
+    glm::vec3 renderPos = core::coords::canonicalToRender(
+        glm::vec3(result.x, result.y, result.z));
+    uint32_t instanceId = wmoRenderer->createInstance(
+        modelId, renderPos, gameObjectPlacementEuler(result.guid, result.orientation, true), result.scale);
+    if (instanceId == 0) return;
+
+    gameObjectInstances_[result.guid] = {.modelId = modelId, .instanceId = instanceId, .isWmo = true};
     applyBufferedDoorPresentation(result.guid);
 
-    pendingTransportDoodadBatches_.reserve(pendingTransportDoodadBatches_.size() + 1);
     // The synchronous WMO path notifies TransportManager after creating the
     // render instance. Do the same here: unique/uncached transport WMOs (notably
     // the Kraken icebreaker) otherwise become visible but remain unregistered
@@ -1201,7 +1183,6 @@ void EntitySpawner::finishWmoSpawn(const PreparedGameObjectWMO& result, uint32_t
             pendingTransportDoodadBatches_.push_back(batch);
         }
     }
-    owner->second.presentationComplete = true;
 }
 
 // Uploads one pending model per frame under a budget, finishing its spawn when
@@ -1215,10 +1196,6 @@ void EntitySpawner::processPendingWmoUploads() {
     auto& pending = pendingWmoUploads_.front();
 
     wmoRenderer->setPredecodedBLPCache(&pending.result.predecodedTextures);
-    struct CacheBinding {
-        rendering::WMORenderer* renderer;
-        ~CacheBinding() { renderer->setPredecodedBLPCache(nullptr); }
-    } binding{wmoRenderer};
     const auto status = wmoRenderer->loadModelIncremental(
         *pending.result.wmoModel, pending.modelId, kUploadBudgetMs);
     wmoRenderer->setPredecodedBLPCache(nullptr);
@@ -1291,16 +1268,12 @@ void EntitySpawner::processGameObjectSpawnQueue() {
         bool isCached = isWmo && gameObjectDisplayIdWmoCache_.count(s.displayId);
 
         if (isWmo && !isCached && !modelPath.empty() &&
-            static_cast<int>(asyncGameObjectLoads_.size() + pendingWmoUploads_.size()) < kMaxAsyncLoads) {
+            static_cast<int>(asyncGameObjectLoads_.size()) < kMaxAsyncLoads) {
             // Launch async WMO load - file I/O + parse on background thread
             auto* am = assetManager_;
             PendingGameObjectSpawn capture = s;
             std::string capturePath = modelPath;
             AsyncGameObjectLoad load;
-            // Reserve before starting a thread, so vector growth cannot lose
-            // the future and synchronously join it on an allocation failure.
-            asyncGameObjectLoads_.reserve(kMaxAsyncLoads);
-            load.request = capture;
             load.guid = capture.guid;
             load.generation = gameObjectGenerations_[capture.guid];
             const uint64_t generation = load.generation;
@@ -1338,12 +1311,8 @@ void EntitySpawner::processGameObjectSpawnQueue() {
                         }
                     }
 
-                    std::vector<uint8_t>().swap(wmoData);
-                    size_t preparedBytes = 0;
-                    constexpr size_t kPreparedTextureBudget = 8u * 1024u * 1024u;
-                    // Bound the CPU reserve; remaining textures load incrementally.
+                    // Pre-decode WMO textures on background thread
                     for (const auto& texPath : wmo->textures) {
-                        if (preparedBytes >= kPreparedTextureBudget) break;
                         if (texPath.empty()) continue;
                         std::string texKey = texPath;
                         size_t nul = texKey.find('\0');
@@ -1362,8 +1331,6 @@ void EntitySpawner::processGameObjectSpawnQueue() {
                         if (result.predecodedTextures.find(texKey) != result.predecodedTextures.end()) continue;
                         auto blp = am->loadTexture(texKey);
                         if (blp.isValid()) {
-                            if (blp.data.size() > kPreparedTextureBudget - preparedBytes) break;
-                            preparedBytes += blp.data.size();
                             result.predecodedTextures[texKey] = std::move(blp);
                         }
                     }
@@ -1393,7 +1360,8 @@ void EntitySpawner::processGameObjectSpawnQueue() {
             spawnOnlineGameObject(s.guid, s.entry, s.displayId, s.x, s.y, s.z, s.orientation, s.scale);
         } catch (const std::bad_alloc&) {
             // Retain the request, but yield to world memory recovery before retrying.
-            throw; // The queue-wide handler retains this front request without allocating.
+            gameObjectUploadRetryAt_[s.displayId] = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            LOG_WARNING("Gameobject allocation deferred: display=", s.displayId);
         }
         if (gameObjectUploadRetryAt_.count(s.displayId)) {
             std::rotate(pendingGameObjectSpawns_.begin(), std::next(pendingGameObjectSpawns_.begin()), pendingGameObjectSpawns_.end());
@@ -2159,8 +2127,11 @@ void EntitySpawner::processPendingRemotePlayerMounts() {
             pendingRemotePlayerMounts_.erase(it);
             return;
         }
-        auto playerIt = playerInstances_.find(guid);
-        if (playerIt == playerInstances_.end()) continue; // initial fields can precede rendering
+        // a creature rider too (UNIT_FIELD_MOUNTDISPLAYID of a creature: creature_addon's mount).
+        uint32_t riderInstance = 0;
+        if (auto rider = playerInstances_.find(guid); rider != playerInstances_.end()) riderInstance = rider->second;
+        else if (auto creature = creatureInstances_.find(guid); creature != creatureInstances_.end()) riderInstance = creature->second;
+        if (!riderInstance) continue; // initial fields can precede rendering
 
         auto current = remotePlayerMounts_.find(guid);
         if (current != remotePlayerMounts_.end() && current->second.displayId == displayId) {
@@ -2180,7 +2151,7 @@ void EntitySpawner::processPendingRemotePlayerMounts() {
         }
 
         glm::vec3 pos(0.0f);
-        cr->getInstancePosition(playerIt->second, pos);
+        cr->getInstancePosition(riderInstance, pos);
         uint32_t mountInstance = cr->createInstance(modelId, pos, glm::vec3(0.0f), 1.0f);
         if (mountInstance != 0) {
             const bool moving = gameHandler_ && [&] {
@@ -2197,7 +2168,7 @@ void EntitySpawner::processPendingRemotePlayerMounts() {
                 mountAnim = moving ? rendering::anim::RUN : rendering::anim::STAND;
             }
             cr->playAnimation(mountInstance, mountAnim, true);
-            cr->playAnimation(playerIt->second, rendering::anim::MOUNT, true);
+            cr->playAnimation(riderInstance, rendering::anim::MOUNT, true);
             remotePlayerMounts_[guid] = {.displayId = displayId, .modelId = modelId,
                                          .instanceId = mountInstance, .riderHeight = riderHeight};
             LOG_INFO("Remote player mounted: guid=0x", std::hex, guid, std::dec,
@@ -2227,6 +2198,8 @@ void EntitySpawner::despawnCreature(uint64_t guid) {
     pendingCreatureSpawnGuids_.erase(guid);
     requestedCreatureDisplayIds_.erase(guid);
     creatureActiveEmotes_.erase(guid);
+    removeRemotePlayerMount(guid); // 4.1065 a creature rider's mount model
+    pendingRemotePlayerMounts_.erase(guid);
     creatureSpawnRetryDeadlines_.erase(guid);
     // Cleared with the rest, so the map does not grow and a creature that
     // comes back into range starts with its full allowance again.
@@ -2290,8 +2263,10 @@ void EntitySpawner::setGameObjectPresentationContext(uint64_t context) {
     }
 }
 
-bool EntitySpawner::setLocalDoorPresentation(uint64_t guid, bool open, uint32_t revision) {
+bool EntitySpawner::setLocalDoorPresentation(uint64_t guid, bool open, uint32_t revision, uint8_t collisionMode) {
     const auto pose = open ? GameObjectDoorPose::Open : GameObjectDoorPose::Closed;
+    if (collisionMode) localDoorCollision_[guid] = collisionMode;
+    else localDoorCollision_.erase(guid);
     if (!localDoorPresentation_.publish(guid, pose, revision)) return false;
     applyBufferedDoorPresentation(guid);
     return true;
@@ -2308,6 +2283,10 @@ void EntitySpawner::applyBufferedDoorPresentation(uint64_t guid) {
     if (object->second.isWmo) return;
     auto* m2Renderer = renderer_->getM2Renderer();
     if (!m2Renderer) return;
+    // 2.97: a door's collision follows its state (open lets characters pass),
+    // or is off for a door the realm cannot open.
+    if (const auto mode = localDoorCollision_.find(guid); mode != localDoorCollision_.end())
+        m2Renderer->setSkipCollision(object->second.instanceId, mode->second == 2 || state->pose == GameObjectDoorPose::Open);
 
     constexpr uint32_t kCloseAnimation = 146;
     constexpr uint32_t kOpenAnimation = 148;

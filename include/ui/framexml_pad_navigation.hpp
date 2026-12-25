@@ -2,6 +2,7 @@
 #include "ui/widget_tree.hpp"
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <optional>
 #include <string_view>
 
@@ -14,13 +15,38 @@ inline constexpr std::string_view kPadPanels[] = {
     "GameMenuFrame", "InterfaceOptionsFrame", "VideoOptionsFrame", "AudioOptionsFrame",
     "StaticPopup1", "StaticPopup2", "StaticPopup3", "StaticPopup4"
     , "DropDownList1", "DropDownList2", "DropDownList3"
+    // the rest of 3.3.5a's UIPanelWindows (UIParent.lua) and the Blizzard_* addon panels that open as UI
+    // panels: their controls were not pad-reachable at all, because padPanelAllows only admits a control whose
+    // owning panel is listed here.
+    , "LootFrame", "GroupLootFrame1", "GroupLootFrame2", "GroupLootFrame3", "GroupLootFrame4"
+    , "ItemTextFrame", "TaxiFrame", "FriendsFrame", "TabardFrame", "PetitionFrame", "GuildRegistrarFrame"
+    , "ArenaRegistrarFrame", "PVPBannerFrame", "PVPFrame", "BattlefieldFrame", "WorldStateScoreFrame"
+    , "PetStableFrame", "DressUpFrame", "LFDParentFrame", "LFRParentFrame", "HelpFrame", "ChatConfigFrame"
+    , "InspectFrame", "AchievementFrame", "CalendarFrame", "GuildBankFrame", "BarberShopFrame"
+    , "KeyBindingFrame", "MacroFrame", "ItemSocketingFrame", "TimeManagerFrame", "ReadyCheckFrame"
+    // the windows 3.3.5a parents to UIParent rather than to one of the panels above, so their
+    // controls were never pad-reachable: the bank's bag frames (NUM_CONTAINER_FRAMES is 13), the opened
+    // letter beside the mailbox, the quest log's detail pane, the stack split and colour picker dialogs,
+    // the Dungeon Finder's ready and role-check popups, the raid role poll, the PvP
+    // parent and arena frames, and the guild bank tab popup.
+    , "ContainerFrame6", "ContainerFrame7", "ContainerFrame8", "ContainerFrame9", "ContainerFrame10"
+    , "ContainerFrame11", "ContainerFrame12", "ContainerFrame13"
+    , "OpenMailFrame", "QuestLogDetailFrame", "StackSplitFrame", "ColorPickerFrame"
+    , "LFDDungeonReadyDialog", "LFDRoleCheckPopup", "RolePollPopup"
+    , "PVPParentFrame", "ArenaFrame", "GuildBankPopupFrame"
+    , "HelpFrameOpenTicket", "HelpFrameViewTicket", "HelpFrameSubmitSuggestion"
+    , "GMSurveyFrame", "KnowledgeBaseFrame"
 };
 inline bool padModalPanel(std::string_view name) {
-    return name.starts_with("DropDownList") || name.starts_with("StaticPopup") || name.ends_with("OptionsFrame") || name=="GameMenuFrame";
+    // the stack split and colour picker are dialogs over the window that opened them: while one
+    // is up its own buttons own the pad, as StaticPopup's do.
+    return name.starts_with("DropDownList") || name.starts_with("StaticPopup") || name.ends_with("OptionsFrame") ||
+           name=="GameMenuFrame" || name=="StackSplitFrame" || name=="ColorPickerFrame" ||
+           name=="GMSurveyFrame" || name=="GuildBankPopupFrame" || name=="LFDRoleCheckPopup" || name=="LFDDungeonReadyDialog";
 }
 inline bool padWidgetShown(const WidgetTree& tree, const Widget* w) {
     for (int depth=0; w && depth<128; ++depth) {
-        if (!w->shown) return false;
+        if (!w->shown || w->alpha<=.001f) return false;
         if (!w->parent) return true;
         w=tree.get(w->parent);
     }
@@ -44,6 +70,20 @@ inline bool padPanelAllows(const WidgetTree& tree, const Widget& top, const Widg
 // Rank only the initial choice; ordinary directional navigation still includes
 // every eligible control, including Close. The caller supplies real hit testing.
 inline int padInitialPriority(std::string_view panel, std::string_view control) {
+    if (panel == "SpellBookFrame" || panel == "PlayerTalentFrame" || panel == "TalentFrame" ||
+        panel.starts_with("ContainerFrame")) {
+        if (control.starts_with("SpellButton") || control.starts_with("PlayerTalentFrameTalent") ||
+            control.starts_with("TalentFrameTalent") || control.find("ItemButton") != control.npos) return 0;
+        if (control.find("Close") != control.npos || control.find("Cancel") != control.npos ||
+            control.find("MoneyFrame") != control.npos) return 4;
+        return 1;
+    }
+    if(panel=="LFDDungeonReadyDialog") return control.find("Enter")!=control.npos ? 0 : 2;
+    if(panel=="LootFrame") {
+        if(control.starts_with("LootButton"))return 0;
+        return control.find("Close")!=control.npos ? 4 : 2;
+    }
+    if(panel=="CharacterFrame" && control.starts_with("CompanionButton")) return 0;
     if(panel=="AuctionFrame") {
         if(control=="BrowseSearchButton")return 0;
         if(control.starts_with("AuctionFilterButton"))return 1;
@@ -75,6 +115,29 @@ inline const Widget* padInitialControl(const WidgetTree& tree, uint32_t rootId, 
             if (rank==0) break;
         }
     return best;
+}
+// one D-pad step from `focused` (dx, dy in {-1,0,1}): the eligible control whose centre lies furthest
+// along the pressed direction's half-plane at the smallest along + 3 * across distance. A control whose centre
+// coincides with the focused one (stacked buttons: a check box over its label, a tab over its highlight) has no
+// direction from it and was unreachable except as the initial focus; it is taken first in tree order - Right or
+// Down to the next id, Left or Up to the previous - so every eligible control stays reachable.
+template<class Eligible>
+inline const Widget* padDirectionalStep(const WidgetTree& tree, const Widget* focused, int dx, int dy, Eligible eligible) {
+    if (!focused || (!dx && !dy)) return focused;
+    const float x=focused->left+focused->rectW*.5f, y=focused->bottom+focused->rectH*.5f;
+    const bool forward=dx>0 || dy<0;
+    const Widget* best=nullptr; float score=std::numeric_limits<float>::max();
+    for (uint32_t id=1; id<tree.size(); ++id) if (const auto* w=tree.get(id); w!=focused && eligible(w)) {
+        const float vx=w->left+w->rectW*.5f-x, vy=w->bottom+w->rectH*.5f-y;
+        const float along=vx*dx+vy*dy, across=std::abs(vx*dy-vy*dx);
+        float candidate=std::numeric_limits<float>::max();
+        if (std::abs(vx)<=1 && std::abs(vy)<=1) {
+            if (forward ? w->id>focused->id : w->id<focused->id)
+                candidate=.5f+.001f*float(forward ? w->id-focused->id : focused->id-w->id);
+        } else if (along>1) candidate=along+across*3;
+        if (candidate<score) {score=candidate; best=w;}
+    }
+    return best ? best : focused;
 }
 struct PadControlPoint { float x,y; }; // Unscaled, bottom-left widget coordinates.
 inline std::optional<PadControlPoint> padControlPoint(const WidgetTree& tree, const Widget* w,

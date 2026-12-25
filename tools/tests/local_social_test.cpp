@@ -1,4 +1,6 @@
 #include "game/local_bots.hpp"
+#include <chrono>
+#include <random>
 #define private public
 #include "game/local_realm.hpp"
 #undef private
@@ -6,6 +8,7 @@
 #include "local_group_rewards_fixture.hpp"
 #include <cassert>
 #include <iostream>
+#include <bit>
 using namespace wowee::game;
 namespace net=wowee::net;
 static sockaddr_in loopback(uint16_t port){sockaddr_in a{};initAddress(a);a.sin_addr.s_addr=htonl(INADDR_LOOPBACK);a.sin_port=htons(port);return a;}
@@ -50,8 +53,8 @@ static void tradeRules(){auto c=content();auto a=rewardPlayer(1),b=rewardPlayer(
  auto bad=t;bad.items[0][1]=bad.items[0][0];assert(!prepareLocalTrade(bad,a,b,*c,x,y,error));bad=t;bad.items[0][0].sourceCount=9;assert(!prepareLocalTrade(bad,a,b,*c,x,y,error));
  a.equipment[0]=117;t.fingerprints[0]=localTradeFingerprint(a);assert(!prepareLocalTrade(t,a,b,*c,x,y,error));a.equipment[0]=0;
  a.inventory={{6948,1}};t.fingerprints[0]=localTradeFingerprint(a);t.items[0][0]={6948,1,1,0};assert(!prepareLocalTrade(t,a,b,*c,x,y,error));
- a.inventory.assign(24,{117,20});b.inventory.assign(24,{159,20});t.items[0][0]={117,20,20,0};t.items[1][0]={159,20,20,0};t.fingerprints={localTradeFingerprint(a),localTradeFingerprint(b)};
- assert(prepareLocalTrade(t,a,b,*c,x,y,error) && x.inventory.size()==24 && y.inventory.size()==24);t.items[0][0].count=19;assert(!prepareLocalTrade(t,a,b,*c,x,y,error));
+ a.inventory.assign(kLocalBackpackCells,{117,20});b.inventory.assign(kLocalBackpackCells,{159,20}); /* 4.1004 a bagless character holds the 16 backpack cells */t.items[0][0]={117,20,20,0};t.items[1][0]={159,20,20,0};t.fingerprints={localTradeFingerprint(a),localTradeFingerprint(b)};
+ assert(prepareLocalTrade(t,a,b,*c,x,y,error) && x.inventory.size()==kLocalBackpackCells && y.inventory.size()==kLocalBackpackCells);t.items[0][0].count=19;assert(!prepareLocalTrade(t,a,b,*c,x,y,error));
  t.items[0][0].count=20;a.money=1000000000;t.fingerprints[0]=localTradeFingerprint(a);t.money={0,1};assert(!prepareLocalTrade(t,a,b,*c,x,y,error));
  b.x=10;assert(localTradeReach(a,b));b.x=10.01f;assert(!localTradeReach(a,b));b.x=0;b.instanceId=1;assert(!localTradeReach(a,b));b.instanceId=0;b.race=2;assert(!localTradeReach(a,b));b.race=1;b.dead=true;assert(!localTradeReach(a,b));
  std::cout<<"PASS trade planning: exact stack quantities, equipped/bound/stale/duplicate rejection, full-backpack reciprocal exchange, wallet overflow and spatial/faction/life rules\n";
@@ -116,4 +119,154 @@ static void boundsAndGuests(){Fixture f;auto& h=*f.host.impl_;f.group();
  LocalRealm::Impl loaded;loaded.gameplay.useContent(f.data);assert(loaded.parseSave(f.directory+"/realm.wprs") && loaded.findSaved(2)->player.money==110 && loaded.findSaved(3)->player.money==90);
  std::cout<<"PASS capacity and non-host owners: five-member check, persisted 50-name ignore cap, six wire offer slots and atomic guest-to-guest failure/commit/reload\n";
 }
-int main(){ready();tradeRules();tradeLan();cancellation();ignore();malformed();boundsAndGuests();}
+// 4.1887 PLAYER_FIELD_KNOWN_CURRENCIES: CurrencyTypes.dbc's bits, set by a currency item in the inventory and by
+// nonzero honor or arena points (Player::AddKnownCurrency); kept once known, saved (Save105) and migrated from older
+// saves as what the character holds; foreign bits are refused.
+static void knownCurrencies(){
+ static_assert(localKnownCurrencyBit(kLocalHonorPointsItem)==(uint64_t(1)<<12)&&localKnownCurrencyBit(kLocalArenaPointsItem)==(uint64_t(1)<<11));
+ static_assert(localKnownCurrencyBit(29434)==(uint64_t(1)<<6)&&localKnownCurrencyBit(117)==0&&std::popcount(kLocalKnownCurrencyMask)==26);
+ auto p=rewardPlayer(1);p.inventory.assign(1,{29434,3});p.honorPoints=5;
+ assert(localHeldCurrencies(p)==(localKnownCurrencyBit(29434)|localKnownCurrencyBit(kLocalHonorPointsItem)));
+ auto roundTrip=[](const LocalRealmPlayer& in,uint8_t version,LocalRealmPlayer& out){
+  Writer w;writeProgress(w,in,version,true);Reader r(w.bytes.data(),w.bytes.size());out=in;return readProgress(r,out,version)&&r.done();};
+ LocalRealmPlayer q;assert(roundTrip(p,SaveVersion,q)&&q.knownCurrencies==localHeldCurrencies(p));
+ // Spent and sold: still known.
+ q.inventory.clear();q.honorPoints=0;LocalRealmPlayer again;assert(roundTrip(q,SaveVersion,again)&&again.knownCurrencies==localHeldCurrencies(p));
+ // A Save104 character knows what it holds.
+ p.knownCurrencies=0;LocalRealmPlayer old;assert(roundTrip(p,104,old)&&old.knownCurrencies==localHeldCurrencies(p));
+ auto bad=p;bad.knownCurrencies=uint64_t(1)<<40;LocalRealmPlayer refused;assert(!roundTrip(bad,SaveVersion,refused));
+ std::cout<<"PASS known currencies: CurrencyTypes bits, held items and points, kept once known, Save104 migration, foreign bits refused"<<std::endl;
+}
+// 4.1900 ArenaSeasonMgr::RewardTeamsForTheSeason on the realm: King Dond's letter with the mount and the achievements
+// for the host and a guest of the rank-1 team; a failed save changes nobody.
+static void arenaSeasonRewards(){
+ Fixture f;auto& h=*f.host.impl_;
+ std::vector<LocalArenaTeamState> rows;
+ for(uint32_t i=1;i<=200;++i){
+  LocalArenaTeamState t;t.id=i;t.type=2;t.name="Team"+std::to_string(i);t.rating=3000-i;t.seasonGames=40;
+  const uint64_t a=i==1?1:1000+i*2,b=i==1?2:1001+i*2;t.captain=a;
+  for(const auto g:{a,b}){LocalArenaTeamMemberState m;m.guid=g;m.seasonGames=40;t.members.push_back(m);}
+  rows.push_back(t);
+ }
+ assert(h.arenaTeams.restore(201,rows));
+ std::string error;
+ const auto mailBefore=h.mailbox.messages.size();
+ h.directory+="/missing/season";assert(!f.host.rewardArenaSeason(8,{},error)&&h.mailbox.messages.size()==mailBefore&&!localHasAchieved(h.self,4599));h.directory=f.directory;
+ assert(!f.host.rewardArenaSeason(9,{},error)&&!f.host.rewardArenaSeason(8,{4},error));
+ // 4.1901 the host's `.arena season reward` (season 8, active_arena_season): a bad filter is refused, a good one runs.
+ assert(!f.host.sendChat(LocalChatChannel::Say,".arena season reward xyz")&&f.host.actionStatus()=="Invalid filter. Please check your input.");
+ assert(f.host.sendChat(LocalChatChannel::Say,".arena season reward 2")&&f.host.takeChatMessages().empty());
+ size_t letters=0;
+ for(const auto& m:h.mailbox.messages)if(m.subject=="Congratulations!"){++letters;assert(m.items[0].itemId==50435&&m.system&&(m.recipient==1||m.recipient==2));}
+ assert(letters==2);
+ assert(localHasAchieved(h.self,4599)&&localHasAchieved(h.self,2091)&&localHasAchieved(h.findSaved(2)->player,4599)&&!localHasAchieved(h.findSaved(3)->player,2090));
+ LocalRealm::Impl loaded;loaded.gameplay.useContent(f.data);assert(loaded.parseSave(f.directory+"/realm.wprs")&&localHasAchieved(loaded.findSaved(2)->player,2091));
+ std::cout<<"PASS arena season rewards on the realm: mount letters and achievements for the rank-1 team, atomic save failure"<<std::endl;
+}
+// 4.1905 the at-login character services: AzerothCore's customize / faction / race change checks and conversions, and the
+// host's `.character` command that flags a character.
+static void characterServices(){
+ static_assert(localCharCustomizeFlags(kLocalAtLoginCustomize)==1&&localCharCustomizeFlags(kLocalAtLoginChangeFaction)==0x10000&&
+               localCharCustomizeFlags(kLocalAtLoginChangeRace)==0x100000&&localCharCustomizeFlags(0)==0);
+ auto base=rewardPlayer(1);base.race=1;base.classId=1;base.gender=0;base.money=100;
+ LocalCharacterChange c;c.name="Renamed";c.race=2;
+ LocalCharacterChangeContext ok;
+ {  // Customize: only with AT_LOGIN_CUSTOMIZE, which it clears.
+  auto p=base;uint16_t flags=0;c.kind=LocalCharacterChange::Kind::Customize;
+  assert(localApplyCharacterChange(p,flags,c,ok)==kLocalCharCreateError);
+  flags=kLocalAtLoginCustomize;c.skin=3;assert(localApplyCharacterChange(p,flags,c,ok)==kLocalCharResponseSuccess);
+  assert(p.name=="Renamed"&&p.skin==3&&p.race==1&&flags==0);
+  auto q=base;flags=kLocalAtLoginCustomize;auto taken=ok;taken.nameTaken=true;assert(localApplyCharacterChange(q,flags,c,taken)==kLocalCharNameInUse);
+ }
+ {  // Faction change refusals, in the callback's order.
+  c.kind=LocalCharacterChange::Kind::Faction;
+  for(const auto& [ctx,code]:{std::pair{LocalCharacterChangeContext{false,true,true},kLocalCharInGuild},
+                              std::pair{LocalCharacterChangeContext{false,true,false,true},kLocalCharArenaLeader},
+                              std::pair{LocalCharacterChangeContext{false,true,false,false,true},kLocalCharDeleteMail},
+                              std::pair{LocalCharacterChangeContext{false,true,false,false,false,true},kLocalCharCreateError},
+                              std::pair{LocalCharacterChangeContext{false,true,false,false,false,false,50},kLocalCharGoldLimit}}){
+   auto p=base;uint16_t flags=kLocalAtLoginChangeFaction;assert(localApplyCharacterChange(p,flags,c,ctx)==code&&p.race==1);
+  }
+  auto p=base;uint16_t flags=kLocalAtLoginChangeFaction;auto same=c;same.race=3;
+  assert(localApplyCharacterChange(p,flags,same,ok)==kLocalCharSwapFaction);
+  auto r=base;flags=kLocalAtLoginChangeRace;auto cross=c;cross.kind=LocalCharacterChange::Kind::Race;
+  assert(localApplyCharacterChange(r,flags,cross,ok)==kLocalCharRaceOnly);
+ }
+ {  // A faction change converts items, spells, achievements, reputations and titles, and moves home to Orgrimmar.
+  auto p=base;uint16_t flags=kLocalAtLoginChangeFaction;
+  const auto item=kLocalFactionChangeItems[0],spell=kLocalFactionChangeSpells[0],ach=kLocalFactionChangeAchievements[0];
+  p.inventory.assign(1,{item.alliance,1});p.inventory.push_back({2589,5});
+  p.knownSpells={spell.alliance};p.achievementsEarned={{ach.alliance,123}};
+  LocalReputationEntry sw;sw.factionId=72;sw.standing=3000;p.reputations={sw};
+  p.knownTitles={};p.knownTitles[0]=1u<<1;p.chosenTitle=1;p.quests.resize(1);
+  c.kind=LocalCharacterChange::Kind::Faction;
+  assert(localApplyCharacterChange(p,flags,c,ok)==kLocalCharResponseSuccess);
+  assert(p.race==2&&flags==kLocalAtLoginResurrect);
+  assert(p.inventory[0].itemId==item.horde&&p.inventory[1].itemId==2589);
+  assert(p.knownSpells==std::vector<uint32_t>{spell.horde}&&p.achievementsEarned[0].achievement==ach.horde);
+  assert(p.reputations.size()==1&&p.reputations[0].factionId==76&&p.reputations[0].standing==3000);
+  assert(!(p.knownTitles[0]&(1u<<1))&&(p.knownTitles[0]&(1u<<15))&&p.chosenTitle==15);
+  assert(p.quests.empty()&&p.homeMapId==1&&p.mapId==1&&std::abs(p.homeX-1633.33f)<0.01f);
+ }
+ {  // 4.1907 the flight paths: the flight is dropped and the mask rebuilt from the new team's nodes whose first path starts in
+    // a zone of MinLevel <= level (Durotar 14: 1; Blasted Lands 4: 43); with no map data no zone is known, so none.
+  auto p=base;p.level=10;p.knownTaxiNodes={2};p.flight.active=true;p.flight.pathId=1;
+  std::vector<uint32_t> horde;for(const auto& n:kLocalFactionChangeTaxiNodes)if(n.teams&1u)horde.push_back(n.node);
+  assert(horde.size()>40);
+  c.kind=LocalCharacterChange::Kind::Faction;
+  auto easy=ok;easy.zoneAt=[](uint32_t,float,float,float){return 14u;};
+  uint16_t flags=kLocalAtLoginChangeFaction;
+  assert(localApplyCharacterChange(p,flags,c,easy)==kLocalCharResponseSuccess);
+  assert(p.knownTaxiNodes==horde&&!p.flight.active&&p.flight.pathId==0);
+  auto q=base;q.level=10;q.knownTaxiNodes={2};auto hard=ok;hard.zoneAt=[](uint32_t,float,float,float){return 4u;};
+  flags=kLocalAtLoginChangeFaction;assert(localApplyCharacterChange(q,flags,c,hard)==kLocalCharResponseSuccess&&q.knownTaxiNodes.empty());
+  q=base;q.level=43;flags=kLocalAtLoginChangeFaction;
+  assert(localApplyCharacterChange(q,flags,c,hard)==kLocalCharResponseSuccess&&q.knownTaxiNodes==horde);
+  q=base;q.knownTaxiNodes={2};flags=kLocalAtLoginChangeFaction;
+  assert(localApplyCharacterChange(q,flags,c,ok)==kLocalCharResponseSuccess&&q.knownTaxiNodes.empty());
+  // A race change inside the team keeps the flight paths (the rebuild is the faction change's).
+  q=base;q.knownTaxiNodes={2};flags=kLocalAtLoginChangeRace;auto race=c;race.kind=LocalCharacterChange::Kind::Race;race.race=3;
+  assert(localApplyCharacterChange(q,flags,race,easy)==kLocalCharResponseSuccess&&q.knownTaxiNodes==std::vector<uint32_t>{2});
+ }
+ {  // The host's command flags a character; it is saved, and a guest cannot use it.
+  Fixture f;auto& h=*f.host.impl_;
+  assert(!f.host.sendChat(LocalChatChannel::Say,".character bogus Guest"));
+  assert(!f.host.sendChat(LocalChatChannel::Say,".character customize Nobody"));
+  assert(f.host.sendChat(LocalChatChannel::Say,".character changefaction Guest"));
+  assert(h.findSaved(2)->player.atLoginFlags==kLocalAtLoginChangeFaction&&f.host.takeChatMessages().empty());
+  assert(f.host.sendChat(LocalChatChannel::Say,".character customize")&&(h.self.atLoginFlags&kLocalAtLoginCustomize));
+  LocalRealm::Impl loaded;loaded.gameplay.useContent(f.data);assert(loaded.parseSave(f.directory+"/realm.wprs")&&
+   loaded.findSaved(2)->player.atLoginFlags==kLocalAtLoginChangeFaction);
+ }
+ {  // 4.1907 a LAN guest's character service goes to the host over the lobby, which applies it to its save and answers
+    // the ResponseCode; the roster carries the at-login flags the character screen offers the service by.
+  Fixture f;auto& h=*f.host.impl_;auto& o=*f.other.impl_;
+  h.peers.erase(std::remove_if(h.peers.begin(),h.peers.end(),[](const auto& p){return p.guid==3;}),h.peers.end());
+  assert(f.host.sendChat(LocalChatChannel::Say,".character changefaction Other"));f.host.takeChatMessages();
+  o.state=LocalRealmState::Browsing;o.rosterReady=true;o.expectedRealmId=h.realmId;o.lobbyIdentities[0]=o.identity;
+  LocalSavedCharacter mine;mine.slot=0;mine.player=h.findSaved(3)->player;o.remoteCharacters={mine};
+  const auto exchange=[&]{o.send(Message::CharacterRequest,o.lobbyNonce,o.lobbyPayload,o.host);h.receive();o.receive();};
+  LocalCharacterChange wrong;wrong.kind=LocalCharacterChange::Kind::Customize;wrong.name="Other";
+  assert(f.other.changeRemoteCharacter(0,3,wrong));exchange();
+  assert(f.other.takeCharacterChangeResponse()==std::optional<uint8_t>(kLocalCharCreateError)&&!f.other.takeCharacterChangeResponse());
+  assert(o.error.find("refused")!=std::string::npos&&!o.lobbyPending&&h.findSaved(3)->player.name=="Other");
+  assert(!f.other.changeRemoteCharacter(0,2,wrong));   // not this guest's character
+  LocalCharacterChange cross;cross.kind=LocalCharacterChange::Kind::Faction;cross.name="Crossed";cross.race=2;
+  assert(f.other.changeRemoteCharacter(0,3,cross));exchange();
+  assert(f.other.takeCharacterChangeResponse()==std::optional<uint8_t>(kLocalCharResponseSuccess)&&o.error.empty());
+  const auto& changed=h.findSaved(3)->player;
+  assert(changed.name=="Crossed"&&changed.race==2&&changed.atLoginFlags==kLocalAtLoginResurrect&&changed.homeMapId==1);
+  LocalRealm::Impl loaded;loaded.gameplay.useContent(f.data);assert(loaded.parseSave(f.directory+"/realm.wprs")&&
+   loaded.findSaved(3)->player.name=="Crossed");
+  // The roster re-read after the change carries the flags left (here AT_LOGIN_RESURRECT, which offers no service).
+  o.send(Message::CharacterRequest,o.lobbyNonce,o.lobbyPayload,o.host);h.receive();o.receive();
+  assert(o.lobbyPending&&o.lobbySlot==1&&o.remoteCharacters.size()==1&&o.remoteCharacters[0].player.atLoginFlags==kLocalAtLoginResurrect);
+  // The host's own, online character is refused as busy, before any change.
+  o.lobbyIdentities[0]=h.identity;o.remoteCharacters[0].player.guid=1;o.lobbyPending=false;o.rosterReady=true;
+  h.self.atLoginFlags=h.findSaved(1)->player.atLoginFlags=kLocalAtLoginCustomize;
+  assert(f.other.changeRemoteCharacter(0,1,wrong));exchange();
+  assert(!f.other.takeCharacterChangeResponse()&&o.error=="Character is already in use"&&h.findSaved(1)->player.name=="Host");
+ }
+ std::cout<<"PASS character services: customize/faction/race checks, AC conversion tables, flight paths, home bind, host .character flag saved, LAN guest change on the host"<<std::endl;
+}
+int main(){knownCurrencies();arenaSeasonRewards();characterServices();ready();tradeRules();tradeLan();cancellation();ignore();malformed();boundsAndGuests();}

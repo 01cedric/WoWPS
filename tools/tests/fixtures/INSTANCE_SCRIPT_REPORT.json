@@ -1,0 +1,21 @@
+{
+  "counts": {
+    "bossIdsBeyondBossNumber": 5,
+    "bossScripts": 236,
+    "bosses": 254,
+    "bossesWithBoundaries": 60,
+    "bossesWithoutInstance": 24,
+    "boundaries": 71,
+    "dataTypes": 90,
+    "doorRules": 150,
+    "doors": 138,
+    "instanceScripts": 74,
+    "mapsWithBossStates": 47,
+    "minions": 17,
+    "sharedStorageIndices": 1,
+    "skippedDoors": 0,
+    "storage": 214
+  },
+  "problems": [],
+  "skippedDoors": []
+}

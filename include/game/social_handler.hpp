@@ -5,6 +5,7 @@
 #include "game/group_defines.hpp"
 #include "game/handler_types.hpp"
 #include "game/calendar_data.hpp"
+#include "game/session_packets.hpp"
 #include "network/packet.hpp"
 #include <array>
 #include <chrono>
@@ -18,6 +19,7 @@ namespace wowee {
 namespace game {
 
 class GameHandler;
+struct LocalInspectView;
 
 class SocialHandler {
 public:
@@ -132,6 +134,7 @@ public:
         return bgScoreboard_.players.empty() ? nullptr : &bgScoreboard_;
     }
     [[nodiscard]] const std::vector<BgPlayerPosition>& getBgPlayerPositions() const { return bgPlayerPositions_; }
+    void setBgPlayerPositions(std::vector<BgPlayerPosition> rows) { bgPlayerPositions_ = std::move(rows); } // 4.1044 the local authority's answer
 
     // Logout. exitAfterLogout distinguishes /quit and /exit, which leave the game
     // entirely, from /logout and /camp, which drop back to character select.
@@ -230,6 +233,8 @@ public:
     /// Shuts the vendor session and tells the interface. Both windows read a
     /// different thing, so closing one has to close the other.
     void closePetitionVendor();
+    void applyPetitionShowlist(const PetitionShowlistData& data); // 4.962 also the local realm's list
+    void applyLocalPetition(PetitionInfo info); // 4.962
     [[nodiscard]] bool isGuildRegistrar() const { return petitionIsGuildCharter_; }
     /// The charters on offer, in the order the vendor listed them - one from a
     /// guild registrar, three from an arena registrar for the two, three and
@@ -242,6 +247,10 @@ public:
     [[nodiscard]] const PetitionInfo& getPetitionInfo() const { return petitionInfo_; }
     [[nodiscard]] bool hasPetitionSignaturesUI() const { return petitionInfo_.showUI; }
     void clearPetitionSignaturesUI() { petitionInfo_.showUI = false; }
+    /// 4.1874 MSG_PETITION_RENAME's accepted name for the charter the frame is showing.
+    void applyPetitionRename(uint64_t petitionGuid, const std::string& name) {
+        if (petitionInfo_.petitionGuid == petitionGuid) petitionInfo_.guildName = name;
+    }
     void signPetition(uint64_t petitionGuid);
     void turnInPetition(uint64_t petitionGuid);
     /// Offer the charter to another player so they can sign it.
@@ -263,6 +272,26 @@ public:
     void acceptDuel();
     void forfeitDuel();
     void proposeDuel(uint64_t targetGuid);
+    // the local realm's duel, as SMSG_DUEL_REQUESTED / COUNTDOWN / COMPLETE / WINNER would report it.
+    void localDuelRequested(uint64_t challenger,const std::string& name);
+    void localDuelCountdown(uint32_t ms);
+    void localDuelFinished(bool started,const std::string& winner,const std::string& loser,bool fled);
+    void localDuelBounds(bool outside); // P20 LAN267 SMSG_DUEL_OUTOFBOUNDS / SMSG_DUEL_INBOUNDS
+    void clearLocalDuelRequest(){pendingDuelRequest_=false;}
+    void setLocalWhoResults(std::vector<WhoEntry> rows); // 4.851
+    // the local realm's guild as SMSG_GUILD_ROSTER / GUILD_QUERY / GUILD_EVENT / GUILD_INVITE would report it.
+    void applyLocalGuild(const std::string& name,const std::string& motd,std::vector<GuildRosterMember> members,
+                         const std::vector<std::string>& rankNames,const std::vector<GuildRankInfo>& rankInfos);
+    void applyLocalGuildInvite(const std::string& inviter,const std::string& guild);
+    // the local realm's MSG_GUILD_EVENT_LOG_QUERY / MSG_GUILD_BANK_LOG_QUERY answers.
+    void applyLocalGuildLogs(std::vector<GuildEventLogEntry> events,std::array<std::vector<GuildBankLogEntry>,7> bankLogs);
+    void applyLocalGuildInfo(const std::string& info){guildRoster_.guildInfo=info;} // 4.999 SMSG_GUILD_INFO's text
+    void clearLocalGuildInvite(){pendingGuildInvite_=false;}
+    // the local realm's inspect answer: the player's worn items, as SMSG_INSPECT_RESULTS fills the paperdoll.
+    void applyLocalInspect(uint64_t guid,const std::string& name,uint8_t classId,const std::array<uint32_t,19>& items,
+                           const LocalInspectView* talents=nullptr); // P20 LAN267 SMSG_INSPECT_TALENT's talent block
+    void applyPlayedTime(const PlayedTimeData& data); // 4.859
+    void publishWhoResults();
     void reportPlayer(uint64_t targetGuid, const std::string& reason);
     [[nodiscard]] bool hasPendingDuelRequest() const { return pendingDuelRequest_; }
     [[nodiscard]] const std::string& getDuelChallengerName() const { return duelChallengerName_; }
@@ -335,6 +364,17 @@ public:
     [[nodiscard]] const std::unordered_map<uint32_t, uint32_t>& getLfgLocks() const { return lfgLocks_; }
     [[nodiscard]] const std::vector<LfgReward>& getLfgRewards() const { return lfgRewards_; }
     void handleLfgPlayerInfo(network::Packet& packet);
+    // the other party members' dungeon locks and the raid browser.
+    [[nodiscard]] const std::vector<LfgPartyLock>& getLfgPartyLocks() const { return lfgPartyLocks_; }
+    [[nodiscard]] const std::vector<LfrBrowserPlayer>& getLfrPlayers() const { return lfrPlayers_; }
+    [[nodiscard]] const std::vector<LfrBrowserGroup>& getLfrGroups() const { return lfrGroups_; }
+    [[nodiscard]] uint32_t getLfrJoinedDungeon() const { return lfrSearching_ ? lfrDungeonId_ : 0; }
+    void handleLfgPartyInfo(network::Packet& packet);
+    void handleUpdateLfgList(network::Packet& packet);
+    void searchLfgJoin(uint32_t dungeonId);
+    void searchLfgLeave();
+    /// 4.1898 the local realm's raid browser search (the realm gets the request): the dungeon searched, 0 to stop.
+    void noteLocalLfrSearch(uint32_t dungeonId);
     [[nodiscard]] const std::vector<LfgProposalMember>& getLfgProposalMembers() const {
         return lfgProposalMembers_;
     }
@@ -345,6 +385,15 @@ public:
     // Instance difficulty
     [[nodiscard]] uint32_t getInstanceDifficulty() const { return instanceDifficulty_; }
     [[nodiscard]] bool isInstanceHeroic() const { return instanceIsHeroic_; }
+    // the local authority's dungeon difficulty (SMSG_INSTANCE_DIFFICULTY); true when it changed.
+    bool setLocalDifficulty(uint32_t difficulty, bool heroicInstance, uint32_t raidDifficulty = 0) {
+        const bool changed = instanceDifficulty_ != difficulty || instanceIsHeroic_ != heroicInstance || localRaidDifficulty_ != raidDifficulty;
+        instanceDifficulty_ = difficulty; instanceIsHeroic_ = heroicInstance; localRaidDifficulty_ = raidDifficulty; localDifficulties_ = true; return changed;
+    }
+    /// 4.1051 the raid difficulty: the local authority's own, else the one value SMSG_INSTANCE_DIFFICULTY gives.
+    [[nodiscard]] uint32_t getRaidDifficulty() const {
+        return localDifficulties_ ? localRaidDifficulty_ : serverRaidDifficultyKnown_ ? serverRaidDifficulty_ : instanceDifficulty_;
+    }
     [[nodiscard]] bool isInInstance() const { return inInstance_; }
 
     // Minimap ping
@@ -365,6 +414,7 @@ public:
 
     // Calendar
     void requestCalendar();
+    void sendCalendarPacket(uint8_t localKind, network::Packet& pkt); // 4.920
     /// Invite someone: CMSG_CALENDAR_EVENT_INVITE. A pre-invite belongs to an
     /// event that has not been created yet, and carries no event id.
     void inviteToCalendarEvent(uint64_t eventId, uint64_t inviteId,
@@ -429,6 +479,7 @@ public:
         uint32_t completedEncounterMask = 0;
     };
     [[nodiscard]] const InstanceLockPrompt& getInstanceLockPrompt() const { return instanceLock_; }
+    void showLocalInstanceLock(uint32_t timerMs, uint32_t completedMask); // 4.1043 the authority's pending bind
     void respondInstanceLock(bool accept);
 
     // Encounter unit tracking
@@ -458,6 +509,15 @@ public:
     void lfgAcceptProposal(uint32_t proposalId, bool accept);
     void lfgSetBootVote(bool vote);
     void lfgTeleport(bool toLfgDungeon = true);
+    void resetLocalFinder() {
+        lfgState_ = LfgState::None;
+        lfgProposalId_ = shownProposalId_ = lfgDungeonId_ = 0;
+        lfgProposalMembers_.clear();
+        lfgRoleCheckDungeons_.clear();
+        lfgRoleCheckMemberList_.clear();
+        lfgPartyLocks_.clear();
+        lfgJoinLocks_.clear();
+    }
     [[nodiscard]] LfgState getLfgState()           const { return lfgState_; }
     /// What the last finished dungeon paid out, for GetLFGCompletionReward.
     [[nodiscard]] const LfgCompletionReward& getLfgCompletionReward() const { return lfgCompletionReward_; }
@@ -481,6 +541,9 @@ public:
         return lfgRoleCheckDungeons_;
     }
     [[nodiscard]] uint8_t getLfgRoleCheckMembers() const { return lfgRoleCheckMembers_; }
+    [[nodiscard]] const std::vector<LfgRoleCheckMember>& getLfgRoleCheckMemberList() const { return lfgRoleCheckMemberList_; }
+    [[nodiscard]] const std::vector<LfgPartyLock>& getLfgJoinLocks() const { return lfgJoinLocks_; }
+    [[nodiscard]] const std::string& getLfgComment() const { return lfgComment_; }
     [[nodiscard]] bool isLfgBootInProgress() const { return lfgBootInProgress_; }
     [[nodiscard]] bool hasLfgBootVoted()     const { return lfgBootDidVote_; }
     [[nodiscard]] bool getLfgBootMyVote()    const { return lfgBootMyVote_; }
@@ -542,7 +605,7 @@ private:
     void handleLfgRoleCheckUpdate(network::Packet& packet);
     void handleLfgUpdatePlayer(network::Packet& packet);
     void handleLfgUpdateParty(network::Packet& packet);
-    void readLfgDungeonList(network::Packet& packet);
+    void applyLfgDungeonList(const LfgUpdateData& update);
     void applyLfgUpdate(uint8_t updateType, bool extraInfo, bool queued,
                         bool inDungeon);
     void handleLfgPlayerReward(network::Packet& packet);
@@ -597,6 +660,7 @@ private:
     // Duel
     bool pendingDuelRequest_    = false;
     uint64_t duelChallengerGuid_= 0;
+    uint64_t duelArbiterGuid_   = 0;   // 4.1878: SMSG_DUEL_REQUESTED flag guid, echoed in CMSG_DUEL_ACCEPTED/CANCELLED
     std::string duelChallengerName_;
     uint32_t duelCountdownMs_   = 0;
     std::chrono::steady_clock::time_point duelCountdownStartedAt_{};
@@ -630,6 +694,8 @@ private:
     // Ready check
     bool        pendingReadyCheck_       = false;
     uint32_t    readyCheckReadyCount_    = 0;
+    static constexpr float kReadyCheckSeconds = 35.0f;
+    float       readyCheckFinishTimer_   = 0.0f;   // 4.1878 >0 while a check this client started is running
     uint32_t    readyCheckNotReadyCount_ = 0;
     std::string readyCheckInitiator_;
     std::vector<ReadyCheckResult> readyCheckResults_;
@@ -641,6 +707,8 @@ private:
     std::array<std::vector<GuildBankLogEntry>, 7> guildBankLogs_;
     uint32_t instanceDifficulty_ = 0;
     bool instanceIsHeroic_ = false;
+    uint32_t localRaidDifficulty_ = 0; bool localDifficulties_ = false; // 4.1051
+    uint32_t serverRaidDifficulty_ = 0; bool serverRaidDifficultyKnown_ = false; // 4.1556 MSG_SET_RAID_DIFFICULTY
     bool inInstance_ = false;
 
     // Raid marks
@@ -652,6 +720,7 @@ private:
 
     // Arena
     std::vector<ArenaTeamStats>  arenaTeamStats_;
+    std::unordered_set<uint32_t> arenaTeamsQueried_;  // 4.1966 CMSG_ARENA_TEAM_QUERY sent once per team id
     std::vector<ArenaTeamRoster> arenaTeamRosters_;
 
     // Battleground
@@ -687,6 +756,14 @@ private:
     /// now it is an answer rather than an absence.
     std::unordered_map<uint32_t, uint32_t> lfgLocks_;
     std::vector<LfgReward> lfgRewards_;
+    /// 4.1498 SMSG_LFG_PARTY_INFO: every other party member's locks.
+    std::vector<LfgPartyLock> lfgPartyLocks_;
+    /// 4.1498 the raid browser: the dungeon searched (CMSG_SEARCH_LFG_JOIN), whether the server says this character
+    /// is in its search list (SMSG_LFG_UPDATE_SEARCH), and the last full list with the differences applied.
+    uint32_t lfrDungeonId_ = 0;
+    bool lfrSearching_ = false;
+    std::vector<LfrBrowserPlayer> lfrPlayers_;
+    std::vector<LfrBrowserGroup> lfrGroups_;
     /// The group a proposal is offering, in the order the server lists it.
     std::vector<LfgProposalMember> lfgProposalMembers_;
     int32_t  lfgAvgWaitSec_   = -1;
@@ -702,6 +779,9 @@ private:
     /// SMSG_LFG_ROLE_CHECK_UPDATE, which used to stop at the count.
     std::vector<LfgRoleCheckDungeon> lfgRoleCheckDungeons_;
     uint8_t lfgRoleCheckMembers_ = 0;
+    std::vector<LfgRoleCheckMember> lfgRoleCheckMemberList_;  // 4.1888 who has picked what, leader first
+    std::vector<LfgPartyLock> lfgJoinLocks_;                   // 4.1888 the locks a refused join names
+    std::string lfgComment_;                                    // 4.1888 the comment SMSG_LFG_UPDATE_* carries
     bool lfgBootInProgress_ = false;
     bool lfgBootDidVote_    = false;
     bool lfgBootMyVote_     = false;

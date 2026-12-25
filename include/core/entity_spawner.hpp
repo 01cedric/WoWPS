@@ -85,7 +85,13 @@ public:
     void setGameObjectPresentationContext(uint64_t context);
     // Publish an authority revision for a local door. The update is retained
     // while its model loads and applied immediately after spawn.
-    bool setLocalDoorPresentation(uint64_t guid, bool open, uint32_t revision);
+    // collision: 0 keeps the model's own, 1 follows the state (an open
+    // door lets characters pass, a closed one blocks - GameObject::SetGoState),
+    // 2 never collides (a door the realm cannot open).
+    bool setLocalDoorPresentation(uint64_t guid, bool open, uint32_t revision, uint8_t collisionMode = 0);
+    // P16 a tilted game object's whole rotation (gameobject.rotation0-3: x, y, z, w in the server frame), drawn instead of
+    // its yaw when its render instance is created (placementEulerFromRotation). Set before queueGameObjectSpawn.
+    void setGameObjectRotation(uint64_t guid, float x, float y, float z, float w) { gameObjectRotations_[guid] = glm::vec4(x, y, z, w); }
 
 private:
     // Retire presentation assets after their last instance and queued user have
@@ -702,7 +708,6 @@ private:
         uint32_t modelId = 0;
         uint32_t instanceId = 0;
         bool isWmo = false;
-        bool presentationComplete = true;
     };
     // Game objects spawned before their type was known, keyed by entry. Each is
     // frozen on the conservative assumption that it is state-driven until the
@@ -714,6 +719,10 @@ private:
     std::unordered_map<uint32_t, std::chrono::steady_clock::time_point> gameObjectUploadRetryAt_;
     std::unordered_map<uint32_t, uint32_t> gameObjectDisplayIdWmoCache_;
     std::unordered_map<uint64_t, GameObjectInstanceInfo> gameObjectInstances_;
+    std::unordered_map<uint64_t, uint8_t> localDoorCollision_; // 2.97 collision mode by guid
+    std::unordered_map<uint64_t, glm::vec4> gameObjectRotations_; // P16 setGameObjectRotation
+    // P16 the placement angles of a game object's render instance: its whole rotation when one was set, else its yaw.
+    glm::vec3 gameObjectPlacementEuler(uint64_t guid, float renderYaw, bool wmo) const;
     GameObjectDoorPresentationCache localDoorPresentation_;
     std::unordered_map<uint64_t, uint64_t> gameObjectGenerations_;
     struct PendingTransportMove {
@@ -742,7 +751,6 @@ private:
     };
     std::deque<PendingGameObjectSpawn> pendingGameObjectSpawns_;
     void processGameObjectSpawnQueue();
-    std::chrono::steady_clock::time_point gameObjectMemoryRetryAt_{};
 
     // --- Async WMO loading for game objects ---
     struct PreparedGameObjectWMO {
@@ -762,10 +770,6 @@ private:
         uint64_t guid = 0;
         uint64_t generation = 0;
         std::future<PreparedGameObjectWMO> future;
-        PreparedGameObjectWMO prepared;
-        PendingGameObjectSpawn request;
-        bool retrieved = false;
-        bool retryLoad = false;
     };
 
     // A parsed WMO whose GPU upload is being spread across frames. Uploading a

@@ -58,6 +58,7 @@ std::unique_ptr<MpqAssetSource> MpqAssetSource::open(const std::string& archiveD
     source->expansion_ = expansion;
     source->locale_ = locale;
     std::string firstFailure;
+    bool lichKingOpen=false;
     for (const auto& path : archives) {
         HANDLE h = nullptr;
         // No (listfile)/(attributes) parsing at open: name lookups go through
@@ -70,8 +71,17 @@ std::unique_ptr<MpqAssetSource> MpqAssetSource::open(const std::string& archiveD
             if (firstFailure.empty()) firstFailure = path + " (error " + std::to_string(code) + ")";
             continue;
         }
+        const auto slash=path.find_last_of("/\\");
+        if (lowerBackslash(path.substr(slash==std::string::npos?0:slash+1))=="lichking.mpq")
+            lichKingOpen=true;
         source->archives_.push_back(h);
         source->paths_.push_back(path);
+    }
+    // Detection uses filenames. Do not start with older archives alone
+    // if the file that identified WotLK could not actually be opened.
+    if (expansion=="wotlk" && !lichKingOpen) {
+        if (error) *error="Cannot read lichking.MPQ under "+archiveDir;
+        return nullptr;
     }
     if (source->archives_.empty()) {
         if (error) *error = "none of the archives could be opened; first failure: " + firstFailure;

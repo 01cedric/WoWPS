@@ -4,6 +4,7 @@
 #include "game/item_text.hpp"
 #include "game/local_realm.hpp"
 #include "game/local_talents.hpp"
+#include "game/local_pet_talents.hpp"
 #include "addons/lua_api_helpers.hpp"
 #include "addons/lua_engine.hpp"
 #include "game/auction_filters.hpp"
@@ -1301,7 +1302,32 @@ static int lua_GetPetIcon(lua_State* L) {
     lua_pushstring(L, "Interface\\Icons\\Ability_Hunter_BeastTaming");
     return 1;
 }
-static int lua_GetPetTalentTree(lua_State* L) { return luaReturnNil(L); }
+/// 4.382 the controlled hunter pet's tree as the authority projects it.
+static const char* const kPetTalentTreeNames[] = {"Ferocity", "Tenacity", "Cunning"};
+static const char* const kPetTalentTreeBackgrounds[] = {"HunterPetFerocity", "HunterPetTenacity", "HunterPetCunning"};
+static int petTalentTreeOf(game::GameHandler* gh) {
+    if (!gh || !gh->hasPet() || gh->localPetTalentTree() >= game::kLocalPetTalentTrees) return -1;
+    return gh->localPetTalentTree();
+}
+static bool petHasTalentSpell(game::GameHandler* gh, uint32_t spell) {
+    const auto& spells = gh->localPetTalentSpells();
+    return std::binary_search(spells.begin(), spells.end(), spell);
+}
+static uint32_t petTalentPointsSpent(game::GameHandler* gh, int tree, int belowTier = 99) {
+    return game::localPetTalentPointsSpent(uint8_t(tree), [&](uint32_t id) { return petHasTalentSpell(gh, id); }, belowTier);
+}
+static const game::LocalPetTalent* petTalentAt(game::GameHandler* gh, int tab, int index) {
+    const int tree = petTalentTreeOf(gh);
+    if (tree < 0 || tab != 1 || index < 1) return nullptr;
+    const auto talents = game::localPetTalentsOfTree(uint8_t(tree));
+    return index <= int(talents.size()) ? talents[size_t(index - 1)] : nullptr;
+}
+static int lua_GetPetTalentTree(lua_State* L) {
+    const int tree = petTalentTreeOf(getGameHandler(L));
+    if (tree < 0) return luaReturnNil(L);
+    lua_pushstring(L, kPetTalentTreeNames[tree]);
+    return 1;
+}
 static int lua_GetPetFoodTypes(lua_State* L)  { return luaReturnNil(L); }
 
 /// SetPetStablePaperdoll(model) - put the selected pet in the preview frame.
@@ -1573,7 +1599,7 @@ static bool wantsPetTalents(lua_State* L, int index) {
 
 static int lua_GetNumTalentTabs(lua_State* L) {
     auto* gh = getGameHandler(L);
-    if (wantsPetTalents(L, 2)) { return luaReturnZero(L); }
+    if (wantsPetTalents(L, 2)) { lua_pushnumber(L, petTalentTreeOf(gh) >= 0 ? 1 : 0); return 1; }
     if (!gh) { return luaReturnZero(L); }
     // Count tabs matching the class in question
     uint8_t classId = talentClassId(gh, lua_toboolean(L, 1) != 0);
@@ -1589,6 +1615,15 @@ static int lua_GetNumTalentTabs(lua_State* L) {
 /// Points staged in the talent preview but not yet learned, defined below with
 /// the functions that change it.
 static std::unordered_map<uint32_t, int>& previewPoints();
+/// 4.1946 the same for the pet's tree, keyed by Talent.dbc id (LocalPetTalent::talent), and the points staged there -
+/// in tiers above `belowTier` when given, the test a tier's talents are opened by.
+static std::unordered_map<uint32_t, int>& petPreviewPoints();
+static int petPreviewSpent(int tree, int belowTier = 99) {
+    int spent = 0;
+    for (const auto& [id, n] : petPreviewPoints())
+        if (const auto* row = game::localPetTalent(id); row && row->tree == tree && row->tier < belowTier) spent += n;
+    return spent;
+}
 
 // GetTalentTabInfo(tabIndex) → name, iconTexture, pointsSpent, background
 static int lua_GetTalentTabInfo(lua_State* L) {
@@ -1597,7 +1632,16 @@ static int lua_GetTalentTabInfo(lua_State* L) {
     if (!gh || tabIndex < 1) {
         return luaReturnNil(L);
     }
-    if (wantsPetTalents(L, 3)) return luaReturnNil(L);
+    if (wantsPetTalents(L, 3)) {
+        const int tree = petTalentTreeOf(gh);
+        if (tree < 0 || tabIndex != 1 || lua_toboolean(L, 2)) return luaReturnNil(L);
+        lua_pushstring(L, kPetTalentTreeNames[tree]);
+        lua_pushnil(L);
+        lua_pushnumber(L, petTalentPointsSpent(gh, tree));
+        lua_pushstring(L, kPetTalentTreeBackgrounds[tree]);
+        lua_pushnumber(L, petPreviewSpent(tree));   // 4.1946 previewPointsSpent
+        return 5;
+    }
     const bool inspect = lua_toboolean(L, 2) != 0;
     uint8_t classId = talentClassId(gh, inspect);
     const auto classTabs = classTalentTabs(gh, classId);
@@ -1646,7 +1690,11 @@ static int lua_GetNumTalents(lua_State* L) {
     // The counts belong to the same family as the readers below and were
     // missed with them: a pet tab whose talents all answer nil still asked how
     // many to lay out, and got the player's tree's count.
-    if (wantsPetTalents(L, 3)) { return luaReturnZero(L); }
+    if (wantsPetTalents(L, 3)) {
+        const int tree = petTalentTreeOf(gh);
+        lua_pushnumber(L, tree >= 0 && tabIndex == 1 && !lua_toboolean(L, 2) ? game::localPetTalentsOfTree(uint8_t(tree)).size() : 0);
+        return 1;
+    }
     if (!gh || tabIndex < 1) { return luaReturnZero(L); }
     uint8_t classId = talentClassId(gh, lua_toboolean(L, 2) != 0);
     const auto classTabs = classTalentTabs(gh, classId);
@@ -1744,7 +1792,36 @@ static int lua_GetTalentInfo(lua_State* L) {
     const int talentIndex = static_cast<int>(luaL_checknumber(L, 2));
     const bool inspect = lua_toboolean(L, 3) != 0;
     if (wantsPetTalents(L, 4)) {
-        for (int i = 0; i < 10; i++) lua_pushnil(L);
+        const auto* row = inspect ? nullptr : petTalentAt(gh, tabIndex, talentIndex);
+        if (!row) { for (int i = 0; i < 10; i++) lua_pushnil(L); return 10; }
+        const int tree = petTalentTreeOf(gh);
+        const auto has = [&](uint32_t id) { return petHasTalentSpell(gh, id); };
+        const int rank = game::localPetTalentRank(*row, has);
+        bool prereq = !row->tier || petTalentPointsSpent(gh, tree, row->tier) >= uint32_t(row->tier) * game::kLocalMaxPetTalentRank;
+        // the same two tests with the staged points counted: Blizzard_TalentUI draws previewRank and
+        // meetsPreviewPrereq (the ninth and tenth answers) while points are staged.
+        const auto stagedOf = [&](uint32_t id) { const auto it = petPreviewPoints().find(id); return it == petPreviewPoints().end() ? 0 : it->second; };
+        const int previewRank = rank + stagedOf(row->talent);
+        bool previewPrereq = !row->tier || int(petTalentPointsSpent(gh, tree, row->tier)) + petPreviewSpent(tree, row->tier) >=
+                                               int(row->tier * game::kLocalMaxPetTalentRank);
+        if (row->prereqTalent) {
+            const auto* dep = game::localPetTalent(row->prereqTalent);
+            prereq = prereq && dep && game::localPetTalentRank(*dep, has) > row->prereqRank;
+            previewPrereq = previewPrereq && dep && game::localPetTalentRank(*dep, has) + stagedOf(dep->talent) > row->prereqRank;
+        }
+        std::string name = gh->getSpellName(row->ranks[0]);
+        if (name.empty()) name = "Talent " + std::to_string(row->talent);
+        const std::string icon = gh->getSpellIconPath(row->ranks[0]);
+        lua_pushstring(L, name.c_str());
+        if (icon.empty()) lua_pushnil(L); else lua_pushstring(L, icon.c_str());
+        lua_pushnumber(L, row->tier + 1);
+        lua_pushnumber(L, row->column + 1);
+        lua_pushnumber(L, rank);
+        lua_pushnumber(L, row->rankCount);
+        lua_pushboolean(L, 0);
+        lua_pushboolean(L, prereq ? 1 : 0);
+        lua_pushnumber(L, previewRank);
+        lua_pushboolean(L, previewPrereq ? 1 : 0);
         return 10;
     }
     const auto* talent = talentAt(gh, tabIndex, talentIndex, talentClassId(gh, inspect));
@@ -1805,6 +1882,12 @@ static std::string& tradeSkillNameFilter() {
     return filter;
 }
 static bool& tradeSkillOnlyMakeable() {
+    static bool only = false;
+    return only;
+}
+/// 4.1645 the "has skill up" filter: only recipes that still give a skill
+/// point, i.e. not yet trivial (grey).
+static bool& tradeSkillOnlySkillUps() {
     static bool only = false;
     return only;
 }
@@ -1894,6 +1977,7 @@ static std::vector<game::GameHandler::CraftRecipe> visibleCraftingRecipes(
     const auto level = tradeSkillLevelRange();
     for (const auto& r : gh->getCraftingRecipes()) {
         if (tradeSkillOnlyMakeable() && r.canMake <= 0) continue;
+        if (tradeSkillOnlySkillUps() && r.difficulty >= 3) continue;   // 4.1645 trivial
         if (!needle.empty()) {
             std::string name = r.name;
             toLowerInPlace(name);
@@ -2215,6 +2299,34 @@ static std::unordered_map<uint32_t, int>& previewPoints() {
     static std::unordered_map<uint32_t, int> points;
     return points;
 }
+static std::unordered_map<uint32_t, int>& petPreviewPoints() {
+    static std::unordered_map<uint32_t, int> points;
+    return points;
+}
+
+/// 4.1946 AddPreviewTalentPoints for the pet's tree: bounded by the talent's ranks and by the pet's free points less
+/// what is already staged (Pet::GetFreeTalentPoints, as GetUnspentTalentPoints(false, true) answers it), then
+/// PREVIEW_PET_TALENT_POINTS_CHANGED(talentIndex, tabIndex, groupIndex, points) - Blizzard_TalentUI.lua:327 refreshes
+/// the pet's talent frame on it.
+static int addPetPreviewTalentPoints(lua_State* L, game::GameHandler* gh, int tab, int index, int delta) {
+    const auto* row = petTalentAt(gh, tab, index);
+    if (!row) return 0;
+    const int tree = petTalentTreeOf(gh);
+    const int have = game::localPetTalentRank(*row, [&](uint32_t id) { return petHasTalentSpell(gh, id); });
+    int& staged = petPreviewPoints()[row->talent];
+    int upper = int(row->rankCount) - have;
+    if (delta > 0) {
+        const int unspent = int(gh->localPetTalentPointsMax()) - int(petTalentPointsSpent(gh, tree)) - petPreviewSpent(tree);
+        upper = std::min(upper, staged + std::max(0, unspent));
+    }
+    staged = std::clamp(staged + delta, 0, std::max(0, upper));
+    const int points = staged;
+    if (staged == 0) petPreviewPoints().erase(row->talent);
+    gh->fireAddonEvent("PREVIEW_PET_TALENT_POINTS_CHANGED",
+                       {std::to_string(index), std::to_string(tab), std::to_string(int(luaL_optnumber(L, 5, 1))),
+                        std::to_string(points)});
+    return 0;
+}
 
 // AddPreviewTalentPoints(tabIndex, talentIndex, delta, pet, group)
 static int lua_AddPreviewTalentPoints(lua_State* L) {
@@ -2224,7 +2336,8 @@ static int lua_AddPreviewTalentPoints(lua_State* L) {
     const int delta = static_cast<int>(luaL_optnumber(L, 3, 1));
     // The pet tree again: staging a preview point there resolved against the
     // player's trees, and LearnPreviewTalents would then have spent it.
-    if (wantsPetTalents(L, 4)) return 0;
+    // it has its own preview now.
+    if (wantsPetTalents(L, 4)) return gh ? addPetPreviewTalentPoints(L, gh, tab, index, delta) : 0;
     const uint32_t id = resolveTalentId(gh, tab, index);
     if (!gh || id == 0) return 0;
 
@@ -2309,13 +2422,19 @@ static int lua_GetTalentPrereqs(lua_State* L) {
 // GetGroupPreviewTalentPointsSpent(pet, group) → points staged
 static int lua_GetGroupPreviewTalentPointsSpent(lua_State* L) {
     int total = 0;
-    for (const auto& [id, n] : previewPoints()) { (void)id; total += n; }
+    // the pet's staged points for GetGroupPreviewTalentPointsSpent(true), not the player's
+    for (const auto& [id, n] : lua_toboolean(L, 1) ? petPreviewPoints() : previewPoints()) { (void)id; total += n; }
     lua_pushnumber(L, total);
     return 1;
 }
 
 // ResetGroupPreviewTalentPoints(pet, group)
 static int lua_ResetGroupPreviewTalentPoints(lua_State* L) {
+    if (lua_toboolean(L, 1)) {   // 4.1946 the pet's tree
+        petPreviewPoints().clear();
+        if (auto* gh = getGameHandler(L)) gh->fireAddonEvent("PREVIEW_PET_TALENT_POINTS_CHANGED", {});
+        return 0;
+    }
     previewPoints().clear();
     // The frame redraws on this and on nothing else, so clearing the staged
     // points without it leaves them on screen after they are gone.
@@ -2329,9 +2448,35 @@ static int lua_ResetGroupPreviewTalentPoints(lua_State* L) {
 static int lua_LearnPreviewTalents(lua_State* L) {
     auto* gh = getGameHandler(L);
     if (!gh) return 0;
+    // LearnPreviewTalents(true) is the pet tree's, and must not spend the player's staged points.
+    // it commits the pet's preview: online one CMSG_LEARN_PREVIEW_TALENTS_PET (pet guid, then each talent with
+    // the 0-based rank it ends on - WorldSession::HandleLearnPreviewTalentsPet), on the local realm rank by rank.
+    if (lua_toboolean(L, 1)) {
+        const auto staged = petPreviewPoints();
+        petPreviewPoints().clear();
+        std::vector<std::pair<uint32_t, uint32_t>> rows;
+        for (const auto& [id, n] : staged) {
+            const auto* row = game::localPetTalent(id);
+            if (!row || n <= 0) continue;
+            const int have = game::localPetTalentRank(*row, [&](uint32_t s) { return petHasTalentSpell(gh, s); });
+            if (gh->localServiceRealm()) for (int r = 0; r < n; ++r) gh->learnPetTalent(id, uint32_t(have + r));
+            else rows.emplace_back(id, uint32_t(have + n - 1));
+        }
+        if (!rows.empty()) gh->sendLearnPreviewPetTalents(rows);
+        gh->fireAddonEvent("PREVIEW_PET_TALENT_POINTS_CHANGED", {});
+        return 0;
+    }
     // A copy, because learnTalent goes to the server and what comes back
     // clears this map - iterating it while that happens is not safe.
     const auto staged = previewPoints();
+    // online, the 3.3.5a client sends the whole preview as one CMSG_LEARN_PREVIEW_TALENTS: each staged talent
+    // with the 0-based rank it ends on. The local realm learns them rank by rank as before.
+    if (!gh->localServiceRealm()) {
+        std::vector<std::pair<uint32_t, uint32_t>> rows;
+        for (const auto& [id, n] : staged)
+            if (n > 0) rows.emplace_back(id, static_cast<uint32_t>(gh->getTalentRank(id) + n - 1));
+        if (gh->sendLearnPreviewTalents(rows)) { previewPoints().clear(); return 0; }
+    }
     for (const auto& [id, n] : staged) {
         const uint8_t have = gh->getTalentRank(id);
         // One request per rank: the server counts them, and asking for the
@@ -2348,7 +2493,12 @@ static int lua_LearnTalent(lua_State* L) {
     // Pet talents are not modelled, and this is the argument that made that
     // dangerous rather than merely blank: clicking in a pet tree resolved the
     // same tab and index against the *player's* trees and spent a point there.
-    if (wantsPetTalents(L, 3)) return 0;
+    if (wantsPetTalents(L, 3)) {
+        // CMSG_PET_LEARN_TALENT: the next rank of the pet tree's talent.
+        const auto* row = petTalentAt(gh, static_cast<int>(luaL_optnumber(L, 1, 0)), static_cast<int>(luaL_optnumber(L, 2, 0)));
+        if (row) gh->learnPetTalent(row->talent, game::localPetTalentRank(*row, [&](uint32_t id) { return petHasTalentSpell(gh, id); }));
+        return 0;
+    }
     const uint32_t id = resolveTalentId(gh, static_cast<int>(luaL_optnumber(L, 1, 0)),
                                             static_cast<int>(luaL_optnumber(L, 2, 0)));
     if (gh && id != 0) gh->learnTalent(id, gh->getTalentRank(id) + 1);
@@ -2359,6 +2509,12 @@ static int lua_LearnTalent(lua_State* L) {
 static int lua_GetUnspentTalentPoints(lua_State* L) {
     auto* gh = getGameHandler(L);
     if (!gh) { lua_pushnumber(L, 0); return 1; }
+    if (lua_toboolean(L, 2)) { // 4.382 the pet's free points (Pet::GetFreeTalentPoints)
+        const int tree = petTalentTreeOf(gh);
+        const int spent = tree >= 0 ? int(petTalentPointsSpent(gh, tree)) : 0;
+        lua_pushnumber(L, tree >= 0 && !lua_toboolean(L, 1) ? std::max(0, int(gh->localPetTalentPointsMax()) - spent) : 0);
+        return 1;
+    }
     const int group = static_cast<int>(luaL_optnumber(L, 3, 0));
     const uint8_t spec = (group >= 1 && group <= 2) ? static_cast<uint8_t>(group - 1)
                                                    : gh->getActiveTalentSpec();
@@ -2394,8 +2550,8 @@ static int lua_GetNumTalentGroups(lua_State* L) {
         lua_pushnumber(L, groups);
         return 1;
     }
-    if (gh && gh->getUnspentTalentPoints(1) > 0) groups = 2;
-    if (gh && !gh->getLearnedTalents(1).empty()) groups = 2;
+    // 2.89: the count SMSG_TALENTS_INFO (or the local realm) reports.
+    if (gh) groups = gh->getTalentGroupCount();
     lua_pushnumber(L, groups);
     return 1;
 }
@@ -2939,6 +3095,8 @@ void registerQuestLuaAPI(lua_State* L) {
                 {"GetQuestLogTimeLeft",     lua_GetQuestLogTimeLeft},
                 {"IsCurrentQuestFailed",    lua_IsCurrentQuestFailed},
                 {"GetQuestLogRewardSpell",  lua_GetQuestLogRewardSpell},
+                {"GetQuestRewardSpell",     lua_GetQuestRewardSpell},
+                {"GetQuestRewardTitle",     lua_GetQuestRewardTitle},
                 {"GetRewardSpell",          lua_GetQuestRewardSpell},
                 {"GetRewardTitle",          lua_GetQuestRewardTitle},
                 {"GetQuestLogRewardTitle",  lua_GetQuestRewardTitle},
@@ -3420,10 +3578,14 @@ void registerQuestLuaAPI(lua_State* L) {
             const auto& glyphs = (spec >= 1 && spec <= 2)
                 ? gh->getGlyphs(static_cast<uint8_t>(spec - 1)) : gh->getGlyphs();
             uint16_t glyphId = glyphs[index - 1];
-            // Glyph type: slots 1,2,3 = major (1), slots 4,5,6 = minor (2)
-            int glyphType = (index <= 3) ? 1 : 2;
-            lua_pushboolean(L, 1);              // enabled
-            lua_pushnumber(L, glyphType);       // glyphType (1=major, 2=minor)
+            // 2.89: the socket's own type from GlyphSlot.dbc (0 major, 1 minor,
+            // which FrameXML counts from one) - sockets 1, 4 and 6 are major in
+            // 12340, not the first three - and enabled only from the level
+            // Player::InitGlyphsForLevel opens it at (15/15/50/30/70/80).
+            // game::GlyphSockets: AzerothCore InitGlyphsForLevel's mask, GlyphSlot's type.
+            const auto& sockets = gh->glyphSockets();
+            lua_pushboolean(L, game::GlyphSockets::socketEnabled(index, gh->getPlayerLevel())); // enabled
+            lua_pushnumber(L, sockets.frameGlyphType(index));       // glyphType (1=major, 2=minor)
             if (glyphId != 0) {
                 // The *spell*, not the properties id the server sent. Every
                 // caller treats this as a spell - the glyph panel builds its
@@ -3770,8 +3932,9 @@ void registerQuestLuaAPI(lua_State* L) {
         }},
                 {"GetTradeSkillListLink",     [](lua_State* L) -> int { return luaReturnNil(L); }},
                 {"IsTradeSkillLinked",        [](lua_State* L) -> int { lua_pushboolean(L, 0); return 1; }},
-                {"NoPlayTime",                [](lua_State* L) -> int { lua_pushboolean(L, 0); return 1; }},
-                {"PartialPlayTime",           [](lua_State* L) -> int { lua_pushboolean(L, 0); return 1; }},
+                // the player's PLAYER_FLAGS_NO_PLAY_TIME / _PARTIAL_PLAY_TIME, as AzerothCore sets them.
+                {"NoPlayTime",                [](lua_State* L) -> int { auto* gh = getGameHandler(L); lua_pushboolean(L, gh && gh->noPlayTime()); return 1; }},
+                {"PartialPlayTime",           [](lua_State* L) -> int { auto* gh = getGameHandler(L); lua_pushboolean(L, gh && gh->partialPlayTime()); return 1; }},
                 {"GetBillingTimeRested",      [](lua_State* L) -> int { lua_pushnumber(L, 0); return 1; }},
                 // Filters and sub-classes: panel state, kept so it reads back.
                 // The trade skill window's two filter dropdowns. Both answered
@@ -3868,6 +4031,41 @@ void registerQuestLuaAPI(lua_State* L) {
                 gh->fireAddonEvent("TRADE_SKILL_FILTER_UPDATE", {});
             }
             return 0;
+        }},
+                // TradeSkillOnlyShowSkillUps(on): the same filter shape as
+                // the makeable box, on the recipe's skill-up band.
+                {"TradeSkillOnlyShowSkillUps",  [](lua_State* L) -> int {
+            const bool only = lua_toboolean(L, 1) != 0;
+            if (only == tradeSkillOnlySkillUps()) return 0;
+            tradeSkillOnlySkillUps() = only;
+            ++tradeSkillRowsGeneration();
+            if (auto* gh = getGameHandler(L)) gh->fireAddonEvent("TRADE_SKILL_FILTER_UPDATE", {});
+            return 0;
+        }},
+                // GetTradeSkillItemStats(index) -> the made item's stat
+                // lines as the tooltip prints them ("+10 Stamina", "120 Armor").
+                // Deviation: only the stats the item template carries are listed;
+                // set bonuses and use/equip spell lines are not.
+                {"GetTradeSkillItemStats", [](lua_State* L) -> int {
+            auto* gh = getGameHandler(L);
+            const int i = static_cast<int>(luaL_optnumber(L, 1, 0));
+            if (!gh) return 0;
+            const auto* rec = tradeSkillRecipeAt(tradeSkillRows(gh), i);
+            const auto* info = rec ? craftedItem(gh, rec->spellId) : nullptr;
+            if (!info) return 0;
+            std::vector<std::string> lines;
+            const auto stat = [&](int32_t v, const char* name) {
+                if (v) lines.push_back((v > 0 ? "+" : "") + std::to_string(v) + " " + name);
+            };
+            if (info->armor > 0) lines.push_back(std::to_string(info->armor) + " Armor");
+            stat(info->strength, "Strength");
+            stat(info->agility, "Agility");
+            stat(info->stamina, "Stamina");
+            stat(info->intellect, "Intellect");
+            stat(info->spirit, "Spirit");
+            if (!lua_checkstack(L, static_cast<int>(lines.size()) + 1)) return 0;
+            for (const auto& line : lines) lua_pushstring(L, line.c_str());
+            return static_cast<int>(lines.size());
         }},
                 {"CollapseTradeSkillSubClass",  [](lua_State* L) -> int {
             return tradeSkillHeaderSetCollapsed(L, true);
@@ -4123,7 +4321,14 @@ void registerQuestLuaAPI(lua_State* L) {
                 // client has no opinion about either, so they are kept here
                 // rather than pretended away - the panel reads back what it set.
                 {"SelectTrainerService", [](lua_State* L) -> int {
-            trainerSelection() = static_cast<int>(luaL_optnumber(L, 1, 0));
+            const int selection = static_cast<int>(luaL_optnumber(L, 1, 0));
+            if (selection == trainerSelection()) return 0;
+            trainerSelection() = selection;
+            // GERATEN: 3.3.5a raises TRAINER_DESCRIPTION_UPDATE once the selected service's spell
+            // description is available (the description is local data here, so at once). Only on a
+            // change: ClassTrainerFrame answers it with ClassTrainer_SetSelection, which selects
+            // again, and an unconditional event would recurse.
+            if (auto* gh = getGameHandler(L)) gh->fireAddonEvent("TRAINER_DESCRIPTION_UPDATE", {});
             return 0;
         }},
                 {"GetTrainerSelectionIndex", [](lua_State* L) -> int {
@@ -4218,11 +4423,10 @@ void registerQuestLuaAPI(lua_State* L) {
                 ? gh->getGlyphs(static_cast<uint8_t>(spec - 1)) : gh->getGlyphs();
             const uint16_t glyphId = glyphs[index - 1];
             if (glyphId == 0) { lua_pushnil(L); return 1; }
-            std::string name = gh->getSpellName(glyphId);
-            if (name.empty()) name = "Glyph";
-            const std::string link = "|cff66bbff|Hglyph:" + std::to_string(index) +
-                                     ":" + std::to_string(glyphId) + "|h[" + name +
-                                     "]|h|r";
+            // The glyph's name is its spell's (GlyphProperties.dbc SpellId).
+            const uint32_t glyphSpell = gh->glyphSockets().spellId(glyphId);
+            const std::string link = game::GlyphSockets::link(index, glyphId,
+                gh->getSpellName(glyphSpell ? glyphSpell : glyphId));
             lua_pushstring(L, link.c_str());
             return 1;
         }},
@@ -4233,7 +4437,19 @@ void registerQuestLuaAPI(lua_State* L) {
                 // in the other three, and lighting all six would offer a drop
                 // the server then refuses.
                 {"GlyphMatchesSocket", [](lua_State* L) -> int {
-            lua_pushboolean(L, 0);
+            // 2.89: the glyph on the cursor fits when its GlyphProperties type is
+            // the socket's GlyphSlot type and the socket is open. Answered for
+            // glyph items the local realm knows; a connected realm's item spells
+            // are not read here, so it stays false there.
+            auto* gh = getGameHandler(L);
+            const int socket = static_cast<int>(luaL_optnumber(L, 1, 0));
+            bool fits = false;
+            if (gh && socket >= 1 && socket <= game::GameHandler::MAX_GLYPH_SLOTS) {
+                const uint32_t held = cursorItemId() ? cursorItemId() : gh->pendingGlyphItem();
+                if (const uint16_t glyph = gh->getLocalGlyphForItem(held))
+                    fits = gh->glyphSockets().fits(socket, glyph, gh->getPlayerLevel());   // 4.1895
+            }
+            lua_pushboolean(L, fits ? 1 : 0);
             return 1;
         }},
                 
@@ -4609,6 +4825,19 @@ void registerQuestLuaAPI(lua_State* L) {
                 // as the dash until those are kept: a zero would read as a
                 // player who has never done the thing.
                 {"GetComparisonStatistic",         [](lua_State* L) -> int { lua_pushstring(L, "--"); return 1; }},
+                // GetNumComparisonCompletedAchievements() -> total,
+                // completed for the player being compared against.
+                {"GetNumComparisonCompletedAchievements", [](lua_State* L) -> int {
+            auto* gh = getGameHandler(L);
+            if (!gh) { lua_pushnumber(L, 0); lua_pushnumber(L, 0); return 2; }
+            gh->ensureAchievementNamesLoaded();
+            const auto* set = gh->getInspectedPlayerAchievements(gh->getAchievementComparisonGuid());
+            const size_t done = set ? set->size() : 0;
+            const size_t total = gh->achievementNameCacheRef().size();
+            lua_pushnumber(L, static_cast<lua_Number>(total ? total : done));
+            lua_pushnumber(L, static_cast<lua_Number>(done));
+            return 2;
+        }},
                 {"GetComparisonAchievementPoints", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
             if (!gh) { lua_pushnumber(L, 0); return 1; }

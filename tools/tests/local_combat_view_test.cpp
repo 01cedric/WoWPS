@@ -50,7 +50,7 @@ int main() {
     // AFTER the outcome/offHand/healing bytes, so 206 became 222 and every
     // probe offset below (66 + 32..34, the first view's trailing bytes) still
     // names the byte it did.
-    static_assert(CastWireBytes==222);
+    static_assert(CastWireBytes==223); // 3.53 + the channel flag
     auto p=owner();p.meleeViews[0]=observation(true);
     p.meleeViews[1]=observation(true,202);p.meleeViews[1].serial=2;
     p.meleeViews[2]=observation(true);p.meleeViews[2].serial=3;p.meleeViews[2].source=202;
@@ -78,6 +78,19 @@ int main() {
     auto corrupt=bytes;corrupt[66+34]=2;loaded=owner();assert(!decode(corrupt,loaded));
     corrupt=bytes;corrupt[66+33]=2;loaded=owner();assert(!decode(corrupt,loaded));
     corrupt=bytes;corrupt[66+32]=255;loaded=owner();assert(!decode(corrupt,loaded));
+    {
+        // 3.53 LAN117: the channel flag is the block's last byte; a channel is
+        // a Casting spell, and its delay may pass the cast pushback's 1000 ms.
+        auto c=owner();c.castingSpellId=42846;c.castTarget=10;c.castRemainingMs=2750;c.castTotalMs=5000;c.castSequence=1;
+        c.castStatus=LocalCastStatus::Casting;c.castChanneling=true;c.castPushbackMs=1250;
+        const auto wire=encode(c);assert(wire.size()==CastWireBytes&&wire.back()==1);
+        auto back=owner();assert(decode(wire,back)&&back.castChanneling&&back.castPushbackMs==1250);
+        auto flag=wire;flag.back()=2;back=owner();assert(!decode(flag,back));
+        auto plain=c;plain.castChanneling=false;back=owner();assert(!decode(encode(plain),back)); // 1250 ms is no cast's pushback
+        auto idle=owner();idle.castChanneling=true;back=owner();assert(!decode(encode(idle),back)); // a channel without a cast
+        std::cout<<"PASS LAN117 channel flag: a channel round-trips with its 1250 ms delay; a flag of 2, a cast's 1250 ms pushback "
+                   "and a channel without a cast are refused\n";
+    }
     std::cout<<"PASS malformed observations: boolean bytes, self damage, heal spell/hand/block/outcome constraints, owner identity, empty slot and amount bounds\n";
 
     for(size_t n=0;n<bytes.size();++n) {

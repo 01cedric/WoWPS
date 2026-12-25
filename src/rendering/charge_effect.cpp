@@ -458,11 +458,11 @@ void ChargeEffect::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet) {
             std::memcpy(ribbonDynamicVBAllocInfo_.pMappedData, ribbonVerts_.data(), uploadSize);
         }
 
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ribbonPipeline_);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ribbonPipelineLayout_,
+        countedCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ribbonPipeline_);
+        countedCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ribbonPipelineLayout_,
             0, 1, &perFrameSet, 0, nullptr);
         vkCmdBindVertexBuffers(cmd, 0, 1, &ribbonDynamicVB_, &offset);
-        vkCmdDraw(cmd, static_cast<uint32_t>(n * 2), 1, 0, 0);
+        countedCmdDraw(cmd, static_cast<uint32_t>(n * 2), 1, 0, 0);
     }
 
     // ---- Render dust puffs ----
@@ -482,11 +482,11 @@ void ChargeEffect::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet) {
             std::memcpy(dustDynamicVBAllocInfo_.pMappedData, dustVerts_.data(), uploadSize);
         }
 
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, dustPipeline_);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, dustPipelineLayout_,
+        countedCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, dustPipeline_);
+        countedCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, dustPipelineLayout_,
             0, 1, &perFrameSet, 0, nullptr);
         vkCmdBindVertexBuffers(cmd, 0, 1, &dustDynamicVB_, &offset);
-        vkCmdDraw(cmd, static_cast<uint32_t>(dustPuffs_.size()), 1, 0, 0);
+        countedCmdDraw(cmd, static_cast<uint32_t>(dustPuffs_.size()), 1, 0, 0);
     }
 }
 

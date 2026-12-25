@@ -129,7 +129,7 @@ fi
 printf '==> configure (%s)\n' "$CONFIG"
 cmake -S "$REPO_DIR" -B "$BUILD_DIR" -G Ninja \
     -DCMAKE_TOOLCHAIN_FILE="$REPO_DIR/cmake/ps4.toolchain.cmake" \
-    -DCMAKE_BUILD_TYPE="$CONFIG"
+    -DWOWPS_LOW_MEMORY_BUILD="${WOWPS_LOW_MEMORY_BUILD:-ON}" -DCMAKE_BUILD_TYPE="$CONFIG"
 printf '==> build (%s jobs)\n' "$JOBS"
 cmake --build "$BUILD_DIR" --parallel "$JOBS"
 [ -s "$BUILD_DIR/wowee.elf" ] || die "build did not produce $BUILD_DIR/wowee.elf"

@@ -1,5 +1,6 @@
 #pragma once
 #include "game/local_gameplay.hpp"
+#include "game/local_aura_duration.hpp"
 #include <atomic>
 #include <cstdlib>
 
@@ -19,12 +20,16 @@ inline uint64_t ensureLocalAuraApplication(LocalStatAura& aura) {
 }
 inline void localPrepareAuraApplication(const LocalRealmPlayer& owner,LocalStatAura& fresh,
                                         LocalStatAura* previous=nullptr) {
+    // Every actual producer uses the newly applied timer, never the old timer
+    // or current talents at login. Refresh preserves identity, not old duration.
+    recordLocalAuraApplicationDuration(fresh);
     // Refresh/stack of the same live application retains its identity. An
     // expired slot, another rank, caster, map or instance creates a new one.
     const bool refresh=previous&&previous->remainingMs&&previous->spellId==fresh.spellId&&
         previous->mapId==fresh.mapId&&previous->instanceId==fresh.instanceId&&
         (previous->casterGuid?previous->casterGuid:owner.guid)==(fresh.casterGuid?fresh.casterGuid:owner.guid);
     fresh.applicationGeneration=refresh?ensureLocalAuraApplication(*previous):nextLocalAuraApplication();
+    fresh.runeEffectTokens=refresh?previous->runeEffectTokens:std::array<uint64_t,3>{};
 }
 inline bool localSameAuraApplication(const LocalStatAura& current,const LocalStatAura& prepared) {
     return prepared.applicationGeneration&&current.applicationGeneration==prepared.applicationGeneration&&

@@ -1,14 +1,6 @@
 #pragma once
-// On-console asset extraction for the PS4 port (src/platform/ps4/extract_ps4.cpp).
-//
-// The client reads the tree the desktop extract_assets.sh produces, not
-// MPQs. On the console the user puts their client's Data directory at
-// dataRoot()/Data and the client builds that tree itself on first launch,
-// with the same extractor code (tools/asset_extract) linked in and the
-// system message dialog's progress bar for feedback. The result lands under
-// dataRoot()/expansions/<expansion>/, where WOW_DATA_PATH (= dataRoot())
-// makes Application::initialize look. See docs/ps4.md, "Game data on the
-// console". Main-thread only.
+// PS4 loads MPQ archives directly. Metadata is synchronized on the main
+// thread. The extractor remains available for explicit offline conversions.
 
 #include <functional>
 #include <string>
@@ -39,6 +31,11 @@ bool runExtraction(std::function<void(const std::string& stage, float progress)>
 /// Mirror the package's expansion metadata into the data root and log the
 /// archive set the client will stream from. No extraction (B4 test 7).
 void prepareAssetMetadata();
+
+/// Move the legacy /data/wow_ps/Data to /data/wow_ps/gamefiles/wotlk/Data (rename only, never
+/// copies or deletes). Falls back to the legacy path for this run if the rename fails.
+/// Call before prepareAssetMetadata().
+void migrateLegacyGameFiles();
 
 bool extractAtStartup(std::function<void(const std::string& stage, float progress)> onProgress = {});
 

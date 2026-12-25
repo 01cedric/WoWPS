@@ -14,6 +14,13 @@ inline float localTalentPhysicalDamageMultiplier(const LocalRealmPlayer& p,const
            !(d->allowableClasses&(1u<<(p.classId-1)))||!localTalentPrerequisitesReady(p,c,*d))continue;
         multiplier*=1.f+float(d->passivePhysicalDamagePct)/100.f;
     }
+    // Master Shapeshifter's 48418 in Bear / Dire Bear Form (MOD_DAMAGE_PERCENT_DONE physical).
+    if(const auto pct=localMasterShapeshifterPct(p,c,{5u,8u}))multiplier*=1.f+float(pct)/100.f;
+    // Titan's Grip's 49152 (AuraEffect::CalculateAmount): -10 % physical while a weapon is in the main hand and a
+    // weapon or shield in the off hand, one of them a two-hander; 0 otherwise.
+    if(const auto* main=c.item(p.equipment[15]),*off=c.item(p.equipment[16]);main&&off&&(main->inventoryType==17||off->inventoryType==17))
+        for(auto [id,rank]:p.talents)if(const auto* d=localTalentSpell(c,id,rank);d&&d->passive&&d->unsupportedReason.empty()&&d->passiveTitansGripPenaltyPct&&
+            (d->allowableClasses&(1u<<(p.classId-1)))&&localTalentPrerequisitesReady(p,c,*d)){multiplier*=1.f-float(d->passiveTitansGripPenaltyPct)/100.f;break;}
     return multiplier;
 }
 // Item-restricted aura79 belongs to one usable weapon attack. It must never

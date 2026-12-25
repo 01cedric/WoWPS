@@ -437,6 +437,9 @@ public:
     void setFactionTemplate(uint32_t f) { factionTemplate = f; }
     [[nodiscard]] bool isHostile() const { return hostile; }
     void setHostile(bool h) { hostile = h; }
+    /// 4.1896 Vehicle.dbc id from the create block's UPDATEFLAG_VEHICLE (0: no vehicle).
+    [[nodiscard]] uint32_t getVehicleId() const { return vehicleId; }
+    void setVehicleId(uint32_t v) { vehicleId = v; }
 
 protected:
     std::string name;
@@ -463,6 +466,7 @@ protected:
     uint32_t npcEmoteState = 0;
     uint32_t factionTemplate = 0;
     bool hostile = false;
+    uint32_t vehicleId = 0;   // 4.1896
 };
 
 /**

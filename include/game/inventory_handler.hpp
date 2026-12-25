@@ -5,8 +5,11 @@
 #include "game/inventory.hpp"
 #include "game/handler_types.hpp"
 #include "network/packet.hpp"
+#include "game/wotlk_misc_packets.hpp"
+#include "game/auction_multisell.hpp"
 #include <array>
 #include <chrono>
+#include <climits>
 #include <deque>
 #include <functional>
 #include <map>
@@ -18,6 +21,8 @@
 
 namespace wowee {
 namespace game {
+struct LocalEquipmentSet; // 4.864
+struct LocalMasterLootView; // 4.1492
 
 class GameHandler;
 
@@ -51,6 +56,9 @@ public:
     bool isItemTextOpen() const { return itemTextOpen_; }
     const std::string& getItemText() const { return itemText_; }
     void closeItemText();
+    void fireItemTextTranslation(uint32_t delaySeconds);
+    /// Raises ITEM_TEXT_TRANSLATION for an item page in a language the player has no skill for.
+    void fireItemTextTranslationForLanguage(uint32_t languageId);
     void queryItemText(uint64_t itemGuid);
 
     // ---- Trade ----
@@ -69,7 +77,18 @@ public:
         uint32_t displayId   = 0;
         uint32_t stackCount  = 0;
         uint64_t itemGuid    = 0;
+        uint32_t permEnchant = 0;   // 4.1945 SMSG_TRADE_STATUS_EXTENDED's permanent enchantment id
     };
+    /// 4.1945 enchanting the partner's "will not be traded" item. ClickTargetTradeButton(7) while a spell waits for its
+    /// item casts it there (CastSpellPacket::buildTradeItemTarget); AzerothCore keeps it on the trade and casts it
+    /// when both accept (Spell.cpp:3862-3878, TradeHandler.cpp:351-383). An item already enchanted asks first
+    /// (TRADE_REPLACE_ENCHANT, whose Yes is replaceTradeEnchant).
+    bool castOnTradeTargetItem(bool confirmed = false);
+    void replaceTradeEnchant();
+    /// The spell this player has set on the partner's item, and the partner's on this player's - the "spell"
+    /// of the own and the trader SMSG_TRADE_STATUS_EXTENDED (SendUpdateTrade: "spell casted on lowest slot item").
+    uint32_t getTradeSpellOnPeerItem() const { return myTradeSpell_; }
+    uint32_t getTradeSpellOnMyItem() const { return peerTradeSpell_; }
 
     TradeStatus getTradeStatus() const { return tradeStatus_; }
     bool hasPendingTradeRequest() const { return tradeStatus_ == TradeStatus::PendingIncoming; }
@@ -101,7 +120,14 @@ public:
     void cancelTempEnchantment(uint8_t handIndex);
     void closeLoot();
     bool isLootWindowOpen() const { return lootWindowOpen_; }
+    bool isLocalMasterLootOpen() const { return localMasterLoot_ && lootWindowOpen_; } // P20 LAN269
     const LootResponseData& getCurrentLoot() const { return currentLoot_; }
+    const LootResponseData& getLootLayout() const {
+        const auto it = localLootState_.find(currentLoot_.lootGuid);
+        if (it != localLootState_.end() && it->second.data.lootGuid == currentLoot_.lootGuid)
+            return it->second.data;
+        return currentLoot_;
+    }
     void setAutoLoot(bool enabled) { autoLoot_ = enabled; }
     bool isAutoLoot() const { return autoLoot_; }
     void setAutoSellGrey(bool enabled) { autoSellGrey_ = enabled; }
@@ -129,6 +155,10 @@ public:
         return nullptr;
     }
     void sendLootRoll(uint64_t objectGuid, uint32_t slot, uint8_t rollType);
+    void startLocalLootRoll(uint64_t objectGuid, uint32_t slot, uint32_t itemId, uint32_t countdown, uint8_t voteMask); // 4.862
+    void finishLocalLootRoll(uint64_t objectGuid, uint32_t slot, uint32_t itemId, const std::string& winner, uint8_t rollType, uint8_t rollNumber);
+    // the local realm's master loot: the loot window over the held items of the corpse the master looter opened.
+    void syncLocalMasterLoot(const LocalMasterLootView& view);
 
     // ---- Equipment Sets (aliased from handler_types.hpp) ----
     using EquipmentSetInfo = game::EquipmentSetInfo;
@@ -153,6 +183,7 @@ public:
     void saveEquipmentSet(const std::string& name, const std::string& iconName = "INV_Misc_QuestionMark",
                           uint64_t existingGuid = 0, uint32_t setIndex = 0xFFFFFFFF);
     void deleteEquipmentSet(uint64_t setGuid);
+    void applyLocalEquipmentSets(const std::vector<LocalEquipmentSet>& sets); // 4.864
 
     // ---- Vendor ----
     struct BuybackItem {
@@ -203,6 +234,9 @@ public:
         int     bag     = 0;
         int     slot    = 0;
         uint8_t wireSlot = 0;   ///< what the event carried, for the reply
+        // a drag onto a paperdoll slot held back by EQUIP_BIND_CONFIRM: the CMSG_SWAP_ITEM it becomes.
+        bool    swap = false;
+        uint8_t srcBag = 0, srcSlot = 0, dstSlot = 0;
     };
     // ---- Looting, and the prompt before something binds ----
     //
@@ -225,6 +259,7 @@ public:
 
     void equipPendingItem();
     void cancelPendingEquip();
+    void setPendingEquipSwap(uint8_t srcBag, uint8_t srcSlot, uint8_t dstSlot); // 4.1914
     /// `unitTarget` names who the item is used on, and overrides the default
     /// the item's own class implies. Only the interface's /use handling passes
     /// it - `/use [target=Bob] Heavy Runecloth Bandage` - and zero keeps the
@@ -265,12 +300,15 @@ public:
     /// Arm item targeting for a spell that must be cast at an item. The cast is
     /// sent once the player picks one.
     void beginSpellItemTargeting(uint32_t spellId, const std::string& spellName);
+    /// P13 a wrapping paper (ITEM_FLAG_IS_WRAPPER) of the local realm waiting for the item it wraps (CMSG_WRAP_ITEM).
+    void beginWrapItemTargeting(uint32_t paperId, const std::string& paperName);
     /// Sends the parked CMSG_USE_ITEM with TARGET_FLAG_ITEM against targetItemGuid.
     void completeItemUseOnItem(uint64_t targetItemGuid, bool confirmed = false);
 
     void openItemBySlot(int backpackIndex);
     void openItemInBag(int bagIndex, int slotIndex);
     void readItemBySlot(int backpackIndex);
+    bool readLocalItem(uint32_t itemId); // 4.1027
     void readItemInBag(int bagIndex, int slotIndex);
     void destroyItem(uint8_t bag, uint8_t slot, uint8_t count = 1);
     void splitItem(uint8_t srcBag, uint8_t srcSlot, uint8_t count);
@@ -398,6 +436,8 @@ public:
         std::array<uint32_t, 3> newGemItemId{};
     };
     const SocketSession& getSocketSession() const { return socketSession_; }
+    static constexpr uint64_t kLocalSocketItemGuidBase = 0x4C0C000000000000ULL; // 4.863 | the equipment slot
+    void openLocalSocketing(int equipSlot, uint32_t itemId); // 4.863
     /// Opens the panel on an item the player owns, wherever it is.
     void openSocketing(uint64_t itemGuid);
     void closeSocketing();
@@ -427,6 +467,8 @@ public:
     void closeGuildBank();
     void queryGuildBankTab(uint8_t tabId);
     void buyGuildBankTab();
+    void applyLocalGuildBank(GuildBankData data); // 4.860
+    uint64_t guildBankerGuid() const { return guildBankerGuid_; } // 4.861
     void depositGuildBankMoney(uint32_t amount);
     void withdrawGuildBankMoney(uint32_t amount);
     void guildBankWithdrawItem(uint8_t tabId, uint8_t bankSlot, uint8_t destBag,
@@ -462,6 +504,10 @@ public:
     void guildBankDepositFromInventory(uint8_t srcBag, uint8_t srcSlot);
     bool isGuildBankOpen() const { return guildBankOpen_; }
     const GuildBankData& getGuildBankData() const { return guildBankData_; }
+    /// 4.1874 MSG_GUILD_BANK_MONEY_WITHDRAWN: today's remaining gold allowance (-1 unlimited), INT32_MIN until answered.
+    int32_t getGuildBankRemainingMoney() const { return guildBankRemainingMoney_; }
+    /// 4.1874 MSG_GUILD_PERMISSIONS: the member's own rank, rights, gold limit and per-tab rights/remaining slots.
+    const wotlk_misc::GuildPermissions* getGuildPermissions() const { return guildPermissionsKnown_ ? &guildPermissions_ : nullptr; }
     uint8_t getGuildBankActiveTab() const { return guildBankActiveTab_; }
     void setGuildBankActiveTab(uint8_t tab) { guildBankActiveTab_ = tab; }
 
@@ -478,6 +524,10 @@ public:
     // container (backpack or equipped bags) can be listed, not just the backpack.
     void auctionSellItemByGuid(uint64_t itemGuid, uint32_t stackCount, uint32_t bid,
                                uint32_t buyout, uint32_t duration);
+    /// 4.1930 StartAuction's numStacks > 1: post them one after another (auction_multisell.hpp).
+    void auctionMultisell(uint64_t itemGuid, uint32_t itemId, uint32_t stackCount, uint32_t numStacks, uint32_t bid,
+                          uint32_t buyout, uint32_t duration);
+    void cancelAuctionMultisell();
     void auctionPlaceBid(uint32_t auctionId, uint32_t amount);
     void auctionBuyout(uint32_t auctionId, uint32_t buyoutPrice);
     void auctionCancelItem(uint32_t auctionId);
@@ -613,6 +663,8 @@ private:
         /// applied to another item. Disenchant, Prospecting, Milling and the
         /// enchant formulas all take an item and are cast, not used.
         bool fromSpell = false;
+        /// P13 an ITEM_FLAG_IS_WRAPPER paper: the chosen item is wrapped (CMSG_WRAP_ITEM), not the paper's spell cast at it.
+        bool wrapper = false;
     };
     // mutable: isAwaitingItemTarget() drops the pending use when out of world.
     mutable std::optional<PendingItemTarget> pendingItemTarget_;
@@ -641,6 +693,11 @@ private:
     std::string tradePeerName_;
     std::array<TradeSlot, TRADE_SLOT_COUNT> myTradeSlots_{};
     std::array<TradeSlot, TRADE_SLOT_COUNT> peerTradeSlots_{};
+    // the trade spells (getTradeSpellOnPeerItem / OnMyItem), the guid of the item this player put in each
+    // slot (from CMSG_SET_TRADE_ITEM's source, for the soulbound test), and the spell held for TRADE_REPLACE_ENCHANT.
+    uint32_t myTradeSpell_ = 0, peerTradeSpell_ = 0;
+    std::array<uint64_t, TRADE_SLOT_COUNT> myTradeItemGuids_{};
+    std::optional<PendingItemTarget> pendingTradeEnchant_;
     uint64_t myTradeGold_   = 0;
     uint64_t peerTradeGold_ = 0;
 
@@ -651,6 +708,7 @@ private:
     bool autoRepair_ = false;
     LootResponseData currentLoot_;
     std::vector<uint64_t> masterLootCandidates_;
+    bool localMasterLoot_ = false; uint32_t localMasterLootSerial_ = 0; std::vector<uint32_t> localMasterLootIds_; // 4.1492 slot -> held item
 
     // Group loot roll state
     std::vector<LootRollEntry> lootRolls_;
@@ -741,12 +799,20 @@ private:
     bool guildBankOpen_ = false;
     uint64_t guildBankerGuid_ = 0;
     std::array<std::string, 6> guildBankTabText_{};
+public:
+    // the local realm's MSG_QUERY_GUILD_BANK_TEXT answers.
+    void applyLocalGuildBankTabTexts(const std::array<std::string,6>& texts){guildBankTabText_=texts;}
+private:
     GuildBankData guildBankData_;
     uint8_t guildBankActiveTab_ = 0;
+    int32_t guildBankRemainingMoney_ = INT32_MIN;      // 4.1874
+    wotlk_misc::GuildPermissions guildPermissions_{};  // 4.1874
+    bool guildPermissionsKnown_ = false;
 
     // ---- Auction House state ----
     bool auctionOpen_ = false;
     uint64_t auctioneerGuid_ = 0;
+    AuctionMultisell multisell_; // 4.1930
     AuctionListResult auctionBrowseResults_;
     AuctionListResult auctionOwnerResults_;
     AuctionListResult auctionBidderResults_;

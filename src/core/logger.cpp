@@ -140,6 +140,9 @@ void Logger::ensureFile() {
     const std::string logFile = (logName && *logName) ? logName : "wowps.log";
 #ifdef WOWEE_PS4
     const std::string logPath = (logDir / logFile).string();
+    // Loading the launcher starts a new process. Keep the last game's diagnostics.
+    if (!(logName && *logName))
+        std::rename(logPath.c_str(), (logDir / "wowps_previous.log").string().c_str());
 #else
     const std::string logPath = std::string("logs/") + logFile;
 #endif

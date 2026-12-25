@@ -48,7 +48,7 @@ struct Resources {
         if (!device) return;
         for (auto p : pipelines) if (p) vkDestroyPipeline(device, p, nullptr);
         if (layout) vkDestroyPipelineLayout(device, layout, nullptr);
-        if (pool) vkDestroyDescriptorPool(device, pool, nullptr);
+        if (pool) trackedVkDestroyDescriptorPool(device, pool, nullptr);
         if (textureLayout) vkDestroyDescriptorSetLayout(device, textureLayout, nullptr);
     }
 };
@@ -160,7 +160,7 @@ bool GlueSceneEffects::load(const pipeline::M2Model& scene, VkContext* context,
     VkDescriptorPoolSize poolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, static_cast<uint32_t>(MaxTextures)};
     VkDescriptorPoolCreateInfo pci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     pci.maxSets = MaxTextures; pci.poolSizeCount = 1; pci.pPoolSizes = &poolSize;
-    if (vkCreateDescriptorPool(gpu.device, &pci, nullptr, &gpu.pool) != VK_SUCCESS) return false;
+    if (trackedVkCreateDescriptorPool(gpu.device, &pci, nullptr, &gpu.pool) != VK_SUCCESS) return false;
     VkDescriptorSetLayout layouts[]{perFrameLayout, gpu.textureLayout};
     VkPipelineLayoutCreateInfo lci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     lci.setLayoutCount = 2; lci.pSetLayouts = layouts;
@@ -216,7 +216,7 @@ bool GlueSceneEffects::load(const pipeline::M2Model& scene, VkContext* context,
         VkDescriptorSet set = VK_NULL_HANDLE;
         VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
         ai.descriptorPool = gpu.pool; ai.descriptorSetCount = 1; ai.pSetLayouts = &gpu.textureLayout;
-        if (vkAllocateDescriptorSets(gpu.device, &ai, &set) != VK_SUCCESS) return VK_NULL_HANDLE;
+        if (trackedVkAllocateDescriptorSets(gpu.device, &ai, &set) != VK_SUCCESS) return VK_NULL_HANDLE;
         auto info = texture->descriptorInfo();
         VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
         write.dstSet = set; write.dstBinding = 0; write.descriptorCount = 1;
@@ -353,12 +353,12 @@ void GlueSceneEffects::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet,
     std::memcpy(buffer.getMappedData(), s.vertices.data(), s.vertices.size()*sizeof(Vertex));
     ::VkBuffer handle = buffer.getBuffer(); VkDeviceSize offset = 0;
     vkCmdBindVertexBuffers(cmd,0,1,&handle,&offset);
-    vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,gpu.layout,0,1,&perFrameSet,0,nullptr);
+    countedCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,gpu.layout,0,1,&perFrameSet,0,nullptr);
     for (const auto& draw : s.draws) {
         if (draw.first + draw.count > s.vertices.size() || !draw.texture) continue;
-        vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,gpu.pipelines[draw.blend]);
-        vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,gpu.layout,1,1,&draw.texture,0,nullptr);
-        vkCmdDraw(cmd,draw.count,1,draw.first,0);
+        countedCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,gpu.pipelines[draw.blend]);
+        countedCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,gpu.layout,1,1,&draw.texture,0,nullptr);
+        countedCmdDraw(cmd,draw.count,1,draw.first,0);
     }
     if (s.firstDraw) {
         LOG_INFO("Glue FX: first authored draw scene=",s.model.name," particles=",particleCount(),

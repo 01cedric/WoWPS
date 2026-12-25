@@ -470,17 +470,17 @@ std::string Extractor::detectExpansion(const std::string& mpqDir) {
     if (hasFileCaseInsensitive(mpqDir, "dbc.mpq") ||
         hasFileCaseInsensitive(mpqDir, "terrain.mpq")) {
         const fs::path clientRoot = fs::path(mpqDir).parent_path();
-        if (hasFileCaseInsensitive(clientRoot, "TurtleWoW.exe")) return "turtle";
+        if (hasFileCaseInsensitive(clientRoot, "TurtleWoW.exe")) return "";
         for (int patch = 8; patch <= 9; ++patch) {
             if (hasFileCaseInsensitive(mpqDir,
                                        "patch-" + std::to_string(patch) + ".mpq")) {
-                return "turtle";
+                return "";
             }
         }
         for (char c = 'a'; c <= 'z'; ++c) {
             if (hasFileCaseInsensitive(mpqDir,
                                        std::string("patch-") + c + ".mpq")) {
-                return "turtle";
+                return "";
             }
         }
         return "classic";
@@ -552,7 +552,7 @@ std::vector<std::string> Extractor::discoverArchives(const std::string& mpqDir,
     std::vector<std::string> baseSequence;
     std::vector<std::string> localeSequence;
 
-    if (expansion == "classic" || expansion == "turtle") {
+    if (expansion == "classic") {
         baseSequence = {
             "base.mpq", "backup.mpq", "dbc.mpq", "fonts.mpq",
             "interface.mpq", "misc.mpq", "model.mpq", "sound.mpq",
@@ -1236,7 +1236,7 @@ bool Extractor::run(const Options& opts) {
 
     // Cache WoW.exe for Warden MEM_CHECK responses
     {
-        const char* exeNames[] = { "WoW.exe", "TurtleWoW.exe", "Wow.exe" };
+        const char* exeNames[] = { "WoW.exe", "Wow.exe" };
         std::vector<std::string> searchDirs = {
             fs::path(opts.mpqDir).parent_path().string(),  // WoW.exe is typically next to Data/
             opts.mpqDir                                      // Some layouts put it inside Data/

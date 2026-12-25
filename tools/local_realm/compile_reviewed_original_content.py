@@ -31,7 +31,9 @@ PROJECT = HERE.parent.parent
 
 # WotLK recurring holidays for which the local wall-clock resolver implements
 # the same stage model used by game_event.holiday / holidayStage.
-SUPPORTED_HOLIDAYS = {141, 324, 341, 372, 374, 404, 409}
+SUPPORTED_HOLIDAYS = {141, 181, 324, 327, 341, 372, 374, 404, 409,  # 2.84: + Noblegarden, Lunar Festival
+                      201, 321, 375, 376, 398, 423,  # 2.88: + Children's Week, Harvest, DMF Mulgore/Terokkar, Pirates' Day, Love is in the Air
+                      283, 284, 285, 353, 400, 420}  # 4.967: + the looping battleground Call to Arms weekends
 EVENT_ID_BASE = 0x70000000
 LOCK_ROWS_PATH = HERE / "lock_rows.json"
 POOL_TOTALS_PATH = HERE / "pool_totals.json"
@@ -39,11 +41,29 @@ POOL_TOTALS_PATH = HERE / "pool_totals.json"
 GO_FLAG_INTERACT_COND, GO_FLAG_NOT_SELECTABLE, GO_FLAG_NODESPAWN = 0x4, 0x10, 0x20
 PRESENTATION_FLAGS = GO_FLAG_NOT_SELECTABLE | GO_FLAG_NODESPAWN
 # LockType.dbc ids that any character may open without skill or key.
-OPEN_LOCK_TYPES = {5, 6, 10, 12, 13, 17}
+# 4.1169 and LOCKTYPE_OPEN_ATTACKING (14): Attacking 8386, a SkillLine 183 spell every character knows
+# as Opening 6478 (Tear of Theradras, Shard of Horror).
+OPEN_LOCK_TYPES = {5, 6, 10, 12, 13, 14, 17}
 SKILL_HERBALISM, SKILL_MINING = 182, 186
 # TotemCategory 165 (Mining Pick) members in 3.3.5a Item.dbc.
 MINING_PICKS = [2901, 20723, 40772, 40892, 40893]
 MAX_LOOT_ROWS = 192
+# 2.42: GameObjectScripts whose only runtime effect is a sound or music
+# packet (go_scripts.cpp); safe to install as plain decorative presentation.
+AUDIO_ONLY_SCRIPTS = {"go_bells", "go_darkmoon_faire_music"}
+# 2.43: type-10 (GOOBER) GameObjects whose entire smart_scripts (source_type 1)
+# behavior, verified row by row against the pinned archive, resolves to a
+# cosmetic no-op: Blastenheimer 5000 Ultra Cannon (180515, "On Gossip Hello"
+# -> CREATE_TIMED_EVENT -> "On Timed Event Triggered" -> SEND_GO_CUSTOM_ANIM,
+# GameObject::SendCustomAnim - a visual only). Its template carries a trivial
+# open lock (1), no consumable/cooldown/page/gossip menu/quest/gift data, so
+# nothing else is lost by presenting it as an inert decoration a player
+# cannot interact with. Unlike AUDIO_ONLY_SCRIPTS this is an explicit entry
+# allowlist, not a scriptname one: a bare type-10 GOOBER can carry real
+# loot/quest/gift data this compiler has never modelled, so the exemption
+# below must never widen to "any type-10 object", only to entries reviewed
+# here by hand.
+COSMETIC_SMART_GOOBERS = {180515}
 
 
 def canonical(value):
@@ -74,19 +94,72 @@ def load_pool_totals(path=POOL_TOTALS_PATH):
     return {row["entry"]: row for row in data["pools"]}
 
 
+OPEN_ENDED_SECONDS = 13569465600  # 4.1900 2400-01-01, the runtime's kLocalIntervalMaxSeconds: a NULL end_time
+
+
+def _interval_end(event):
+    """4.1900 an interval's end: its end_time, or open-ended for NULL (GameEventMgr: now + 2 years at every load)."""
+    return OPEN_ENDED_SECONDS if event.get("end_time") is None else _local_seconds(event["end_time"])
+
+
 def _local_seconds(text):
     value = datetime.strptime(text, "%Y-%m-%d %H:%M:%S")
     return (value - datetime(1970, 1, 1)).days * 86400 + value.hour * 3600 + value.minute * 60 + value.second
 
 
+# 4.1307 WorldState::Load's internal game events (world_event GAME_EVENT_INTERNAL 5) on a fresh world: the Sun's Reach
+# data at its defaults (SunsReachReclamationData: phase 1 Staging Area, no subphase, all Sunwell gates closed) -
+# StartSunsReachPhase(true) starts GAME_EVENT_QUEL_DANAS_PHASE_1 (101), StartSunwellGatePhase GAME_EVENT_SWP_GATES_PHASE_0
+# (116), HandleSunsReachSubPhaseTransition(0, true) nothing more. Each next phase needs Sunsreach.CounterMax (10000) quest
+# turn-ins per counter (WorldState::AddSunsReachProgress); the realm keeps the starting state.
+WORLD_STATE_START_EVENTS = {116}
+# 4.1795 and the current arena season's event: ArenaSeasonMgr::LoadActiveSeason starts game_event_arena_seasons' event of
+# the saved active_arena_season row (the characters base dump's row: season 8 -> Arena Season 8, 60) with StartEvent
+# (overwrite: Start now, End = Start + Length - 2592000 minutes), so it runs from the world's start; its creatures are
+# the season's arena vendors.
+ARENA_SEASON_EVENTS = {60}
+# 4.1703 the Sun's Reach Reclamation phases (GAME_EVENT_QUEL_DANAS_PHASE_1 101 .. PHASE_4_KIRU 115) are started and stopped by
+# the realm's port of WorldState (local_suns_reach.inc): StartSunsReachPhase(true) at the load starts Phase 1 (101) on a
+# fresh world, AddSunsReachProgress moves the phases and subphases. Their schedule is inert (clock "script").
+SUNS_REACH_EVENTS = set(range(101, 116))
+# 4.1307 the internal events a ported script starts and stops (GameEventMgr::StartEvent / StopEvent): OPvPCapturePointGH::
+# ChangeState's Venture Bay defense (65 Alliance, 66 Horde; the runtime's setForcedWorldEvent). Their schedule is inert
+# (clock "script"); the script's own start makes them active.
+# 4.1308 and the events only a SmartAI GAME_EVENT_START runs (no start_time): the Terokk Boss Event (97), the Steel Gate
+# Gargoyle Attack (98). Their length rides along: StartEvent(overwrite) sets Start to now and End = Start + Length.
+SCRIPT_STARTED_EVENTS = {65, 66, 97, 98} | SUNS_REACH_EVENTS
+
+
 def _event_kind(event):
-    """'holiday', 'interval' or None when the schedule is unsupported."""
+    """'holiday', 'interval', 'worldState' or None when the schedule is unsupported."""
+    if event.get("evententry") in WORLD_STATE_START_EVENTS and event.get("world_event") == 5:
+        return "worldState"
+    if event.get("evententry") in ARENA_SEASON_EVENTS and not event.get("holiday") and event.get("world_event") == 0:
+        return "worldState"  # 4.1795
+    if event.get("evententry") in SCRIPT_STARTED_EVENTS and not event.get("holiday") and \
+            (event.get("world_event") == 5 or (event.get("world_event") == 0 and not event.get("start_time"))):
+        return "script"
     if event.get("holiday") in SUPPORTED_HOLIDAYS and 1 <= event.get("holidaystage", 0) <= 10:
         return "holiday"
-    if (not event.get("holiday") and event.get("world_event") == 0 and event.get("start_time") and
-            event.get("end_time") and event.get("occurence", 0) >= 1 and event.get("length", 0) >= 1):
+    # 4.1337 a holiday row of stage 0: GameEventMgr::SetHolidayEventTime ignores its holiday ("if (!event.HolidayStage)
+    # return"), so its own start, end, occurence and length rule (the fishing contests' pools, 15 and 64).
+    # 4.1900 a NULL end_time is open-ended (GameEventMgr::LoadFromDB: two years past the current date - What the Cold Wind
+    # Brings... 92, 2026_08_04_00).
+    if ((not event.get("holiday") or not event.get("holidaystage")) and event.get("world_event") == 0 and event.get("start_time") and
+            (event.get("end_time") or ("end_time" in event and event["end_time"] is None)) and event.get("occurence", 0) >= 1 and
+            event.get("length", 0) >= 1):
         return "interval"
     return None
+
+
+def _interval_live(event):
+    """4.1299 a fixed interval (GAMEEVENT_NORMAL) that still recurs: its window opens before it closes and closes after
+    2026 (GameEventMgr::CheckOneGameEvent: start_time <= now < end_time, then (now - start) % occurence < length)."""
+    try:
+        start, end = _local_seconds(event["start_time"]), _interval_end(event)
+    except (KeyError, TypeError, ValueError):
+        return False
+    return end > start and end >= _local_seconds("2026-01-01 00:00:00") and event["occurence"] > event["length"]
 
 
 def _event_for_spawn(guid, memberships, events):
@@ -108,6 +181,12 @@ def _lock_requirement(lock_id, locks):
     lock = locks.get(lock_id)
     if not lock:
         return None, "missing Lock.dbc row"
+    # 3.33 Spell::CanOpenLock takes the alternative whose lock type matches
+    # the opening spell's MiscValue: an open type among the alternatives
+    # (every character's Opening spells) opens the lock for anyone, whatever
+    # key or skill the other alternatives ask.
+    if any(kind == 2 and index in OPEN_LOCK_TYPES for kind, index in zip(lock["type"], lock["index"])):
+        return (0, 0, []), None
     options = []
     for kind, index, skill in zip(lock["type"], lock["index"], lock["skill"]):
         if kind == 0:
@@ -154,7 +233,11 @@ def classify(spawn, template, addon, ctx):
     out = []
     kind = template["type"]
     guid = spawn["guid"]
-    if kind not in (3, 5, 7, 8):
+    # 2.43: the one allowlisted cosmetic-SmartAI GOOBER installs as a plain
+    # decoration alongside types 3/5/7/8; still gated by the entry allowlist
+    # below, never by its type alone.
+    cosmetic_goober = kind == 10 and spawn["id"] in COSMETIC_SMART_GOOBERS
+    if kind not in (3, 5, 7, 8) and not cosmetic_goober:
         out.append("interactive or unsupported GameObject type")
     if not template["displayid"]:
         out.append("missing display ID")
@@ -163,7 +246,18 @@ def classify(spawn, template, addon, ctx):
         out.append(event_reason)
     if guid in ctx["pool_guids"] and kind != 3:
         out.append("pool membership")
-    if spawn["id"] in ctx["smart_sources"] or -guid in ctx["smart_sources"] or spawn["scriptname"] or template["scriptname"] or template["ainame"]:
+    # 2.42: go_bells and go_darkmoon_faire_music (AzerothCore go_scripts.cpp)
+    # are audio-only GameObjectAI (PlayDirectSound / PlayDirectMusic) with no
+    # gameplay effect the local runtime represents or omits either way; a
+    # non-scripted spawn or template ainame still blocks them.
+    audio_only = template["scriptname"] in AUDIO_ONLY_SCRIPTS and not spawn["scriptname"] and not template["ainame"]
+    # 2.43: the cosmetic GOOBER carries the standard ainame='SmartGameObjectAI'
+    # marker (not a custom C++ AI) plus its smart_scripts rows - both of those
+    # are exempted for it, same as AUDIO_ONLY_SCRIPTS exempts scriptname; a
+    # guid script or an actual custom ainame/scriptname would still block it.
+    goober_ainame_ok = not cosmetic_goober or template["ainame"] == "SmartGameObjectAI"
+    if (spawn["id"] in ctx["smart_sources"] and not cosmetic_goober) or -guid in ctx["smart_sources"] or spawn["scriptname"] or \
+            (template["ainame"] and not goober_ainame_ok) or (template["scriptname"] and not audio_only):
         out.append("C++ or SmartAI behavior")
     if spawn["spawnmask"] != 1 or spawn["phasemask"] != 1 or spawn["state"] != 1:
         out.append("non-default spawn, phase or state")
@@ -173,6 +267,8 @@ def classify(spawn, template, addon, ctx):
     if addon and any(addon.get(field, 0) for field in ("mingold", "maxgold", "artkit0", "artkit1", "artkit2", "artkit3")):
         out.append("addon behavior")
     elif kind in (5, 7, 8) and flags & ~PRESENTATION_FLAGS:
+        out.append("addon behavior")
+    elif cosmetic_goober and flags & ~PRESENTATION_FLAGS:
         out.append("addon behavior")
     elif kind == 3 and flags & ~(GO_FLAG_INTERACT_COND | GO_FLAG_NODESPAWN):
         out.append("addon behavior")
@@ -184,7 +280,7 @@ def classify(spawn, template, addon, ctx):
         out.append("invalid presentation transform")
 
     row = {}
-    if kind == 5 or kind == 8:
+    if kind == 5 or kind == 8 or cosmetic_goober:
         row["kind"] = "decorative"
     elif kind == 7:
         slots, height = template["data0"], template["data1"]
@@ -242,11 +338,17 @@ def _used_phase_mask(world):
     return used
 
 
+# 2.84: the calendar events' phase bits start at bit 16. The low bits are the
+# original creature.phasemask values (spell_area phases, 2.78), which share
+# LocalRealmPlayer::phaseMask with these event bits.
+EVENT_PHASE_FIRST_BIT = 16
+
+
 def _allocate_event_phases(event_entries, world):
     used = _used_phase_mask(world or {})
     phases = {}
     for event_entry in sorted(event_entries):
-        bit = next((1 << shift for shift in range(1, 32) if not (used & (1 << shift))), None)
+        bit = next((1 << shift for shift in range(EVENT_PHASE_FIRST_BIT, 32) if not (used & (1 << shift))), None)
         if bit is None:
             raise ValueError("No free phase bits for reviewed calendar events")
         phases[event_entry] = bit
@@ -254,7 +356,23 @@ def _allocate_event_phases(event_entries, world):
     return phases
 
 
-def compile_content(source_bytes, expected_commit, world=None, lock_rows=None, pool_totals=None):
+def load_holiday_events():
+    """2.88: the game_event rows of the supported holidays from the pinned
+    world script archive; the reviewed companion carries only its region's."""
+    import sys, tarfile, tempfile
+    if str(HERE) not in sys.path:
+        sys.path.insert(0, str(HERE))
+    from import_azerothcore import sql_rows
+    with tempfile.TemporaryDirectory() as directory, tarfile.open(HERE / "world_script_source_sql.tar.gz") as tar:
+        tar.extract("game_event.sql", directory, filter="data")
+        rows = list(sql_rows(Path(directory) / "game_event.sql", "game_event"))
+    # 4.1299 and the fixed intervals that still recur (the Stranglethorn Fishing Extravaganza, the Kalu'ak Fishing
+    # Derby, Pyrewood Village's nights, the Edge of Madness rotation ...).
+    return [row for row in rows if row.get("holiday") in SUPPORTED_HOLIDAYS or (_event_kind(row) == "interval" and _interval_live(row)) or
+            _event_kind(row) in ("worldState", "script")]  # 4.1307
+
+
+def compile_content(source_bytes, expected_commit, world=None, lock_rows=None, pool_totals=None, extra_events=None):
     source = json.loads(gzip.decompress(source_bytes))
     if source.get("schemaVersion") != 1 or source.get("kind") != "original-world-source-rows":
         raise ValueError("Unsupported original source companion")
@@ -266,6 +384,8 @@ def compile_content(source_bytes, expected_commit, world=None, lock_rows=None, p
     templates = {row["entry"]: row for row in tables["gameobject_template"]}
     addons = {row["entry"]: row for row in tables["gameobject_template_addon"]}
     events = {row["evententry"]: row for row in tables["game_event"]}
+    for row in (extra_events if extra_events is not None else load_holiday_events()):
+        events.setdefault(row["evententry"], row)
     memberships = defaultdict(list)
     for row in tables["game_event_gameobject"]:
         memberships[row["guid"]].append(row["evententry"])
@@ -332,7 +452,19 @@ def compile_content(source_bytes, expected_commit, world=None, lock_rows=None, p
         event, _ = _event_for_spawn(spawn["guid"], memberships, events)
         if event:
             event_entries.add(event["evententry"])
-    phases = _allocate_event_phases(event_entries, world or {})
+    # 2.84: every holiday of a supported schedule runs, also one without an
+    # installed object here - its creatures and quests come from the world
+    # catalog (patch_event_spawn_catalog.py, patch_event_quests.py).
+    object_events = set(event_entries)
+    event_entries |= {entry for entry, event in events.items() if _event_kind(event) == "holiday"}
+    # 4.1299 every still recurring fixed interval runs too (its creatures and quests from the world catalog).
+    event_entries |= {entry for entry, event in events.items() if _event_kind(event) == "interval" and _interval_live(event)}
+    event_entries |= {entry for entry, event in events.items() if _event_kind(event) in ("worldState", "script")}  # 4.1307
+    # 2.88: only an event with an installed object needs a phase bit (its
+    # objects' requiredPhaseMask); the others' creatures follow
+    # eventspawns.idx, and their mask is 0.
+    phases = _allocate_event_phases(object_events, world or {})
+    phases.update({entry: 0 for entry in event_entries - object_events})
     installed = []
     for guid in sorted(candidates):
         spawn, template, extra = candidates[guid]
@@ -357,6 +489,8 @@ def compile_content(source_bytes, expected_commit, world=None, lock_rows=None, p
     world_events = []
     for event_entry in sorted(event_entries):
         event = events[event_entry]
+        if event_entry in SUNS_REACH_EVENTS:
+            continue  # 4.1703 forcedEvents: the runtime's WorldState port starts them; the shared calendar stays at 80
         row = {
             "id": EVENT_ID_BASE | event_entry,
             "name": event["description"],
@@ -367,9 +501,13 @@ def compile_content(source_bytes, expected_commit, world=None, lock_rows=None, p
         }
         if _event_kind(event) == "holiday":
             row.update({"clock": "holiday", "holidayId": event["holiday"], "holidayStage": event["holidaystage"]})
+        elif _event_kind(event) in ("worldState", "script"):
+            row.update({"clock": _event_kind(event)})  # 4.1307 active from the world's start / while its script runs it
+            if _event_kind(event) == "script" and 1 <= event.get("length", 0):
+                row["lengthMinutes"] = event["length"]  # 4.1308 a SmartAI start's run
         else:
             row.update({"clock": "interval", "intervalStartSeconds": _local_seconds(event["start_time"]),
-                        "intervalEndSeconds": _local_seconds(event["end_time"]),
+                        "intervalEndSeconds": _interval_end(event),
                         "occurrenceMinutes": event["occurence"], "lengthMinutes": event["length"]})
         world_events.append(row)
 
@@ -381,6 +519,7 @@ def compile_content(source_bytes, expected_commit, world=None, lock_rows=None, p
         "sourceSha256": digest,
         "lockDbcSha256": lock_sha,
         "worldEvents": world_events,
+        "forcedEvents": sorted(SUNS_REACH_EVENTS & set(events)),  # 4.1703 (local_suns_reach.inc)
         "gameObjects": installed,
         "gameObjectPools": [{"id": p["id"], "maxActive": p["maxActive"], "members": p["members"]} for p in pools],
     }
@@ -421,7 +560,7 @@ def main():
     parser.add_argument("--source", type=Path, default=PROJECT / "assets/local_realm/original_script_sources.json.gz")
     parser.add_argument("--world", type=Path, default=PROJECT / "assets/local_realm/world.json")
     parser.add_argument("--output", type=Path, default=PROJECT / "assets/local_realm/reviewed_original_content.json")
-    parser.add_argument("--report", type=Path, default=PROJECT / "docs/REVIEWED_ORIGINAL_RUNTIME_REPORT.json")
+    parser.add_argument("--report", type=Path, default=PROJECT / "tools/tests/fixtures/REVIEWED_ORIGINAL_RUNTIME_REPORT.json")
     args = parser.parse_args()
     world = json.loads(args.world.read_text())
     commit = world["provenance"]["commit"]

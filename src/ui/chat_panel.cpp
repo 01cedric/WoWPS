@@ -11,6 +11,7 @@
 #include "rendering/vk_context.hpp"
 #include "core/application.hpp"
 #include "addons/addon_manager.hpp"
+#include "ui/framexml_takeover.hpp"
 #include "core/coordinates.hpp"
 #include "core/input.hpp"
 #include "rendering/renderer.hpp"
@@ -137,13 +138,24 @@ ChatPanel::SlashCommands ChatPanel::consumeSlashCommands() {
 }
 
 // Execute all non-comment lines of a macro body in sequence.
+//
+// with the original interface up, each line goes the stock client's way: EXECUTE_CHAT_LINE(line), which
+// ChatFrame.lua's private MacroEditBox answers by sending the line through ChatEdit_SendText (slash commands, secure
+// /cast and /use conditionals, chat). /stopmacro is then FrameXML's SlashCmdList.STOPMACRO, whose StopMacro() sets
+// macroStopped_ through LuaServices::stopMacro and ends the loop. Without that edit box (no interface, or one that
+// failed) this client's own chat input runs the lines - one path or the other, never both.
 void ChatPanel::executeMacroText(game::GameHandler& gameHandler,
                                   const std::string& macroText) {
     macroStopped_ = false;
+    const bool stockEditBox = ui::frameXmlActive() && gameHandler.askInterface("MacroEditBox ~= nil");
     for (const auto& cmd : macroCommandLines(macroText)) {
-        strncpy(chatInputBuffer_, cmd.c_str(), sizeof(chatInputBuffer_) - 1);
-        chatInputBuffer_[sizeof(chatInputBuffer_) - 1] = '\0';
-        sendChatMessage(gameHandler);
+        if (stockEditBox) {
+            gameHandler.fireAddonEvent("EXECUTE_CHAT_LINE", {cmd});
+        } else {
+            strncpy(chatInputBuffer_, cmd.c_str(), sizeof(chatInputBuffer_) - 1);
+            chatInputBuffer_[sizeof(chatInputBuffer_) - 1] = '\0';
+            sendChatMessage(gameHandler);
+        }
         if (macroStopped_) break;
     }
     macroStopped_ = false;

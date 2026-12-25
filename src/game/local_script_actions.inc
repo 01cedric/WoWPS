@@ -177,8 +177,16 @@ bool LocalGameplay::Impl::executeScriptActionsScoped(const std::vector<uint32_t>
 }
 
 LocalScriptActionCheckpoint LocalGameplay::scriptActionCheckpoint() const {
-    return {impl_->npcs,impl_->scriptDialogues,impl_->pendingScriptCommits,impl_->scriptDialogueRevision,
-            impl_->overwrittenScriptDialogues,impl_->nextNpcEpoch};
+    LocalScriptActionCheckpoint checkpoint{impl_->npcs,impl_->scriptDialogues,impl_->pendingScriptCommits,impl_->scriptDialogueRevision,
+            impl_->overwrittenScriptDialogues,impl_->nextNpcEpoch,pvpScoreCheckpoint(),{}};
+    for(const auto& [id,state]:impl_->sunkenTempleStates)
+        checkpoint.statueEvents.push_back({id,state.statuePhase,state.scheduledEvents});
+    auto objectRuntime=std::make_shared<Impl::GoDialogueCheckpoint>(Impl::GoDialogueCheckpoint{
+        impl_->goSmarts,impl_->transientObjects,impl_->nextTransientObjectSerial,impl_->transientObjectsRevision});
+    objectRuntime->pendingStates=impl_->pendingGoStates;objectRuntime->pendingDespawns=impl_->pendingWorldDespawns;
+    objectRuntime->despawns=impl_->worldObjectDespawns;objectRuntime->animations=impl_->pendingGameObjectAnimations;
+    objectRuntime->worldRevision=impl_->worldObjectsRevision;checkpoint.gameObjectRuntime=std::move(objectRuntime);
+    return checkpoint;
 }
 void LocalGameplay::restoreScriptActionCheckpoint(LocalScriptActionCheckpoint checkpoint) {
     impl_->npcs=std::move(checkpoint.npcs);impl_->npcs.reserve(MaxNpcs);
@@ -186,6 +194,18 @@ void LocalGameplay::restoreScriptActionCheckpoint(LocalScriptActionCheckpoint ch
     impl_->pendingScriptCommits=std::move(checkpoint.pendingKills);
     impl_->scriptDialogueRevision=checkpoint.dialogueRevision;
     impl_->overwrittenScriptDialogues=checkpoint.overwrittenDialogues;impl_->nextNpcEpoch=checkpoint.nextNpcEpoch;
+    restorePvpScoreCheckpoint(std::move(checkpoint.pvpScores));
+    if(checkpoint.gameObjectRuntime) {
+        const auto snapshot=std::static_pointer_cast<const Impl::GoDialogueCheckpoint>(checkpoint.gameObjectRuntime);
+        impl_->goSmarts=snapshot->scripts;impl_->transientObjects=snapshot->objects;
+        impl_->nextTransientObjectSerial=snapshot->nextSerial;impl_->transientObjectsRevision=snapshot->revision;
+        impl_->pendingGoStates=snapshot->pendingStates;impl_->pendingWorldDespawns=snapshot->pendingDespawns;
+        impl_->worldObjectDespawns=snapshot->despawns;impl_->pendingGameObjectAnimations=snapshot->animations;
+        impl_->worldObjectsRevision=snapshot->worldRevision;
+    }
+    impl_->sunkenTempleStates.clear();
+    for(auto& state:checkpoint.statueEvents)
+        impl_->sunkenTempleStates.emplace(state.instanceId,Impl::SunkenTempleState{state.phase,std::move(state.events)});
 }
 bool LocalGameplay::validPendingScriptKills(const std::vector<LocalPendingScriptKill>& kills) {
     if(kills.size()>MaxPendingScriptKills)return false;

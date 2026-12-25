@@ -82,6 +82,17 @@ void Application::renderLocalAuctionHouse(float scale) {
     const auto self = *live;
     const auto& content = localRealm_->content();
     const auto& io = ImGui::GetIO();
+    // the actions go to the nearest auctioneer (npcGuid 0), so the board shown is that auctioneer's house
+    // (AuctionHouseMgr::GetAuctionsMap): Alliance, Horde or the neutral Blackwater house.
+    uint8_t house = game::kLocalAuctionHouseNeutral;
+    {
+        float best = 1e30f;
+        for (const auto& npc : localRealm_->npcs()) {
+            if (!npc.auctioneer || npc.dead || npc.mapId != self.mapId || npc.instanceId != self.instanceId) continue;
+            const float dx = npc.x - self.x, dy = npc.y - self.y, dz = npc.z - self.z, d = dx * dx + dy * dy + dz * dz;
+            if (d < best) { best = d; house = localRealm_->auctionHouseFor(npc.guid); }
+        }
+    }
 
     const float width = std::min(620.0f * scale, io.DisplaySize.x * 0.62f);
     const float height = std::min(520.0f * scale, io.DisplaySize.y - 140.0f * scale);
@@ -102,7 +113,8 @@ void Application::renderLocalAuctionHouse(float scale) {
         // whose it is.
         if (ImGui::BeginTabItem("Browse")) {
             localRealmAuctionTab_ = 0;
-            const auto& board = localRealm_->auctions();
+            std::vector<game::LocalAuction> board;
+            for (const auto& listing : localRealm_->auctions()) if (listing.houseId == house) board.push_back(listing);
             if (board.empty()) {
                 ImGui::TextWrapped("Nothing is up for auction right now. Listings appear as other "
                                    "characters gather things worth selling.");
@@ -182,7 +194,7 @@ void Application::renderLocalAuctionHouse(float scale) {
             localRealmAuctionTab_ = 1;
             bool any = false;
             for (const auto& listing : localRealm_->auctions()) {
-                if (listing.seller != self.guid) continue;
+                if (listing.seller != self.guid || listing.houseId != house) continue;
                 any = true;
                 ImGui::Separator();
                 ImGui::TextWrapped("%s x%u", itemLabel(content, listing.itemId).c_str(), listing.count);
@@ -298,9 +310,23 @@ void Application::renderLocalVendorPanel(float scale) {
                 ImGui::TextUnformatted(item->name.c_str());
                 ImGui::SameLine();
                 const uint16_t bundle = uint16_t(std::min<uint32_t>(65535, game::localVendorBuyCount(itemId)));
-                const uint32_t price = localRealm_->vendorBuyPrice(itemId, bundle);
-                labelledPrice("", price);
-                ImGui::SameLine();
+                // an ExtendedCost offer pays honor, arena points and turn-in items; coin
+                // only with ITEM_FLAG2_DONT_IGNORE_BUY_PRICE.
+                bool goldToo = true;
+                const auto cost = localRealm_->vendorExtendedCost(itemId, vendor->guid, &goldToo);
+                const uint32_t price = goldToo ? localRealm_->vendorBuyPrice(itemId, bundle) : 0;
+                if (!cost || goldToo) { labelledPrice("", price); ImGui::SameLine(); }
+                if (cost) {
+                    if (cost->honorPoints) { ImGui::Text("%u Honor", unsigned(cost->honorPoints)); ImGui::SameLine(); }
+                    if (cost->arenaPoints) { ImGui::Text("%u Arena", unsigned(cost->arenaPoints)); ImGui::SameLine(); }
+                    for (size_t k = 0; k < cost->items.size(); ++k) {
+                        if (!cost->items[k]) continue;
+                        const auto* turnIn = content.item(cost->items[k]);
+                        ImGui::Text("%ux %s", unsigned(cost->counts[k]), turnIn ? turnIn->name.c_str() : "item");
+                        ImGui::SameLine();
+                    }
+                    if (cost->personalRating) { ImGui::TextDisabled("(rating %u)", unsigned(cost->personalRating)); ImGui::SameLine(); }
+                }
                 if (bundle > 1) { ImGui::Text("x%u", unsigned(bundle)); ImGui::SameLine(); }
                 // Existing partial stacks can accept goods even when all bag
                 // slots are occupied. The authority validates actual capacity.
@@ -441,6 +467,26 @@ void Application::renderLocalTrainerPanel(float scale) {
         ImGui::EndChild();
     }
 
+    // a weapon master's weapon skills (LocalGameplay::trainerSpellOffers).
+    if (professionTrainer && !classTrainer) {
+        const auto skills = localRealm_->trainerSpellOffers(professionTrainer->guid);
+        if (!skills.empty()) {
+            ImGui::TextUnformatted("Weapon skills");
+            for (const auto& offer : skills) {
+                const auto* spell = content.spell(offer.spellId);
+                if (!spell) continue;
+                ImGui::PushID(static_cast<int>(offer.spellId));
+                ImGui::TextUnformatted(spell->name.c_str());
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Learn")) localRealm_->learnSpell(offer.spellId, professionTrainer->guid);
+                ImGui::SameLine();
+                ImGui::TextDisabled("%u copper", offer.cost);
+                ImGui::PopID();
+            }
+            ImGui::Separator();
+        }
+    }
+
     if (professionTrainer) {
         if (classTrainer) ImGui::Separator();
         ImGui::TextUnformatted("Professions");
@@ -452,13 +498,21 @@ void Application::renderLocalTrainerPanel(float scale) {
                 if (line.id == profession.skillId && !line.name.empty()) name = line.name.c_str();
             ImGui::PushID(int(profession.skillId));
             ImGui::Text("%s  %u / %u", name, profession.current, profession.max);
-            ImGui::SameLine();
-            ImGui::BeginDisabled(profession.current < profession.max);
-            if (ImGui::SmallButton("Train next rank"))
-                localRealm_->trainProfessionRank(profession.skillId);
-            ImGui::EndDisabled();
-            if (profession.current < profession.max)
-                ImGui::TextDisabled("   Raise your skill to %u before the next rank.", profession.max);
+            // what this trainer teaches next: a reference trainer's rank
+            // row (its level, skill and price), else the local schedule.
+            if (const auto offer = localRealm_->trainerRankOffer(professionTrainer->guid, profession.skillId)) {
+                ImGui::SameLine();
+                ImGui::BeginDisabled(!offer->available);
+                if (ImGui::SmallButton("Train next rank"))
+                    localRealm_->trainProfessionRank(profession.skillId, professionTrainer->guid);
+                ImGui::EndDisabled();
+                if (!offer->available && !offer->reference)
+                    ImGui::TextDisabled("   Raise your skill to %u before the next rank.", profession.max);
+                else if (!offer->available)
+                    ImGui::TextDisabled("   %s.", offer->why.c_str());
+                else
+                    ImGui::TextDisabled("   %u copper.", offer->cost);
+            }
             ImGui::PopID();
         }
         // And what this particular trainer teaches. A trainer teaches one

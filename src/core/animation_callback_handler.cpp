@@ -190,6 +190,14 @@ void AnimationCallbackHandler::setupCallbacks() {
         return instanceId;
     });
 
+    // a unit's object scale on its rendered model.
+    gameHandler_.setUnitScaleCallback([this](uint64_t guid, float scale) {
+        auto* cr = renderer_.getCharacterRenderer();
+        if (!cr) return;
+        uint32_t instanceId = guid == gameHandler_.getPlayerGuid() ? renderer_.getCharacterInstanceId() : entitySpawner_.getPlayerInstanceId(guid);
+        if (instanceId) cr->setInstanceScale(instanceId, scale);
+    });
+
     // NPC/player death callback (online mode) - play death animation
     gameHandler_.setNpcDeathCallback([this](uint64_t guid) {
         entitySpawner_.markCreatureDead(guid);

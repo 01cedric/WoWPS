@@ -79,6 +79,11 @@ public:
     void addCombatText(CombatTextEntry::Type type, int32_t amount, uint32_t spellId,
                        bool isPlayerSource, uint8_t powerType = 0,
                        uint64_t srcGuid = 0, uint64_t dstGuid = 0);
+    // P20 LAN268 a combat log row of a fight around the player (the local realm's CombatLogs): the stored log,
+    // UNIT_COMBAT and COMBAT_LOG_EVENT(_UNFILTERED) as a log packet in range raises them, without the floating combat
+    // text, which the reference draws only for the player's own hits.
+    void addCombatLogRow(CombatTextEntry::Type type, int32_t amount, uint32_t spellId, uint8_t powerType,
+                         uint64_t srcGuid, uint64_t dstGuid);
 
     // Spellsteal dedup (used by aura update handler)
     bool shouldLogSpellstealAura(uint64_t casterGuid, uint64_t victimGuid, uint32_t spellId);
@@ -145,6 +150,7 @@ public:
     void removeCombatTextForGuid(uint64_t guid);
 
 private:
+    bool combatLogOnly_ = false; // P20 LAN268 addCombatLogRow in progress
     // Last tab-target press (steady-clock ms); a pause restarts the cycle
     // from the nearest enemy instead of resuming a stale rotation.
     uint64_t lastTabTargetMs_ = 0;

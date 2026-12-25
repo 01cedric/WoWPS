@@ -1,12 +1,19 @@
 #include "game/chat_handler.hpp"
+#include "game/local_party.hpp"
+#include <cstdio>
+#include "game/notice_packets.hpp"
+#include "game/client_request_packets.hpp"
 #include "addons/lua_api_registrations.hpp"
 #include "game/chat_filters.hpp"
 #include "game/text_tokens.hpp"
 #include "game/game_handler.hpp"
+#include "game/local_realm.hpp"
 #include "game/game_utils.hpp"
 #include "game/packet_parsers.hpp"
 #include "game/entity.hpp"
+#include "game/update_field_table.hpp"
 #include "game/opcode_table.hpp"
+#include "game/framexml_notice_events.hpp"
 #include "network/world_socket.hpp"
 #include "rendering/renderer.hpp"
 #include "rendering/animation_controller.hpp"
@@ -166,9 +173,19 @@ void ChatHandler::registerOpcodes(DispatchTable& table) {
         uint32_t lang       = packet.readUInt32();
         uint64_t senderGuid = packet.readUInt64();
         uint32_t unk        = packet.readUInt32();
-        uint32_t gmNameLen  = packet.readUInt32();
-        if (!packet.hasRemaining(gmNameLen)) return;
-        packet.setReadPos(packet.getReadPos() + gmNameLen); // skip gmName
+        // AzerothCore 4e80596 ChatHandler::BuildChatPacket writes the GM name only in
+        // its default branch; the monster/boss, foreign-whisper, battleground-system and
+        // achievement types keep their own layout, so stripping a name there ate the body.
+        const bool ownLayout = (type >= 0x0C && type <= 0x0F)          // MONSTER_SAY/PARTY/YELL/WHISPER
+                            || type == 0x10 || type == 0x29 || type == 0x2A // MONSTER_EMOTE, RAID_BOSS_*
+                            || type == 0x08                              // WHISPER_FOREIGN
+                            || (type >= 0x24 && type <= 0x26)            // BG_SYSTEM_*
+                            || type == 0x30 || type == 0x31;             // ACHIEVEMENT, GUILD_ACHIEVEMENT
+        if (!ownLayout) {
+            uint32_t gmNameLen  = packet.readUInt32();
+            if (!packet.hasRemaining(gmNameLen)) return;
+            packet.setReadPos(packet.getReadPos() + gmNameLen); // skip gmName
+        }
 
         // Rebuild as regular SMSG_MESSAGECHAT (header + remaining body)
         network::Packet regular(0);
@@ -196,6 +213,9 @@ void ChatHandler::registerOpcodes(DispatchTable& table) {
         // clear a UNIT_NPC_EMOTESTATE work loop, so it is forwarded as non-state.
         const bool isState = emoteId != 0 &&
             rendering::AnimationController::isStateEmoteById(emoteId);
+        // P20 the local player's own one-shot (a text emote's animation, Unit::HandleEmoteCommand) is remembered so
+        // that walking out of it can tell the set to stop it (CMSG_EMOTE EMOTE_ONESHOT_NONE, MovementHandler).
+        if (sourceGuid != 0 && sourceGuid == owner_.getPlayerGuid() && !isState) owner_.noteSelfOneShotEmote(emoteId != 0);
         if (owner_.emoteAnimCallbackRef() && sourceGuid != 0 && (animId != 0 || emoteId == 0)) {
             owner_.emoteAnimCallbackRef()(sourceGuid, animId, isState);
         } else if (emoteId != 0 && animId == 0) {
@@ -256,11 +276,25 @@ void ChatHandler::registerOpcodes(DispatchTable& table) {
             }
         }
     };
+    // AzerothCore 4e80596 sends shutdown/restart notices through this opcode, not
+    // SMSG_SERVER_MESSAGE: WorldSessionMgr::SendServerMessage writes int32 ServerMessageType
+    // (1 shutdown in <time>, 2 restart in <time>, 3 plain string, 4 shutdown cancelled,
+    // 5 restart cancelled) and a string that is the time left for 1/2, the text for 3, and
+    // empty for 4/5. The old reader ignored the type and dropped the empty cancel notices.
+    // Texts follow the 3.3.5a GlobalStrings SERVER_SHUTDOWN_TIME / SERVER_RESTART_TIME family.
     table[Opcode::SMSG_CHAT_SERVER_MESSAGE] = [this](network::Packet& packet) {
         if (packet.hasRemaining(4)) {
-            /*uint32_t msgType =*/ packet.readUInt32();
-            std::string msg = packet.readString();
-            if (!msg.empty()) addSystemChatMessage("[Announcement] " + msg);
+            const int32_t msgType = static_cast<int32_t>(packet.readUInt32());
+            std::string msg = packet.hasData() ? packet.readString() : std::string();
+            std::string text;
+            switch (msgType) {
+                case 1: text = "Server shutdown in " + msg; owner_.addUIError(text); break;
+                case 2: text = "Server restart in " + msg;  owner_.addUIError(text); break;
+                case 4: text = "Server shutdown cancelled."; break;
+                case 5: text = "Server restart cancelled."; break;
+                default: text = msg; break;
+            }
+            if (!text.empty()) addSystemChatMessage(text);
         }
     };
     table[Opcode::SMSG_AREA_TRIGGER_MESSAGE] = [this](network::Packet& packet) {
@@ -613,6 +647,14 @@ void ChatHandler::deliverChatMessage(MessageChatData data, bool alreadyWaited) {
         }
     }
 
+    // a whisper from someone on the ignore list is dropped and answered with CMSG_CHAT_IGNORED (uint64 sender +
+    // uint8); AzerothCore's HandleChatIgnoredOpcode tells the sender with CHAT_MSG_IGNORED, as the 3.3.5a client does.
+    if (data.type == ChatType::WHISPER && data.senderGuid != 0 && !owner_.isLocalExploration() &&
+        owner_.ignoreListGuidsRef().count(data.senderGuid)) {
+        owner_.sendChatIgnored(data.senderGuid);
+        return;
+    }
+
     // Filter addon-to-addon whispers (GearScore, DBM, oRA, etc.) from player chat.
     // These are invisible in the real WoW client.
     if (data.type == ChatType::WHISPER || data.type == ChatType::WHISPER_INFORM) {
@@ -816,11 +858,13 @@ void ChatHandler::deliverChatMessage(MessageChatData data, bool alreadyWaited) {
         // AzerothCore's values are a bitmask - AFK 0x01, DND 0x02, GM 0x04,
         // COM 0x08, DEV 0x10 - and the interface takes one word, so the most
         // significant is the one to name.
-        const char* chatFlag = (data.chatTag & 0x04) ? "GM"
-                             : (data.chatTag & 0x10) ? "DEV"
-                             : (data.chatTag & 0x02) ? "DND"
-                             : (data.chatTag & 0x01) ? "AFK"
-                                                     : "";
+        const char* chatFlag = GmChat::chatFlag(data.chatTag);   // 4.1895
+        // a game master's whisper, and the player's answer to one, for GMChatFrame.
+        if (GmChat::isGameMasterWhisper(data.type == ChatType::WHISPER, data.chatTag))
+            owner_.gmChat().received(data.senderName, data.message);
+        else if (data.type == ChatType::WHISPER_INFORM && !owner_.gmChat().lastGameMaster().empty() &&
+                 data.receiverName == owner_.gmChat().lastGameMaster())
+            owner_.gmChat().sent(data.receiverName, data.message);
         // Says a line reached the interface at all. A blank chat window is
         // either nothing arriving or something arriving and not being drawn,
         // and those have opposite causes with the same appearance. Rate
@@ -907,6 +951,25 @@ void ChatHandler::handleTextEmote(network::Packet& packet) {
         return;
     }
 
+    // the emote's sound, in the speaker's race and gender
+    // (EmotesTextSound.dbc), for the player's own emote too - the client plays
+    // it when the server's echo arrives. Race and gender are UNIT_FIELD_BYTES_0
+    // bytes 0 and 2. Deviation: played as a 2-D sound rather than at the speaker.
+    if (data.senderGuid != 0) {
+        uint8_t race = 0, gender = 0;
+        if (data.senderGuid == owner_.getPlayerGuid()) {
+            if (const auto* ch = owner_.getActiveCharacter()) {
+                race = static_cast<uint8_t>(ch->race);
+                gender = ch->gender == Gender::FEMALE ? 1 : 0;
+            }
+        } else if (auto entity = owner_.getEntityManager().getEntity(data.senderGuid)) {
+            const uint32_t bytes0 = entity->getField(fieldIndex(UF::UNIT_FIELD_BYTES_0));
+            race = static_cast<uint8_t>(bytes0 & 0xFFu);
+            gender = static_cast<uint8_t>((bytes0 >> 16) & 0xFFu);
+        }
+        if (race) owner_.notifyTextEmoteSound(data.textEmoteId, race, gender == 1);
+    }
+
     if (data.senderGuid == owner_.getPlayerGuid() && data.senderGuid != 0) {
         return;
     }
@@ -954,6 +1017,8 @@ void ChatHandler::handleTextEmote(network::Packet& packet) {
 }
 
 void ChatHandler::joinChannel(const std::string& channelName, const std::string& password) {
+    // the local realm's channels: the join goes through its chat queue (4.1887 with the password as its message).
+    if (owner_.isLocalExploration()) { owner_.sendChatMessage(ChatType(240), password, channelName); return; }
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
     auto packet = owner_.getPacketParsers()
         ? owner_.getPacketParsers()->buildJoinChannel(channelName, password)
@@ -967,13 +1032,49 @@ void ChatHandler::requestChannelList(const std::string& channelName) {
     // The channel name and nothing else. SMSG_CHANNEL_LIST was parsed all
     // along and nothing ever asked for one, so the roster only existed in
     // theory.
-    network::Packet packet(wireOpcode(Opcode::CMSG_CHANNEL_LIST));
-    packet.writeString(channelName);
+    network::Packet packet = request::channelNameRequest(Opcode::CMSG_CHANNEL_LIST, channelName);
     owner_.getSocket()->send(packet);
     LOG_INFO("Requesting member list for channel: ", channelName);
 }
 
+void ChatHandler::requestChannelMemberCount(const std::string& channelName) {
+    if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket() || channelName.empty()) return;
+    // CMSG_GET_CHANNEL_MEMBER_COUNT - AC WorldSession::HandleGetChannelMemberCount (`>> channelName`), answered
+    // by SMSG_CHANNEL_MEMBER_COUNT (name, flags, count), which raises CHANNEL_COUNT_UPDATE for the channel pane's row.
+    network::Packet packet = request::getChannelMemberCount(channelName);
+    owner_.getSocket()->send(packet);
+}
+
+// the channel pane's roster request: CMSG_CHANNEL_DISPLAY_LIST, which AzerothCore answers exactly like
+// CMSG_CHANNEL_LIST (HandleChannelDisplayListQuery calls HandleChannelList).
+void ChatHandler::requestChannelDisplayList(const std::string& channelName) {
+    if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket() || channelName.empty()) return;
+    network::Packet packet = request::channelNameRequest(Opcode::CMSG_CHANNEL_DISPLAY_LIST, channelName);
+    owner_.getSocket()->send(packet);
+}
+
+// P20 AzerothCore ChannelHandler.cpp HandleSetChannelWatch: Player::ClearChannelWatch, then (a non-empty name of an
+// existing channel) Channel::AddWatching; the watchers alone get Channel::SendToAllWatching's SMSG_USERLIST_ADD,
+// _REMOVE and _UPDATE (JoinNotify, LeaveNotify, SetMode), which keep the pane's roster live (applyUserlistChange).
+void ChatHandler::setChannelWatch(const std::string& channelName) {
+    if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
+    network::Packet packet = request::setChannelWatch(channelName);
+    owner_.getSocket()->send(packet);
+    watchedChannel_ = channelName;
+}
+
+// P20 HandleClearChannelWatch: Channel::RemoveWatching for the named channel (an empty name does nothing).
+void ChatHandler::clearChannelWatch() {
+    if (watchedChannel_.empty()) return;
+    if (owner_.getState() == WorldState::IN_WORLD && owner_.getSocket()) {
+        network::Packet packet = request::clearChannelWatch(watchedChannel_);
+        owner_.getSocket()->send(packet);
+    }
+    watchedChannel_.clear();
+}
+
 void ChatHandler::leaveChannel(const std::string& channelName) {
+    if (owner_.isLocalExploration()) { owner_.sendChatMessage(ChatType(241), "leave", channelName); return; } // 4.857
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
     auto packet = owner_.getPacketParsers()
         ? owner_.getPacketParsers()->buildLeaveChannel(channelName)
@@ -994,11 +1095,169 @@ int ChatHandler::getChannelIndex(const std::string& channelName) const {
     return 0;
 }
 
+// the local realm's join / leave answer, as handleChannelNotify's YOU_JOINED / YOU_LEFT (a zone change's rejoin
+// of a channel already joined prints nothing).
+void ChatHandler::applyLocalChannelNotify(bool joined, const std::string& channelName) {
+    const auto it = std::find(joinedChannels_.begin(), joinedChannels_.end(), channelName);
+    if (joined == (it != joinedChannels_.end())) return;
+    if (joined) joinedChannels_.push_back(channelName);
+    else { ownedChannels_.erase(channelName); joinedChannels_.erase(it); }
+    MessageChatData msg;
+    msg.type = ChatType::SYSTEM;
+    msg.message = (joined ? "Joined channel: " : "Left channel: ") + channelName;
+    addLocalChatMessage(msg);
+    owner_.fireAddonEvent("CHANNEL_UI_UPDATE", {});
+}
+
+void ChatHandler::applyLocalChannelNotice(uint8_t type, const std::string& ch, const std::string& actorName,
+                                          bool actorIsSelf, const std::string& extra) {
+    // The same lines the WotLK SMSG_CHANNEL_NOTIFY path prints, with the names the local realm sends.
+    const std::string who = actorIsSelf ? std::string("You") : actorName;
+    std::string line;
+    switch (static_cast<ChannelNotifyType>(type)) {
+        case ChannelNotifyType::PLAYER_JOINED: line = "[" + ch + "] " + who + " joined the channel."; break;
+        case ChannelNotifyType::PLAYER_LEFT: line = "[" + ch + "] " + who + " left the channel."; break;
+        case ChannelNotifyType::PASSWORD_CHANGED: line = "[" + ch + "] Password changed by " + who + "."; break;
+        case ChannelNotifyType::ANNOUNCEMENTS_ON: line = "[" + ch + "] Channel announcements enabled by " + who + "."; break;
+        case ChannelNotifyType::ANNOUNCEMENTS_OFF: line = "[" + ch + "] Channel announcements disabled by " + who + "."; break;
+        case ChannelNotifyType::INVITE: line = who + " has invited you to join the channel '" + ch + "'."; break;
+        case ChannelNotifyType::PLAYER_KICKED:
+        case ChannelNotifyType::PLAYER_BANNED:
+        case ChannelNotifyType::PLAYER_UNBANNED: {
+            const char* verb = type == uint8_t(ChannelNotifyType::PLAYER_KICKED) ? " kicked"
+                             : type == uint8_t(ChannelNotifyType::PLAYER_BANNED) ? " banned" : " unbanned";
+            line = "[" + ch + "] Player " + extra + verb + " by " + who + ".";
+            break;
+        }
+        case ChannelNotifyType::CHANNEL_OWNER: line = "[" + ch + "] Channel owner is " + extra + "."; break;
+        case ChannelNotifyType::PLAYER_INVITED: line = "[" + ch + "] You invited " + extra + " to join the channel."; break;
+        case ChannelNotifyType::PLAYER_ALREADY_MEMBER: line = "[" + ch + "] " + who + " is already on the channel."; break;
+        case ChannelNotifyType::OWNER_CHANGED:
+            if (actorIsSelf) ownedChannels_.insert(ch); else ownedChannels_.erase(ch);
+            line = "[" + ch + "] Owner changed to " + who + ".";
+            break;
+        case ChannelNotifyType::MODE_CHANGE: {
+            // "<old flags> <new flags>" (MEMBER_FLAG_OWNER 0x01, _MODERATOR 0x02, _MUTED 0x08).
+            unsigned before = 0, after = 0;
+            if (std::sscanf(extra.c_str(), "%u %u", &before, &after) != 2) return;
+            if (actorIsSelf) { if (after & 0x01) ownedChannels_.insert(ch); else ownedChannels_.erase(ch); }
+            const unsigned gained = after & ~before, lost = before & ~after;
+            if (gained & 0x01) break; // the owner's line is OWNER_CHANGED's (or none, for a first member)
+            if (gained & 0x02) line = "[" + ch + "] " + who + (actorIsSelf ? " are" : " is") + " now a moderator.";
+            else if (lost & 0x02) line = "[" + ch + "] " + who + (actorIsSelf ? " are" : " is") + " no longer a moderator.";
+            else if (gained & 0x08) line = "[" + ch + "] " + who + (actorIsSelf ? " are" : " is") + " now muted.";
+            else if (lost & 0x08) line = "[" + ch + "] " + who + (actorIsSelf ? " are" : " is") + " no longer muted.";
+            break;
+        }
+        default: return;
+    }
+    if (!line.empty()) addSystemChatMessage(line);
+    owner_.fireAddonEvent("CHANNEL_UI_UPDATE", {});
+}
+
 void ChatHandler::handleChannelNotify(network::Packet& packet) {
+    const size_t notifyStart = packet.getReadPos();
     ChannelNotifyData data;
     if (!ChannelNotifyParser::parse(packet, data)) {
         LOG_WARNING("Failed to parse SMSG_CHANNEL_NOTIFY");
         return;
+    }
+
+    // the names in channel notices. AC's Channel::Make* writers put
+    // per-notice fields after the channel name: one guid (joined/left,
+    // password/owner changed, announcements and moderation on/off, already
+    // member, invite), two guids (kicked/banned/unbanned: target, then who
+    // did it), or a player-name string (player not found, channel owner, not
+    // banned, invited, invite banned). The shared parser took only "a guid if
+    // eight bytes remain", so the notices said "a player" for a known name.
+    // The WotLK path re-reads the notice with parseChannelNotify (notice_packets.cpp, 4.1894), which follows every
+    // Channel::Make* body - YOU_JOINED's flags and ids and MODE_CHANGE's two flag bytes included.
+    if (!isPreWotlk()) {
+        packet.setReadPos(notifyStart);
+        ChannelNoticeData n;
+        const bool whole = parseChannelNotify(packet, n);
+        auto nameOf = [this](uint64_t guid) -> std::string {
+            if (guid == 0) return {};
+            if (guid == owner_.getPlayerGuid()) return "You";
+            auto it = owner_.getPlayerNameCache().find(guid);
+            if (it != owner_.getPlayerNameCache().end() && !it->second.empty()) return it->second;
+            owner_.queryPlayerName(guid);
+            return {};
+        };
+        auto orSomeone = [](const std::string& n, const char* fallback) { return n.empty() ? std::string(fallback) : n; };
+        const std::string& ch = data.channelName;
+        std::string line;
+        switch (data.notifyType) {
+            case ChannelNotifyType::PLAYER_KICKED:
+            case ChannelNotifyType::PLAYER_BANNED:
+            case ChannelNotifyType::PLAYER_UNBANNED: {
+                if (!whole) break;
+                const std::string target = orSomeone(nameOf(n.guid), "A player");
+                const std::string by = nameOf(n.guid2);
+                const char* verb = data.notifyType == ChannelNotifyType::PLAYER_KICKED ? " kicked"
+                                 : data.notifyType == ChannelNotifyType::PLAYER_BANNED ? " banned" : " unbanned";
+                line = "[" + ch + "] Player " + target + verb + (by.empty() ? std::string() : " by " + by) + ".";
+                break;
+            }
+            case ChannelNotifyType::PASSWORD_CHANGED:
+            case ChannelNotifyType::ANNOUNCEMENTS_ON:
+            case ChannelNotifyType::ANNOUNCEMENTS_OFF:
+            case ChannelNotifyType::MODERATION_ON:
+            case ChannelNotifyType::MODERATION_OFF:
+            case ChannelNotifyType::INVITE: {
+                if (!whole) break;
+                const std::string who = nameOf(n.guid);
+                if (who.empty()) break;  // the generic line below stands
+                switch (data.notifyType) {
+                    case ChannelNotifyType::PASSWORD_CHANGED: line = "[" + ch + "] Password changed by " + who + "."; break;
+                    case ChannelNotifyType::ANNOUNCEMENTS_ON: line = "[" + ch + "] Channel announcements enabled by " + who + "."; break;
+                    case ChannelNotifyType::ANNOUNCEMENTS_OFF: line = "[" + ch + "] Channel announcements disabled by " + who + "."; break;
+                    case ChannelNotifyType::MODERATION_ON: line = "[" + ch + "] Channel moderation enabled by " + who + "."; break;
+                    case ChannelNotifyType::MODERATION_OFF: line = "[" + ch + "] Channel moderation disabled by " + who + "."; break;
+                    default: {
+                        line = who + " has invited you to join the channel '" + ch + "'.";
+                        // UIParent's CHANNEL_INVITE_REQUEST: the popup whose accept joins (JoinPermanentChannel).
+                        const auto e = channelInviteEvent(ch, who);
+                        owner_.fireAddonEvent(e.name, e.args);
+                        break;
+                    }
+                }
+                break;
+            }
+            case ChannelNotifyType::PLAYER_NOT_FOUND:
+            case ChannelNotifyType::CHANNEL_OWNER:
+            case ChannelNotifyType::PLAYER_NOT_BANNED:
+            case ChannelNotifyType::PLAYER_INVITED:
+            case ChannelNotifyType::PLAYER_INVITE_BANNED: {
+                if (!whole) break;
+                const std::string name = n.name;
+                switch (data.notifyType) {
+                    case ChannelNotifyType::PLAYER_NOT_FOUND: line = "[" + ch + "] Player " + name + " was not found."; break;
+                    case ChannelNotifyType::CHANNEL_OWNER: line = "[" + ch + "] Channel owner is " + name + "."; break;
+                    case ChannelNotifyType::PLAYER_NOT_BANNED: line = "[" + ch + "] Player " + name + " is not banned."; break;
+                    case ChannelNotifyType::PLAYER_INVITED: line = "[" + ch + "] You invited " + name + " to join the channel."; break;
+                    default: line = "[" + ch + "] " + name + " has been banned."; break;
+                }
+                break;
+            }
+            case ChannelNotifyType::OWNER_CHANGED: {
+                if (!whole) break;
+                const uint64_t newOwner = n.guid;
+                if (newOwner != 0 && newOwner == owner_.getPlayerGuid()) ownedChannels_.insert(ch);
+                else ownedChannels_.erase(ch);
+                const std::string who = nameOf(newOwner);
+                line = who.empty() ? "Owner of '" + ch + "' changed." : "[" + ch + "] Owner changed to " + who + ".";
+                // ChannelFrame's CHANNEL_FLAGS_UPDATED (channel index): the owner's dropdown entries change.
+                if (const int index = getChannelIndex(ch)) owner_.fireAddonEvent("CHANNEL_FLAGS_UPDATED", {std::to_string(index)});
+                break;
+            }
+            default: break;
+        }
+        if (!line.empty()) {
+            packet.skipAll();
+            addSystemChatMessage(line);
+            return;
+        }
     }
 
     switch (data.notifyType) {
@@ -1038,9 +1297,13 @@ void ChatHandler::handleChannelNotify(network::Packet& packet) {
             addSystemChatMessage("You must be in the area to join '" + data.channelName + "'.");
             LOG_DEBUG("Cannot join channel ", data.channelName, " (not in area)");
             break;
-        case ChannelNotifyType::WRONG_PASSWORD:
+        case ChannelNotifyType::WRONG_PASSWORD: {
             addSystemChatMessage("Wrong password for channel '" + data.channelName + "'.");
+            // UIParent's CHANNEL_PASSWORD_REQUEST asks for it (ChatChannelPasswordHandler rejoins with it).
+            const auto e = channelPasswordEvent(data.channelName);
+            owner_.fireAddonEvent(e.name, e.args);
             break;
+        }
         case ChannelNotifyType::NOT_MEMBER:
             addSystemChatMessage("You are not in channel '" + data.channelName + "'.");
             break;
@@ -1154,6 +1417,7 @@ void ChatHandler::autoJoinDefaultChannels() {
 }
 
 void ChatHandler::addLocalChatMessage(const MessageChatData& msg) {
+    if (owner_.isLocalExploration() && localBotGuid(msg.senderGuid)) return;
     chatHistory_.push_back(msg);
     chatHistory_.back().uid = ++chatUidCounter_;
     if (chatHistory_.size() > maxChatHistory_) {
@@ -1169,11 +1433,13 @@ void ChatHandler::fireChatEvent(const MessageChatData& msg) {
     std::string eventName = "CHAT_MSG_";
     eventName += getChatTypeString(msg.type);
     const Character* ac = owner_.getActiveCharacter();
+    // Missing creature names and system messages must never impersonate the player.
+    const bool fromSelf = msg.senderGuid && msg.senderGuid == owner_.getPlayerGuid();
     std::string senderName = msg.type==ChatType::WHISPER_INFORM && !msg.receiverName.empty() ? msg.receiverName : msg.senderName.empty()
-        ? (ac ? ac->name : std::string{}) : msg.senderName;
+        ? (fromSelf && ac ? ac->name : std::string{}) : msg.senderName;
     char guidBuf[32];
     snprintf(guidBuf, sizeof(guidBuf), "0x%016llX",
-             (unsigned long long)(msg.senderGuid != 0 ? msg.senderGuid : owner_.getPlayerGuid()));
+             (unsigned long long)msg.senderGuid);
     // The name, for the reason handleMessageChat gives: a number here is
     // printed as a language header in front of every line.
     {
@@ -1433,18 +1699,27 @@ void ChatHandler::handleUserlistRemove(network::Packet& packet) {
 // ============================================================
 
 void ChatHandler::updateGmTicket(const std::string& text) {
-    if (!owner_.isInWorld() || !owner_.getSocket()) return;
+    if (!owner_.isInWorld() && !owner_.localServiceRealm()) return; // P20 or the local realm's ticket queue
     // CMSG_GMTICKET_UPDATETEXT (WotLK 3.3.5a): the new text and nothing else.
     // Creating carries the player's position because a new ticket records where
     // it was raised; editing one does not move it.
-    network::Packet pkt(wireOpcode(Opcode::CMSG_GMTICKET_UPDATETEXT));
-    pkt.writeString(text);
+    network::Packet pkt = request::gmTicketUpdateText(text);   // 4.1903 client_request_packets.cpp
+    if (owner_.sendLocalTicketRequest(uint8_t(LocalTicketRequest::UpdateText), pkt.getData()) || !owner_.getSocket()) return; // P20
     owner_.getSocket()->send(pkt);
     LOG_INFO("Updated GM ticket text");
 }
 
+void ChatHandler::reportGmLag(uint32_t lagType) {
+    if (!owner_.isInWorld() || !owner_.getSocket()) return;
+    // HandleReportLag stores the report with the map and position, as a ticket does (the same coordinates).
+    network::Packet pkt = request::gmReportLag(lagType, owner_.currentMapIdRef(), owner_.movementInfoRef().x,
+                                               owner_.movementInfoRef().y, owner_.movementInfoRef().z);
+    owner_.getSocket()->send(pkt);
+    LOG_INFO("Reported lag type ", lagType);
+}
+
 void ChatHandler::submitGmTicket(const std::string& text) {
-    if (!owner_.isInWorld()) return;
+    if (!owner_.isInWorld() && !owner_.localServiceRealm()) return; // P20 or the local realm's ticket queue
 
     // CMSG_GMTICKET_CREATE:
     //   uint32  mapId
@@ -1488,6 +1763,7 @@ void ChatHandler::submitGmTicket(const std::string& text) {
     pkt.writeUInt8(0);   // needMoreHelp = no
     pkt.writeUInt32(0);  // no chat-log timestamps
     pkt.writeUInt32(0);  // and so no compressed chat log
+    if (owner_.sendLocalTicketRequest(uint8_t(LocalTicketRequest::Create), pkt.getData()) || !owner_.getSocket()) return; // P20
     owner_.getSocket()->send(pkt);
     LOG_INFO("Submitted GM ticket: '", text, "'");
 }

@@ -1,7 +1,10 @@
+#include "game/client_request_packets.hpp"
+#include "game/notice_packets.hpp"
 #include "game/movement_handler.hpp"
 #include "game/collision_height_packet.hpp"
 #include "game/game_handler.hpp"
 #include "game/game_utils.hpp"
+#include "game/movement_packets.hpp"
 #include "game/packet_parsers.hpp"
 #include "game/spline_packet.hpp"
 #include "game/transport_manager.hpp"
@@ -108,8 +111,8 @@ void MovementHandler::registerOpcodes(DispatchTable& table) {
                      Opcode::SMSG_SPLINE_MOVE_ROOT,
                      Opcode::SMSG_SPLINE_MOVE_SET_HOVER }) {
         table[op] = [](network::Packet& packet) {
-            if (packet.hasRemaining(1))
-                (void)packet.readPackedGuid();
+            uint64_t guid = 0;
+            (void)parseSplineMoveGuid(packet, guid);  // 4.1890 AC Unit::SetRooted/SetHover/SetFeatherFall NPC branch
         };
     }
 
@@ -117,8 +120,8 @@ void MovementHandler::registerOpcodes(DispatchTable& table) {
     {
         auto makeSynthHandler = [this](uint32_t synthFlags, uint32_t mask) {
             return [this, synthFlags, mask](network::Packet& packet) {
-                if (!packet.hasRemaining(1)) return;
-                uint64_t guid = packet.readPackedGuid();
+                uint64_t guid = 0;
+                if (!parseSplineMoveGuid(packet, guid)) return;  // 4.1890 AC Unit::SetWalk/SetSwim/SetCanFly
                 if (guid == 0 || guid == owner_.getPlayerGuid() || !owner_.unitMoveFlagsCallbackRef()) return;
                 owner_.unitMoveFlagsCallbackRef()(guid, synthFlags, mask);
             };
@@ -156,10 +159,9 @@ void MovementHandler::registerOpcodes(DispatchTable& table) {
     // only in which member receives the value. Factory avoids 8 copy-pasted lambdas.
     auto makeSplineSpeedHandler = [this](float MovementHandler::* member) {
         return [this, member](network::Packet& packet) {
-            if (!packet.hasRemaining(5)) return;
-            uint64_t guid = packet.readPackedGuid();
-            if (!packet.hasRemaining(4)) return;
-            float speed = packet.readFloat();
+            uint64_t guid = 0;
+            float speed = 0.0f;
+            if (!parseSplineSpeed(packet, guid, speed)) return;  // 4.1890 AC Unit::SetSpeed NPC branch
             if (guid == owner_.getPlayerGuid() && std::isfinite(speed) && speed > 0.01f && speed < 200.0f)
                 this->*member = speed;
         };
@@ -260,7 +262,13 @@ void MovementHandler::registerOpcodes(DispatchTable& table) {
                      // were last seen until their next heartbeat.
                      Opcode::MSG_MOVE_HOVER, Opcode::MSG_MOVE_FEATHER_FALL,
                      Opcode::MSG_MOVE_WATER_WALK,
-                     Opcode::MSG_MOVE_ROOT, Opcode::MSG_MOVE_UNROOT }) {
+                     Opcode::MSG_MOVE_ROOT, Opcode::MSG_MOVE_UNROOT,
+                     // AzerothCore 4e80596 broadcasts these to observers too, each opening with the mover's
+                     // packed guid and movement info (WriteMovementInfo): MSG_MOVE_KNOCK_BACK from
+                     // HandleMoveKnockBackAck (then sin, cos, xy and z speed, read past here), and the turn/pitch
+                     // rate rows of Unit.h SetSpeed2Opc_table that HandleForceSpeedChangeAck relays (then the rate).
+                     Opcode::MSG_MOVE_KNOCK_BACK, Opcode::MSG_MOVE_SET_TURN_RATE,
+                     Opcode::MSG_MOVE_SET_PITCH_RATE }) {
         table[op] = [this](network::Packet& packet) {
             if (owner_.getState() == WorldState::IN_WORLD) handleOtherPlayerMovement(packet);
         };
@@ -289,9 +297,8 @@ void MovementHandler::registerOpcodes(DispatchTable& table) {
                     Opcode::SMSG_SPLINE_MOVE_WATER_WALK}) {
         table[op] = [](network::Packet& packet) {
             // Minimal parse: PackedGuid only - no animation-relevant state change.
-            if (packet.hasRemaining(1)) {
-                (void)packet.readPackedGuid();
-            }
+            uint64_t guid = 0;
+            (void)parseSplineMoveGuid(packet, guid);  // 4.1890 AC Unit::SetRooted/SetHover/SetWaterWalking
         };
     }
 
@@ -314,8 +321,8 @@ void MovementHandler::registerOpcodes(DispatchTable& table) {
     table[Opcode::SMSG_SPLINE_SET_SWIM_BACK_SPEED]    = makeSplineSpeedHandler(&MovementHandler::serverSwimBackSpeed_);
     table[Opcode::SMSG_SPLINE_SET_WALK_SPEED]          = makeSplineSpeedHandler(&MovementHandler::serverWalkSpeed_);
     table[Opcode::SMSG_SPLINE_SET_TURN_RATE]           = makeSplineSpeedHandler(&MovementHandler::serverTurnRate_);
-    // Pitch rate not stored locally - consume packet to keep stream aligned.
-    table[Opcode::SMSG_SPLINE_SET_PITCH_RATE] = [](network::Packet& packet) { packet.skipAll(); };
+    // the pitch rate too (Unit::SetSpeed's MOVE_PITCH_RATE for a creature-driven mover), as the others.
+    table[Opcode::SMSG_SPLINE_SET_PITCH_RATE]          = makeSplineSpeedHandler(&MovementHandler::serverPitchRate_);
 
     // ---- Player movement flag changes (server-pushed) ----
     table[Opcode::SMSG_MOVE_GRAVITY_DISABLE] = [this](network::Packet& packet) {
@@ -344,6 +351,15 @@ void MovementHandler::registerOpcodes(DispatchTable& table) {
     };
     table[Opcode::MSG_MOVE_SET_COLLISION_HGT] = [this](network::Packet& packet) {
         handleCollisionHeightBroadcast(packet);
+    };
+    // P20 MSG_MOVE_TIME_SKIPPED - AC WorldSession::HandleMoveTimeSkippedOpcode adds timeSkipped to the mover's
+    // m_movementInfo.time and relays packed guid + uint32 timeSkipped to the set: the mover's movement clock jumped
+    // (a stalled client frame), so its next relay's timestamp is that much further on. The last relayed time this
+    // client interpolates from moves by the same amount, or the next interval would read as one slow step.
+    table[Opcode::MSG_MOVE_TIME_SKIPPED] = [this](network::Packet& packet) {
+        uint64_t guid = 0; uint32_t skipped = 0;
+        if (!parseMoveTimeSkipped(packet, guid, skipped) || guid == 0 || guid == owner_.getPlayerGuid()) return;
+        if (auto it = otherPlayerMoveTimeMs_.find(guid); it != otherPlayerMoveTimeMs_.end()) it->second += skipped;
     };
     table[Opcode::SMSG_MOVE_SET_COLLISION_HGT] = [this](network::Packet& packet) {
         handleMoveSetCollisionHeight(packet);
@@ -382,6 +398,20 @@ void MovementHandler::handleClientControlUpdate(network::Packet& packet) {
         return;
     }
     bool allowMovement = (packet.readUInt8() != 0);
+    // CMSG_MOVE_NOT_ACTIVE_MOVER: the server hands control of another unit (a possessed creature, a controlled
+    // vehicle) and takes it back. When the unit the client moved loses control, the 3.3.5a client sends that unit's
+    // last movement info under its guid (AzerothCore's HandleMoveNotActiveMover keeps it as the unit's movement info).
+    // Deviation: this client moves such a unit with the player's own movement state, so that state is reported.
+    if (controlGuid != 0 && controlGuid != owner_.getPlayerGuid() && !isPreWotlk()) {
+        if (allowMovement) activeMoverGuid_ = controlGuid;
+        else if (activeMoverGuid_ == controlGuid) {
+            activeMoverGuid_ = 0;
+            if (owner_.getSocket() && wireOpcode(Opcode::CMSG_MOVE_NOT_ACTIVE_MOVER) != 0xFFFF)
+                sendMovementFor(Opcode::CMSG_MOVE_NOT_ACTIVE_MOVER, controlGuid);
+        }
+    } else if (allowMovement) {
+        activeMoverGuid_ = 0;
+    }
     if (controlGuid == 0 || controlGuid == owner_.getPlayerGuid()) {
         bool changed = (serverMovementAllowed_ != allowMovement);
         serverMovementAllowed_ = allowMovement;
@@ -482,7 +512,8 @@ void MovementHandler::sendMovement(Opcode opcode) {
         (opcode == Opcode::MSG_MOVE_STOP) ||
         (opcode == Opcode::MSG_MOVE_STOP_STRAFE) ||
         (opcode == Opcode::MSG_MOVE_STOP_TURN) ||
-        (opcode == Opcode::MSG_MOVE_STOP_SWIM);
+        (opcode == Opcode::MSG_MOVE_STOP_SWIM) ||
+        wireGateBypass_; // 4.1508 sendMovementFor's answers and control changes
     if (!serverMovementAllowed_ && !taxiAllowed) return;
     if ((onTaxiFlight_ || taxiMountActive_) && !taxiAllowed) return;
     if (owner_.resurrectPendingRef() && !taxiAllowed) return;
@@ -524,6 +555,13 @@ void MovementHandler::sendMovement(Opcode opcode) {
             owner_.cancelCast();
         }
     }
+    // P20 moving cuts the player's own one-shot emote short here (the activity FSM ends it); the other clients keep
+    // playing it unless told: CMSG_EMOTE with EMOTE_ONESHOT_NONE, which AzerothCore HandleEmoteOpcode accepts and
+    // relays as SMSG_EMOTE 0 (Unit::HandleEmoteCommand), the id observers treat as "stop the one-shot".
+    if ((opcode == Opcode::MSG_MOVE_START_FORWARD || opcode == Opcode::MSG_MOVE_START_BACKWARD ||
+         opcode == Opcode::MSG_MOVE_START_STRAFE_LEFT || opcode == Opcode::MSG_MOVE_START_STRAFE_RIGHT ||
+         opcode == Opcode::MSG_MOVE_JUMP) && owner_.takeSelfOneShotEmote())
+        owner_.sendClientEmote(0);
 
     // Update movement flags based on opcode
     switch (opcode) {
@@ -550,6 +588,7 @@ void MovementHandler::sendMovement(Opcode opcode) {
         case Opcode::MSG_MOVE_JUMP:
             movementInfo.flags |= static_cast<uint32_t>(MovementFlags::FALLING);
             isFalling_ = true;
+            ++jumpCount_; // P20 LAN267
             fallStartMs_ = movementInfo.time;
             movementInfo.fallTime = 0;
             movementInfo.jumpVelocity = 7.96f;
@@ -758,6 +797,19 @@ void MovementHandler::sendMovement(Opcode opcode) {
 
     // Convert canonical → server coordinates for the wire
     MovementInfo wireInfo = movementInfo;
+    // a request for another mover (a controlled vehicle, a possessed unit) carries that mover's own state, as the
+    // 3.3.5a client builds it from the mover's movement info: its position and facing, no fall or transport data of the
+    // player's. Deviation: the mover's own movement flags are not tracked client-side, so they go out cleared (standing).
+    if (wireMoverOverride_) {
+        if (auto mover = owner_.getEntityManager().getEntity(wireMoverOverride_)) {
+            wireInfo.x = mover->getX(); wireInfo.y = mover->getY(); wireInfo.z = mover->getZ();
+            wireInfo.orientation = mover->getOrientation();
+            wireInfo.flags = 0; wireInfo.flags2 = 0;
+            wireInfo.transportGuid = 0;
+            wireInfo.fallTime = 0;
+            includeTransportInWire = false; // no player transport offset, no CHNG_TRANSPORT for the mover
+        }
+    }
     glm::vec3 serverPos = core::coords::canonicalToServer(glm::vec3(wireInfo.x, wireInfo.y, wireInfo.z));
     wireInfo.x = serverPos.x;
     wireInfo.y = serverPos.y;
@@ -787,10 +839,27 @@ void MovementHandler::sendMovement(Opcode opcode) {
     if (!owner_.getSocket()) return;
 
     // Build and send movement packet (expansion-specific format)
+    const uint64_t wireMover = wireMoverOverride_ ? wireMoverOverride_ : owner_.getPlayerGuid(); // 4.1508
     auto packet = owner_.getPacketParsers()
-        ? owner_.getPacketParsers()->buildMovementPacket(opcode, wireInfo, owner_.getPlayerGuid())
-        : MovementPacket::build(opcode, wireInfo, owner_.getPlayerGuid());
+        ? owner_.getPacketParsers()->buildMovementPacket(opcode, wireInfo, wireMover)
+        : MovementPacket::build(opcode, wireInfo, wireMover);
+    if (wireTrailer_ && *wireTrailer_) (*wireTrailer_)(packet); // 4.1508 fields after the movement info
     owner_.getSocket()->send(packet);
+
+    // CMSG_MOVE_CHNG_TRANSPORT: the 3.3.5a client reports stepping from one transport straight onto another
+    // (a ship onto a dock lift, a zeppelin onto its tower lift) with this request, the movement info naming the new
+    // transport; AzerothCore's HandleMovementOpcodes moves the player between the transports' passenger lists on it.
+    // Boarding from the ground and leaving to the ground stay ordinary moves with or without ONTRANSPORT.
+    const uint64_t wireTransport = includeTransportInWire ? movementInfo.transportGuid : 0;
+    if (wireTransport != 0 && lastWireTransportGuid_ != 0 && wireTransport != lastWireTransportGuid_ &&
+        opcode != Opcode::CMSG_MOVE_CHNG_TRANSPORT && !isPreWotlk() &&
+        wireOpcode(Opcode::CMSG_MOVE_CHNG_TRANSPORT) != 0xFFFF) {
+        auto change = owner_.getPacketParsers()
+            ? owner_.getPacketParsers()->buildMovementPacket(Opcode::CMSG_MOVE_CHNG_TRANSPORT, wireInfo, wireMover)
+            : MovementPacket::build(Opcode::CMSG_MOVE_CHNG_TRANSPORT, wireInfo, wireMover);
+        owner_.getSocket()->send(change);
+    }
+    if (!wireMoverOverride_) lastWireTransportGuid_ = wireTransport;
 
     if (opcode == Opcode::MSG_MOVE_HEARTBEAT) {
         lastHeartbeatSendTimeMs_ = movementInfo.time;
@@ -802,6 +871,48 @@ void MovementHandler::sendMovement(Opcode opcode) {
     } else {
         lastNonHeartbeatMoveSendTimeMs_ = movementInfo.time;
     }
+}
+
+// ============================================================
+// movement requests beside the player's own moves
+// ============================================================
+
+void MovementHandler::sendMovementFor(Opcode opcode, uint64_t moverGuid,
+                                      const std::function<void(network::Packet&)>& trailer) {
+    wireMoverOverride_ = moverGuid == owner_.getPlayerGuid() ? 0 : moverGuid;
+    wireTrailer_ = &trailer;
+    wireGateBypass_ = true;
+    sendMovement(opcode);
+    wireMoverOverride_ = 0;
+    wireTrailer_ = nullptr;
+    wireGateBypass_ = false;
+}
+
+void MovementHandler::noteFrameTime(float deltaTime) {
+    // CMSG_MOVE_TIME_SKIPPED: PackedGuid mover + uint32 skipped ms. The 3.3.5a client sends it when its world update
+    // stalled (a load, a minimised window) so the server advances the mover's movement clock by the gap
+    // (HandleMoveTimeSkippedOpcode adds it to m_movementInfo.time and relays MSG_MOVE_TIME_SKIPPED to observers).
+    // Deviation: the stall threshold (one second of frame time) is this client's; the original's is not known.
+    constexpr float kStallSeconds = 1.0f;
+    if (deltaTime < kStallSeconds || isPreWotlk() || !owner_.getSocket()) return;
+    if (owner_.getState() != WorldState::IN_WORLD || wireOpcode(Opcode::CMSG_MOVE_TIME_SKIPPED) == 0xFFFF) return;
+    const uint64_t mover = activeMoverGuid_ ? activeMoverGuid_ : owner_.getPlayerGuid();
+    auto pkt = buildMoveTimeSkipped(mover, static_cast<uint32_t>(std::min(deltaTime, 600.0f) * 1000.0f));
+    owner_.getSocket()->send(pkt);
+}
+
+void MovementHandler::syncPlayerFlying(bool airborne) {
+    // CMSG_MOVE_SET_FLY (HandleMovementOpcodes): with CAN_FLY, the 3.3.5a client raises MOVEMENTFLAG_FLYING once the
+    // character leaves the ground and drops it on landing, and sends this request at each change. Deviation: lift-off
+    // is read from the camera controller's airborne state, not from the client's ascend key.
+    const uint32_t canFly = static_cast<uint32_t>(MovementFlags::CAN_FLY);
+    const uint32_t flying = static_cast<uint32_t>(MovementFlags::FLYING);
+    if (!(movementInfo.flags & canFly) || onTaxiFlight_ || taxiMountActive_) return;
+    const bool isFlying = (movementInfo.flags & flying) != 0;
+    if (airborne == isFlying) return;
+    if (airborne) movementInfo.flags |= flying; else movementInfo.flags &= ~flying;
+    if (!isPreWotlk() && owner_.getSocket() && wireOpcode(Opcode::CMSG_MOVE_SET_FLY) != 0xFFFF)
+        sendMovement(Opcode::CMSG_MOVE_SET_FLY);
 }
 
 // ============================================================
@@ -920,7 +1031,7 @@ void MovementHandler::dismount() {
     }
     uint16_t cancelMountWire = wireOpcode(Opcode::CMSG_CANCEL_MOUNT_AURA);
     if (cancelMountWire != 0xFFFF) {
-        network::Packet pkt(cancelMountWire);
+        network::Packet pkt = request::cancelMountAura();
         owner_.getSocket()->send(pkt);
         LOG_INFO("Sent CMSG_CANCEL_MOUNT_AURA");
     } else if (savedMountAura != 0) {
@@ -974,6 +1085,12 @@ network::Packet MovementHandler::buildForceAck(Opcode ackOpcode, uint32_t counte
         wire.transportY = serverTransport.y;
         wire.transportZ = serverTransport.z;
     }
+    if (isActiveExpansion("wotlk") && !isPreWotlk()) {
+        // AC HandleForceSpeedChangeAck / HandleMoveFlagChangeOpcode / HandleMoveRootAck read this head.
+        network::Packet wotlkAck(wireOpcode(ackOpcode));
+        writeWotlkForceAckHead(wotlkAck, owner_.getPlayerGuid(), counter, wire);
+        return wotlkAck;
+    }
     if (owner_.getPacketParsers()) {
         owner_.getPacketParsers()->writeMovementPayload(ack, wire);
     } else {
@@ -985,17 +1102,25 @@ network::Packet MovementHandler::buildForceAck(Opcode ackOpcode, uint32_t counte
 void MovementHandler::handleForceSpeedChange(network::Packet& packet, const char* name,
                                               Opcode ackOpcode, float* speedStorage) {
     const bool fscTbcLike = isPreWotlk();
-    uint64_t guid = fscTbcLike
-        ? packet.readUInt64() : packet.readPackedGuid();
-    uint32_t counter = packet.readUInt32();
-
-    size_t remaining = packet.getRemainingSize();
-    if (remaining >= 8) {
-        packet.readUInt32();
-    } else if (remaining >= 5) {
-        packet.readUInt8();
+    uint64_t guid = 0;
+    uint32_t counter = 0;
+    float newSpeed = 0.0f;
+    if (isActiveExpansion("wotlk") && !fscTbcLike) {
+        // AC Unit::SendSpeedToController: the uint8 is there for MOVE_RUN only.
+        if (!parseForceSpeedChange(packet, ackOpcode == Opcode::CMSG_FORCE_RUN_SPEED_CHANGE_ACK, guid, counter,
+                                   newSpeed))
+            return;
+    } else {
+        guid = fscTbcLike ? packet.readUInt64() : packet.readPackedGuid();
+        counter = packet.readUInt32();
+        size_t remaining = packet.getRemainingSize();
+        if (remaining >= 8) {
+            packet.readUInt32();
+        } else if (remaining >= 5) {
+            packet.readUInt8();
+        }
+        newSpeed = packet.readFloat();
     }
-    float newSpeed = packet.readFloat();
 
     LOG_INFO("SMSG_FORCE_", name, "_CHANGE: guid=0x", std::hex, guid, std::dec,
              " counter=", counter, " speed=", newSpeed);
@@ -1026,11 +1151,16 @@ void MovementHandler::handleForceRunSpeedChange(network::Packet& packet) {
 
 void MovementHandler::handleForceMoveRootState(network::Packet& packet, bool rooted) {
     const bool rootTbc = isPreWotlk();
-    if (packet.getRemainingSize() < (rootTbc ? 8u : 2u)) return;
-    uint64_t guid = rootTbc
-        ? packet.readUInt64() : packet.readPackedGuid();
-    if (!packet.hasRemaining(4)) return;
-    uint32_t counter = packet.readUInt32();
+    uint64_t guid = 0;
+    uint32_t counter = 0;
+    if (isActiveExpansion("wotlk") && !rootTbc) {
+        if (!parseMoveCounter(packet, guid, counter)) return;  // 4.1890 AC Unit::SetRooted
+    } else {
+        if (packet.getRemainingSize() < (rootTbc ? 8u : 2u)) return;
+        guid = rootTbc ? packet.readUInt64() : packet.readPackedGuid();
+        if (!packet.hasRemaining(4)) return;
+        counter = packet.readUInt32();
+    }
 
     LOG_INFO(rooted ? "SMSG_FORCE_MOVE_ROOT" : "SMSG_FORCE_MOVE_UNROOT",
              ": guid=0x", std::hex, guid, std::dec, " counter=", counter);
@@ -1052,16 +1182,28 @@ void MovementHandler::handleForceMoveRootState(network::Packet& packet, bool roo
 void MovementHandler::handleForceMoveFlagChange(network::Packet& packet, const char* name,
                                                   Opcode ackOpcode, uint32_t flag, bool set) {
     const bool fmfTbcLike = isPreWotlk();
-    if (packet.getRemainingSize() < (fmfTbcLike ? 8u : 2u)) return;
-    uint64_t guid = fmfTbcLike
-        ? packet.readUInt64() : packet.readPackedGuid();
-    if (!packet.hasRemaining(4)) return;
-    uint32_t counter = packet.readUInt32();
+    const bool wotlkLayout = isActiveExpansion("wotlk") && !fmfTbcLike;
+    uint64_t guid = 0;
+    uint32_t counter = 0;
+    if (wotlkLayout) {
+        // AC Unit::SetHover / SetWaterWalking / SetFeatherFall / SetCanFly / SetDisableGravity
+        if (!parseMoveCounter(packet, guid, counter)) return;
+    } else {
+        if (packet.getRemainingSize() < (fmfTbcLike ? 8u : 2u)) return;
+        guid = fmfTbcLike ? packet.readUInt64() : packet.readPackedGuid();
+        if (!packet.hasRemaining(4)) return;
+        counter = packet.readUInt32();
+    }
 
     LOG_INFO("SMSG_FORCE_", name, ": guid=0x", std::hex, guid, std::dec, " counter=", counter);
 
     if (guid != owner_.getPlayerGuid()) return;
 
+    // a fall the slowing flag interrupts: feather fall, levitate or hover landing on a falling character.
+    const bool fallReset = set && (movementInfo.flags & static_cast<uint32_t>(MovementFlags::FALLING)) &&
+        (flag == static_cast<uint32_t>(MovementFlags::FEATHER_FALL) ||
+         flag == static_cast<uint32_t>(MovementFlags::LEVITATING) ||
+         flag == static_cast<uint32_t>(MovementFlags::HOVER));
     if (flag != 0) {
         if (set) {
             movementInfo.flags |= flag;
@@ -1072,7 +1214,20 @@ void MovementHandler::handleForceMoveFlagChange(network::Packet& packet, const c
 
     if (!owner_.getSocket()) return;
     if (wireOpcode(ackOpcode) == 0xFFFF) return;
-    owner_.getSocket()->send(buildForceAck(ackOpcode, counter));
+    {
+        auto ack = buildForceAck(ackOpcode, counter);
+        // AC HandleMoveFlagChangeOpcode reads a uint32 isApplied after the movement info for every flag
+        // ack but the gravity ones; without it the read failed and AC dropped the ack, so the observers' relay
+        // was never sent and the pending flight change never cleared.
+        if (wotlkLayout && wotlkFlagAckHasApplied(ackOpcode)) ack.writeUInt32(set ? 1u : 0u);
+        owner_.getSocket()->send(ack);
+    }
+    // CMSG_MOVE_FALL_RESET: the 3.3.5a client restarts the fall when such a flag lands mid-air and tells the
+    // server so (HandleMovementOpcodes; the fall damage measure starts again from here).
+    if (fallReset && !isPreWotlk() && wireOpcode(Opcode::CMSG_MOVE_FALL_RESET) != 0xFFFF) {
+        movementInfo.fallTime = 0;
+        sendMovementFor(Opcode::CMSG_MOVE_FALL_RESET, 0);
+    }
 }
 
 void MovementHandler::handleMoveSetCollisionHeight(network::Packet& packet) {
@@ -1117,15 +1272,22 @@ void MovementHandler::handleCollisionHeightBroadcast(network::Packet& packet) {
 
 void MovementHandler::handleMoveKnockBack(network::Packet& packet) {
     const bool mkbTbc = isPreWotlk();
-    if (packet.getRemainingSize() < (mkbTbc ? 8u : 2u)) return;
-    uint64_t guid = mkbTbc
-        ? packet.readUInt64() : packet.readPackedGuid();
-    if (!packet.hasRemaining(20)) return;
-    uint32_t counter = packet.readUInt32();
-    float vcos    = packet.readFloat();
-    float vsin    = packet.readFloat();
-    float hspeed  = packet.readFloat();
-    float vspeed  = packet.readFloat();
+    MoveKnockBack kb;
+    if (isActiveExpansion("wotlk") && !mkbTbc) {
+        if (!parseMoveKnockBack(packet, kb)) return;  // 4.1890 AC Unit::KnockbackFrom
+    } else {
+        if (packet.getRemainingSize() < (mkbTbc ? 8u : 2u)) return;
+        kb.guid = mkbTbc ? packet.readUInt64() : packet.readPackedGuid();
+        if (!packet.hasRemaining(20)) return;
+        kb.counter = packet.readUInt32();
+        kb.vcos = packet.readFloat();
+        kb.vsin = packet.readFloat();
+        kb.hSpeed = packet.readFloat();
+        kb.vSpeed = packet.readFloat();
+    }
+    const uint64_t guid = kb.guid;
+    const uint32_t counter = kb.counter;
+    const float vcos = kb.vcos, vsin = kb.vsin, hspeed = kb.hSpeed, vspeed = kb.vSpeed;
 
     LOG_INFO("SMSG_MOVE_KNOCK_BACK: guid=0x", std::hex, guid, std::dec,
              " counter=", counter, " vcos=", vcos, " vsin=", vsin,
@@ -1148,16 +1310,21 @@ void MovementHandler::handleMoveKnockBack(network::Packet& packet) {
 
 void MovementHandler::handleMoveSetSpeed(network::Packet& packet) {
     const bool useFull = isPreWotlk();
-    uint64_t moverGuid = useFull
-        ? packet.readUInt64() : packet.readPackedGuid();
-
-    const size_t remaining = packet.getRemainingSize();
-    if (remaining < 4) return;
-    if (remaining > 4) {
-        packet.setReadPos(packet.getSize() - 4);
+    uint64_t moverGuid = 0;
+    float speed = 0.0f;
+    if (isActiveExpansion("wotlk") && !useFull) {
+        // AC HandleForceSpeedChangeAck relay: WriteMovementInfo then the speed, read field by field.
+        MovementInfo info;
+        if (!parseMovementValueRelay(packet, moverGuid, info, speed)) return;
+    } else {
+        moverGuid = useFull ? packet.readUInt64() : packet.readPackedGuid();
+        const size_t remaining = packet.getRemainingSize();
+        if (remaining < 4) return;
+        if (remaining > 4) {
+            packet.setReadPos(packet.getSize() - 4);
+        }
+        speed = packet.readFloat();
     }
-
-    float speed = packet.readFloat();
     if (!std::isfinite(speed) || speed <= 0.01f || speed > 200.0f) return;
 
     if (moverGuid != owner_.getPlayerGuid()) return;
@@ -1179,6 +1346,31 @@ void MovementHandler::handleOtherPlayerMovement(network::Packet& packet) {
     // never updated from these packets. Live-observed as another player's
     // tracked position staying frozen at wherever they were first spotted,
     // even while they kept walking.
+    // WotLK: the whole relay is read by parseMovementRelay (AC WriteMovementInfo), including the pitch,
+    // fall time, jump and spline elevation fields this used to leave unread, and the knockback / rate relays
+    // read their trailing fields too (movement_packets.hpp).
+    if (isActiveExpansion("wotlk") && !isPreWotlk()) {
+        uint64_t moverGuid = 0;
+        MovementInfo info = {};
+        const uint16_t op = packet.getOpcode();
+        bool ok = false;
+        if (op == wireOpcode(Opcode::MSG_MOVE_KNOCK_BACK)) {
+            KnockBackRelay kb;
+            ok = parseKnockBackRelay(packet, moverGuid, info, kb);
+        } else if (op == wireOpcode(Opcode::MSG_MOVE_SET_TURN_RATE) ||
+                   op == wireOpcode(Opcode::MSG_MOVE_SET_PITCH_RATE)) {
+            float rate = 0.0f;
+            ok = parseMovementValueRelay(packet, moverGuid, info, rate);
+        } else {
+            ok = parseMovementRelay(packet, moverGuid, info);
+        }
+        if (!ok || moverGuid == owner_.getPlayerGuid() || moverGuid == 0) return;
+        const bool onTransport = (info.flags & 0x00000200) != 0;
+        applyOtherPlayerMovement(packet.getOpcode(), moverGuid, info, onTransport, info.transportGuid,
+                                 info.transportX, info.transportY, info.transportZ, info.transportO);
+        return;
+    }
+
     uint64_t moverGuid = packet.readPackedGuid();
     if (moverGuid == owner_.getPlayerGuid() || moverGuid == 0) {
         return;
@@ -1216,6 +1408,13 @@ void MovementHandler::handleOtherPlayerMovement(network::Packet& packet) {
         }
     }
 
+    applyOtherPlayerMovement(packet.getOpcode(), moverGuid, info, onTransport, transportGuid,
+                             tLocalX, tLocalY, tLocalZ, tLocalO);
+}
+
+void MovementHandler::applyOtherPlayerMovement(uint16_t wireOp, uint64_t moverGuid, const MovementInfo& info,
+                                               bool onTransport, uint64_t transportGuid, float tLocalX,
+                                               float tLocalY, float tLocalZ, float tLocalO) {
     auto entity = owner_.getEntityManager().getEntity(moverGuid);
     if (!entity) {
         return;
@@ -1250,7 +1449,6 @@ void MovementHandler::handleOtherPlayerMovement(network::Packet& packet) {
     }
     otherPlayerMoveTimeMs_[moverGuid] = info.time;
 
-    const uint16_t wireOp = packet.getOpcode();
     const bool isStopOpcode =
         (wireOp == wireOpcode(Opcode::MSG_MOVE_STOP)) ||
         (wireOp == wireOpcode(Opcode::MSG_MOVE_STOP_STRAFE)) ||
@@ -1576,6 +1774,10 @@ void MovementHandler::handleMonsterMove(network::Packet& packet) {
         }
     }
 
+    // the spline the server moves the player (or the unit it controls) along: its id is echoed back in
+    // CMSG_MOVE_SPLINE_DONE, as the 3.3.5a client does (AzerothCore reads and skips it).
+    if (data.guid == owner_.getPlayerGuid() || (activeMoverGuid_ && data.guid == activeMoverGuid_))
+        lastServerSplineId_ = data.splineId;
     auto entity = owner_.getEntityManager().getEntity(data.guid);
     if (!entity) {
         return;
@@ -1697,33 +1899,53 @@ void MovementHandler::handleMonsterMove(network::Packet& packet) {
 }
 
 void MovementHandler::handleMonsterMoveTransport(network::Packet& packet) {
-    if (packet.getRemainingSize() < 8 + 1 + 8 + 12) return;
-    uint64_t moverGuid = packet.readUInt64();
-    /*uint8_t unk =*/ packet.readUInt8();
-    uint64_t transportGuid = packet.readUInt64();
+    MonsterMoveTransportData mt;
+    if (isActiveExpansion("wotlk") && !isPreWotlk()) {
+        // AC MoveSplineInit::Launch: packed mover guid, packed transport guid, int8 seat, then the
+        // SMSG_MONSTER_MOVE body. This used to read a uint64 mover, a byte and a uint64 transport, which put
+        // every field after the first guid in the wrong place on a 3.3.5a server.
+        if (!parseMonsterMoveTransport(packet, mt)) return;
+    } else {
+        if (packet.getRemainingSize() < 8 + 1 + 8 + 12) return;
+        mt.move.guid = packet.readUInt64();
+        /*uint8_t unk =*/ packet.readUInt8();
+        mt.transportGuid = packet.readUInt64();
+        mt.move.x = packet.readFloat();
+        mt.move.y = packet.readFloat();
+        mt.move.z = packet.readFloat();
+        if (packet.getReadPos() + 5 > packet.getSize()) {
+            mt.move.moveType = 1;  // position only
+        } else {
+            mt.move.splineId = packet.readUInt32();
+            bool stopped = false;
+            if (!parseMonsterMoveFacing(packet, mt.move, stopped)) return;
+            if (!stopped) {
+                if (packet.getReadPos() + 4 > packet.getSize()) return;
+                mt.move.splineFlags = packet.readUInt32();
+                SplineBlockData spline;
+                if (!parseMonsterMoveSplineBody(packet, spline, mt.move.splineFlags,
+                                                glm::vec3(mt.move.x, mt.move.y, mt.move.z),
+                                                /*useTbcUncompressedMask=*/false, SplineFlagSet::PreWotlk)) {
+                    return;
+                }
+                mt.move.duration = spline.duration;
+                if (spline.hasDest) {
+                    mt.move.hasDest = true;
+                    mt.move.destX = spline.destination.x;
+                    mt.move.destY = spline.destination.y;
+                    mt.move.destZ = spline.destination.z;
+                }
+            }
+        }
+    }
 
-    float localX = packet.readFloat();
-    float localY = packet.readFloat();
-    float localZ = packet.readFloat();
+    const uint64_t moverGuid = mt.move.guid;
+    const uint64_t transportGuid = mt.transportGuid;
+    const float localX = mt.move.x, localY = mt.move.y, localZ = mt.move.z;
+    const uint8_t moveType = mt.move.moveType;
 
     auto entity = owner_.getEntityManager().getEntity(moverGuid);
     if (!entity) return;
-
-    if (packet.getReadPos() + 5 > packet.getSize()) {
-        if (owner_.getTransportManager()) {
-            glm::vec3 localCanonical = owner_.getTransportManager()->serverToTransportLocal(
-                transportGuid, glm::vec3(localX, localY, localZ));
-            owner_.setTransportAttachment(moverGuid, entity->getType(), transportGuid, localCanonical, false, 0.0f);
-            glm::vec3 worldPos = owner_.getTransportManager()->getPlayerWorldPosition(transportGuid, localCanonical);
-            entity->setPosition(worldPos.x, worldPos.y, worldPos.z, entity->getOrientation());
-            if (entity->getType() == ObjectType::UNIT && owner_.creatureMoveCallbackRef())
-                owner_.creatureMoveCallbackRef()(moverGuid, worldPos.x, worldPos.y, worldPos.z, 0);
-        }
-        return;
-    }
-
-    /*uint32_t splineId =*/ packet.readUInt32();
-    uint8_t moveType = packet.readUInt8();
 
     if (moveType == 1) {
         if (owner_.getTransportManager()) {
@@ -1740,41 +1962,24 @@ void MovementHandler::handleMonsterMoveTransport(network::Packet& packet) {
 
     float facingAngle = entity->getOrientation();
     if (moveType == 2) {
-        if (packet.getReadPos() + 12 > packet.getSize()) return;
-        float sx = packet.readFloat(), sy = packet.readFloat(), sz = packet.readFloat();
-        facingAngle = std::atan2(-(sy - localY), sx - localX);
-        (void)sz;
+        facingAngle = std::atan2(-(mt.move.facingSpotY - localY), mt.move.facingSpotX - localX);
     } else if (moveType == 3) {
-        if (packet.getReadPos() + 8 > packet.getSize()) return;
-        uint64_t tgtGuid = packet.readUInt64();
-        if (auto tgt = owner_.getEntityManager().getEntity(tgtGuid)) {
+        if (auto tgt = owner_.getEntityManager().getEntity(mt.move.facingTarget)) {
             float dx = tgt->getX() - entity->getX();
             float dy = tgt->getY() - entity->getY();
             if (std::abs(dx) > 0.01f || std::abs(dy) > 0.01f)
                 facingAngle = std::atan2(-dy, dx);
         }
     } else if (moveType == 4) {
-        if (packet.getReadPos() + 4 > packet.getSize()) return;
-        facingAngle = core::coords::serverToCanonicalYaw(packet.readFloat());
+        facingAngle = core::coords::serverToCanonicalYaw(mt.move.facingAngle);
     }
 
-    if (packet.getReadPos() + 4 > packet.getSize()) return;
-    uint32_t splineFlags = packet.readUInt32();
-
-    // Consolidated spline body parser
-    SplineBlockData spline;
-    if (!parseMonsterMoveSplineBody(packet, spline, splineFlags,
-                                    glm::vec3(localX, localY, localZ),
-                                    /*useTbcUncompressedMask=*/false,
-                                    isPreWotlk() ? SplineFlagSet::PreWotlk
-                                                 : SplineFlagSet::Wotlk)) {
-        return;
-    }
-    uint32_t duration = spline.duration;
-    float destLocalX = spline.hasDest ? spline.destination.x : localX;
-    float destLocalY = spline.hasDest ? spline.destination.y : localY;
-    float destLocalZ = spline.hasDest ? spline.destination.z : localZ;
-    bool hasDest = spline.hasDest;
+    const uint32_t splineFlags = mt.move.splineFlags;
+    const uint32_t duration = mt.move.duration;
+    const bool hasDest = mt.move.hasDest;
+    const float destLocalX = hasDest ? mt.move.destX : localX;
+    const float destLocalY = hasDest ? mt.move.destY : localY;
+    const float destLocalZ = hasDest ? mt.move.destZ : localZ;
 
     const bool usesPreWotlkSplineFlags = isActiveExpansion("classic") ||
                                           isActiveExpansion("turtle") ||
@@ -1990,11 +2195,13 @@ void MovementHandler::handleNewWorld(network::Packet& packet) {
         return;
     }
 
-    uint32_t mapId = packet.readUInt32();
-    float serverX = packet.readFloat();
-    float serverY = packet.readFloat();
-    float serverZ = packet.readFloat();
-    float orientation = packet.readFloat();
+    NewWorldData nw;   // 4.1894 AC Player::TeleportTo: uint32 mapid, x, y, z, o (parseNewWorld)
+    (void)parseNewWorld(packet, nw);
+    uint32_t mapId = nw.mapId;
+    float serverX = nw.x;
+    float serverY = nw.y;
+    float serverZ = nw.z;
+    float orientation = nw.o;
     const bool crossMapTransportTransfer = owner_.isOnTransport() &&
         mapId != owner_.getCurrentMapId();
     if (crossMapTransportTransfer) {
@@ -2121,7 +2328,7 @@ void MovementHandler::handleNewWorld(network::Packet& packet) {
         owner_.areaTriggerCooldownRef() = deeprunTram ? 1.5f : 10.0f;
 
         if (owner_.getSocket()) {
-            network::Packet ack(wireOpcode(Opcode::MSG_MOVE_WORLDPORT_ACK));
+            network::Packet ack = request::moveWorldportAck();  // AC HandleMoveWorldportAckOpcode reads nothing
             owner_.getSocket()->send(ack);
             LOG_INFO("Sent MSG_MOVE_WORLDPORT_ACK (resurrection)");
 
@@ -2191,7 +2398,7 @@ void MovementHandler::handleNewWorld(network::Packet& packet) {
     owner_.resetCastState();
 
     if (owner_.getSocket()) {
-        network::Packet ack(wireOpcode(Opcode::MSG_MOVE_WORLDPORT_ACK));
+        network::Packet ack = request::moveWorldportAck();  // AC HandleMoveWorldportAckOpcode reads nothing
         owner_.getSocket()->send(ack);
         LOG_INFO("Sent MSG_MOVE_WORLDPORT_ACK");
 
@@ -2679,6 +2886,14 @@ void MovementHandler::finishClientTaxiFlight(bool snapToFinalWaypoint) {
     movementInfo.flags = 0;
     movementInfo.flags2 = 0;
     if (owner_.getSocket()) {
+        // CMSG_MOVE_SPLINE_DONE: the 3.3.5a client reports the end of the spline the server moved it along;
+        // AzerothCore's HandleMoveSplineDoneOpcode finishes a multi-node flight (or continues it across maps) on it.
+        // the trailing counter is the id of the last spline the server sent for the player (SMSG_MONSTER_MOVE);
+        // a flight flown entirely on the client path without one still reports 0.
+        if (!isPreWotlk() && wireOpcode(Opcode::CMSG_MOVE_SPLINE_DONE) != 0xFFFF) {
+            const uint32_t splineId = lastServerSplineId_;
+            sendMovementFor(Opcode::CMSG_MOVE_SPLINE_DONE, 0, [splineId](network::Packet& p) { p.writeUInt32(splineId); });
+        }
         sendMovement(Opcode::MSG_MOVE_STOP);
         sendMovement(Opcode::MSG_MOVE_HEARTBEAT);
     }
@@ -3397,8 +3612,7 @@ void MovementHandler::checkAreaTriggers() {
                     // Suppressed above; if suppressFirst inserted the trigger,
                     // it will not fire until the player leaves/re-enters.
                 } else {
-                    network::Packet pkt(wireOpcode(Opcode::CMSG_AREATRIGGER));
-                    pkt.writeUInt32(at.id);
+                    network::Packet pkt = request::areaTrigger(at.id);
                     lastAreaTriggerId_ = at.id;
                     if (const auto* dest = findKnownAreaTriggerDestinationByTrigger(at.id)) {
                         pendingAreaTriggerDestinationValid_ = true;

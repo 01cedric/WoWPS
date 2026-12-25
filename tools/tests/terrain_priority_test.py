@@ -27,7 +27,7 @@ struct TerrainManager {
     std::deque<TileCoord> loadQueue;
     std::mutex queueMutex;std::condition_variable queueCV;
     TileCoord currentTile{1,1};
-    bool enqueueTile(int,int,bool);
+    bool enqueueTile(int,int,bool,bool=false); // the production signature carries repairIncomplete (3.77)
     void commitGround(TileCoord coord,bool objectsOnly=false) {
         struct Pending { bool objectsOnly; } storage{objectsOnly};auto* pending=&storage;
 '''+commit+r'''

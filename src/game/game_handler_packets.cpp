@@ -1,10 +1,17 @@
+#include "game/session_packets.hpp"
+#include "game/client_request_packets.hpp"
+#include "game/notice_packets.hpp"
 #include "ui/framexml_takeover.hpp"
 #include "core/env_flag.hpp"
+#include "game/movement_packets.hpp"
 #include "game/game_handler.hpp"
+#include "game/weather_state.hpp"
+#include "game/wotlk_misc_packets.hpp"
 #include "game/achievement_criteria.hpp"
 #include "game/packed_time.hpp"
 #include "game/protocol_constants.hpp"
 #include "game/game_utils.hpp"
+#include "game/local_instance_content.hpp"
 #include "game/chat_handler.hpp"
 #include "game/movement_handler.hpp"
 #include "game/combat_handler.hpp"
@@ -21,6 +28,7 @@
 #include "game/opcodes.hpp"
 #include "game/update_field_table.hpp"
 #include "game/expansion_profile.hpp"
+#include "game/framexml_notice_events.hpp"
 #include "rendering/renderer.hpp"
 #include "rendering/camera_controller.hpp"
 #include "rendering/post_process_pipeline.hpp"
@@ -30,6 +38,7 @@
 #include "audio/combat_sound_manager.hpp"
 #include "audio/spell_sound_manager.hpp"
 #include "audio/ui_sound_manager.hpp"
+#include "audio/npc_voice_manager.hpp"
 #include "pipeline/dbc_layout.hpp"
 #include "network/world_socket.hpp"
 #include "network/packet.hpp"
@@ -59,6 +68,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include "game/glyph_sockets.hpp"
 #include <openssl/sha.h>
 #include <openssl/hmac.h>
 
@@ -117,6 +127,41 @@ constexpr size_t kMaxQueuedInboundPackets = 4096;
 // "usable" is sent as a present argument or no argument at all rather than as
 // one and zero, because zero is true in Lua: an argument saying the rune is on
 // cooldown would read as one saying it is ready.
+namespace {
+// AC 4e80596 ResponseCodes (SharedDefines.h) the character rename / customize / faction change results carry:
+// RESPONSE_SUCCESS 0, CHAR_CREATE_* 0x2E-0x45 and CHAR_NAME_* 0x57-0x67. Texts follow the GlobalStrings meaning.
+const char* wotlkCharResponseText(uint8_t code) {
+    switch (code) {
+        case 0x01: return "Failed.";
+        case 0x30: return "Error.";
+        case 0x31: return "Failed.";
+        case 0x32: return "That name is unavailable.";
+        case 0x33: return "Creation of that race/class combination is disabled.";
+        case 0x34: return "You cannot have characters of both factions on a PvP realm.";
+        case 0x35: return "This realm has reached its character limit.";
+        case 0x36: return "You already have the maximum number of characters.";
+        case 0x3D: return "You cannot do that while the character is in a guild.";
+        case 0x40: return "You cannot do that while the character is an arena team captain.";
+        case 0x41: return "You must delete the character's mail first.";
+        case 0x44: return "The character has too much gold.";
+        case 0x58: return "Invalid name.";
+        case 0x59: return "Enter a name.";
+        case 0x5A: return "Name too short.";
+        case 0x5B: return "Name too long.";
+        case 0x5C: return "Name contains invalid characters.";
+        case 0x5D: return "Name mixes languages.";
+        case 0x5E: return "Name contains a profanity.";
+        case 0x5F: return "Name is reserved.";
+        case 0x60: return "Invalid apostrophe.";
+        case 0x61: return "Name may contain only one apostrophe.";
+        case 0x62: return "Name may not contain three consecutive identical letters.";
+        case 0x63: return "Invalid space.";
+        case 0x64: return "Name may not contain consecutive spaces.";
+        default: return nullptr;
+    }
+}
+} // namespace
+
 void GameHandler::fireRuneUpdate(uint32_t index) {
     if (index >= playerRunes_.size()) return;
     const std::string oneBased = std::to_string(index + 1);
@@ -164,6 +209,13 @@ void GameHandler::registerCoreOpcodes() {
         } else {
             // Map known CHAR_DELETE_* result codes to user-friendly messages
             switch (result) {
+                // AC 4e80596 ResponseCodes: CHAR_DELETE_FAILED 0x48, _LOCKED_FOR_TRANSFER 0x49, _GUILD_LEADER
+                // 0x4A, _ARENA_CAPTAIN 0x4B (WorldSession::HandleCharDeleteOpcode). The older 0x31/0x32/0x3A cases are
+                // CHAR_CREATE_* codes AC never sends here; kept for other servers.
+                case 0x48: msg = "Delete failed."; break;
+                case 0x49: msg = "Delete failed: character is locked for transfer."; break;
+                case 0x4A: msg = "Delete failed: character is a guild leader. Transfer leadership first."; break;
+                case 0x4B: msg = "Delete failed: character is an arena team captain."; break;
                 case 0x31: msg = "Delete failed: character is a guild leader. Transfer leadership first."; break;
                 case 0x32: msg = "Delete failed: character is in an arena team."; break;
                 case 0x3A: msg = "Delete failed: character has mail. Check mailbox first."; break;
@@ -201,7 +253,15 @@ void GameHandler::registerCoreOpcodes() {
     // -----------------------------------------------------------------------
     // Item push / logout
     // -----------------------------------------------------------------------
-    registerSkipHandler(Opcode::SMSG_ADDON_INFO);
+    // WorldSession::SendAddonsInfo answers the addon list of CMSG_AUTH_SESSION, which this client sends empty on
+    // WotLK (AuthSessionPacket), so only the banned-addon list follows; read whole by parseAddonInfo. Other
+    // expansions list their standard addons and keep skipping it.
+    dispatchTable_[Opcode::SMSG_ADDON_INFO] = [this](network::Packet& packet) {
+        if (!isActiveExpansion("wotlk")) { packet.skipAll(); return; }
+        AddonInfoData info;
+        if (!parseAddonInfo(packet, 0, info)) { LOG_WARNING("SMSG_ADDON_INFO: could not be read whole"); packet.skipAll(); return; }
+        LOG_INFO("SMSG_ADDON_INFO: ", info.banned.size(), " banned addon(s) listed by the realm");
+    };
     registerSkipHandler(Opcode::SMSG_EXPECTED_SPAM_RECORDS);
 
     // -----------------------------------------------------------------------
@@ -209,9 +269,8 @@ void GameHandler::registerCoreOpcodes() {
     // -----------------------------------------------------------------------
     registerHandler(Opcode::SMSG_LOG_XPGAIN, &GameHandler::handleXpGain);
     dispatchTable_[Opcode::SMSG_EXPLORATION_EXPERIENCE] = [this](network::Packet& packet) {
-        if (packet.hasRemaining(8)) {
-            uint32_t areaId   = packet.readUInt32();
-            uint32_t xpGained = packet.readUInt32();
+        // AC Player::SendExplorationExperience: uint32 area, uint32 experience (parseU32PairNotice).
+        if (uint32_t areaId = 0, xpGained = 0; parseU32PairNotice(packet, areaId, xpGained)) {
             if (xpGained > 0) {
                 std::string areaName = getAreaName(areaId);
                 std::string msg;
@@ -239,16 +298,18 @@ void GameHandler::registerCoreOpcodes() {
     //  SMSG_PVP_CREDIT, SMSG_PROCRESIST → moved to CombatHandler)
     // -----------------------------------------------------------------------
     dispatchTable_[Opcode::SMSG_UPDATE_WORLD_STATE] = [this](network::Packet& packet) {
-        if (!packet.hasRemaining(8)) return;
-        uint32_t field = packet.readUInt32();
-        uint32_t value = packet.readUInt32();
+        uint32_t field = 0, value = 0;   // 4.1894 AC WorldPackets::WorldState::UpdateWorldState::Write: VariableID, Value (parseU32PairNotice)
+        if (!parseU32PairNotice(packet, field, value)) return;
+        const bool arenaSeasonChanged = (field == kWorldStateArenaSeasonProgress || field == kWorldStateArenaSeasonId) &&
+                                        getWorldState(field) != std::optional<uint32_t>(value);
         worldStates_[field] = value;
         LOG_DEBUG("SMSG_UPDATE_WORLD_STATE: field=", field, " value=", value);
         fireAddonEvent("UPDATE_WORLD_STATES", {});
+        if (arenaSeasonChanged) fireAddonEvent("ARENA_SEASON_WORLD_STATE", {});
     };
     dispatchTable_[Opcode::SMSG_WORLD_STATE_UI_TIMER_UPDATE] = [this](network::Packet& packet) {
-        if (packet.hasRemaining(4)) {
-            uint32_t serverTime = packet.readUInt32();
+        // AC WorldPackets::Misc::UITime::Write: uint32 Time (parseU32Notice).
+        if (uint32_t serverTime = 0; parseU32Notice(packet, serverTime)) {
             // The world state timer bar counts from this and had nothing to
             // count from - it was read and logged and dropped.
             if (addonEventCallback_)
@@ -261,13 +322,11 @@ void GameHandler::registerCoreOpcodes() {
         // The last two were being read the other way round: harmless while the
         // spell id is 0, but a non-zero one would land its high byte in paused and
         // freeze the bar.
-        if (!packet.hasRemaining(21)) return;
-        uint32_t type  = packet.readUInt32();
-        int32_t  value = static_cast<int32_t>(packet.readUInt32());
-        int32_t  maxV  = static_cast<int32_t>(packet.readUInt32());
-        int32_t  scale = static_cast<int32_t>(packet.readUInt32());
-        uint8_t  paused = packet.readUInt8();
-        /*uint32_t spellId =*/ packet.readUInt32();
+        StartMirrorTimerData mt;   // 4.1894 AC WorldPackets::Misc::StartMirrorTimer::Write
+        if (!parseStartMirrorTimer(packet, mt)) return;
+        const uint32_t type = mt.timer;
+        const int32_t value = mt.value, maxV = mt.maxValue, scale = mt.scale;
+        const uint8_t paused = mt.paused;
         if (type < 3) {
             mirrorTimers_[type].value     = value;
             mirrorTimers_[type].maxValue  = maxV;
@@ -291,8 +350,8 @@ void GameHandler::registerCoreOpcodes() {
         }
     };
     dispatchTable_[Opcode::SMSG_STOP_MIRROR_TIMER] = [this](network::Packet& packet) {
-        if (!packet.hasRemaining(4)) return;
-        uint32_t type = packet.readUInt32();
+        uint32_t type = 0;   // 4.1894 AC WorldPackets::Misc::StopMirrorTimer::Write: Timer
+        if (!parseU32Notice(packet, type)) return;
         if (type < 3) {
             mirrorTimers_[type].active = false;
             mirrorTimers_[type].value  = 0;
@@ -303,9 +362,8 @@ void GameHandler::registerCoreOpcodes() {
         }
     };
     dispatchTable_[Opcode::SMSG_PAUSE_MIRROR_TIMER] = [this](network::Packet& packet) {
-        if (!packet.hasRemaining(5)) return;
-        uint32_t type   = packet.readUInt32();
-        uint8_t  paused = packet.readUInt8();
+        uint32_t type = 0; uint8_t paused = 0;   // 4.1894 AC PauseMirrorTimer::Write (parsePauseMirrorTimer)
+        if (!parsePauseMirrorTimer(packet, type, paused)) return;
         if (type < 3) {
             mirrorTimers_[type].paused = (paused != 0);
             fireAddonEvent("MIRROR_TIMER_PAUSE", {paused ? "1" : "0"});
@@ -325,20 +383,22 @@ void GameHandler::registerCoreOpcodes() {
         if (state == WorldState::IN_WORLD) handleListStabledPets(packet);
     };
     dispatchTable_[Opcode::SMSG_STABLE_RESULT] = [this](network::Packet& packet) {
-        if (!packet.hasRemaining(1)) return;
-        uint8_t result = packet.readUInt8();
+        uint8_t result = 0;   // 4.1894 AC WorldSession::SendStableResult: uint8 res (parseU8Notice)
+        if (!parseU8Notice(packet, result)) return;
         const char* msg = nullptr;
         switch (result) {
-            case 0x01: msg = "Pet stored in stable."; break;
-            case 0x06: msg = "Pet retrieved from stable."; break;
-            case 0x07: msg = "Stable slot purchased."; break;
-            case 0x08: msg = "Stable list updated."; break;
-            case 0x09: msg = "Stable failed: not enough money or other error."; addUIError(msg); break;
+            case 0x01: msg = "Stable failed: not enough money."; addUIError(msg); break;
+            case 0x06: msg = "Stable failed: pet cannot be stabled or retrieved."; addUIError(msg); break;
+            case 0x08: msg = "Pet stored in stable."; break;
+            case 0x09: msg = "Pet retrieved from stable."; break;
+            case 0x0A: msg = "Stable slot purchased."; break;
+            case 0x0C: msg = "Stable failed: you cannot control exotic pets."; addUIError(msg); break;
             default: break;
         }
         if (msg) addSystemChatMessage(msg);
         LOG_INFO("SMSG_STABLE_RESULT: result=", static_cast<int>(result));
-        if (stableWindowOpen_ && stableMasterGuid_ != 0 && socket && result <= 0x08) {
+        const bool succeeded = result == 0x08 || result == 0x09 || result == 0x0A;
+        if (stableWindowOpen_ && stableMasterGuid_ != 0 && socket && succeeded) {
             auto refreshPkt = ListStabledPetsPacket::build(stableMasterGuid_);
             socket->send(refreshPkt);
         }
@@ -350,7 +410,12 @@ void GameHandler::registerCoreOpcodes() {
     dispatchTable_[Opcode::SMSG_TITLE_EARNED] = [this](network::Packet& packet) {
         if (!packet.hasRemaining(8)) return;
         uint32_t titleBit = packet.readUInt32();
-        uint32_t isLost   = packet.readUInt32();
+        // 4.1644: AC Player::SetTitle writes `lost ? 0 : 1` - the word is
+        // "earned", 1 for a new title. Read as "lost" every earned title was
+        // announced as removed and dropped from the known set. Pre-WotLK keeps
+        // the old reading.
+        const uint32_t word = packet.readUInt32();
+        uint32_t isLost   = isPreWotlk() ? word : (word == 0 ? 1u : 0u);
         loadTitleNameCache();
         std::string titleStr;
         auto tit = titleNameCache_.find(titleBit);
@@ -379,10 +444,18 @@ void GameHandler::registerCoreOpcodes() {
         // rebuild, and this is what tells it. Without it a title earned mid
         // session did not appear in the list until the sheet was reopened.
         fireAddonEvent("KNOWN_TITLES_UPDATE", {});
-        addSystemChatMessage(msg);
+        // the original client says it through ChatFrame's NEW_TITLE_EARNED / OLD_TITLE_LOST rather than a system
+        // line; the line stays for a title without a name and for a client with no interface listening.
+        if (addonEventCallback_ && !titleStr.empty()) {
+            const auto e = titleChangeEvent(isLost != 0, titleStr);
+            fireAddonEvent(e.name, e.args);
+        } else addSystemChatMessage(msg);
         LOG_INFO("SMSG_TITLE_EARNED: bit=", titleBit, " lost=", isLost, " title='", titleStr, "'");
     };
     dispatchTable_[Opcode::SMSG_LEARNED_DANCE_MOVES] = [](network::Packet& packet) {
+        // AC WorldSession::HandlePlayerLoginFromDB writes uint32 0, uint32 0 (parseU32PairNotice).
+        uint32_t a = 0, b = 0;
+        (void)parseU32PairNotice(packet, a, b);
         LOG_DEBUG("SMSG_LEARNED_DANCE_MOVES: ignored (size=", packet.getSize(), ")");
     };
     dispatchTable_[Opcode::SMSG_CHAR_RENAME] = [this](network::Packet& packet) {
@@ -402,15 +475,23 @@ void GameHandler::registerCoreOpcodes() {
             }
             if (result == 0) {
                 addSystemChatMessage("Character name changed to: " + newName);
+                // at the character screen (CMSG_CHAR_RENAME): the list is asked again, which clears the flag.
+                if (charRenameCallback_) charRenameCallback_(true, "Character name changed to " + newName + ".");
+                if (state == WorldState::CHAR_LIST_RECEIVED) requestCharacterList();
             } else {
-                static const char* kRenameErrors[] = {
-                    nullptr, "Name already in use.", "Name too short.", "Name too long.",
-                    "Name contains invalid characters.", "Name contains a profanity.",
-                    "Name is reserved.", "Character name does not meet requirements.",
-                };
-                const char* errMsg = (result < 8) ? kRenameErrors[result] : nullptr;
+                // the result is an AC ResponseCodes value (CHAR_NAME_* / CHAR_CREATE_*), not a 0..7 index.
+                const char* errMsg = isActiveExpansion("wotlk") ? wotlkCharResponseText(result) : nullptr;
+                if (!isActiveExpansion("wotlk")) {
+                    static const char* kRenameErrors[] = {
+                        nullptr, "Name already in use.", "Name too short.", "Name too long.",
+                        "Name contains invalid characters.", "Name contains a profanity.",
+                        "Name is reserved.", "Character name does not meet requirements.",
+                    };
+                    errMsg = (result < 8) ? kRenameErrors[result] : nullptr;
+                }
                 std::string renameErr = errMsg ? std::string("Rename failed: ") + errMsg : "Character rename failed.";
                 addUIError(renameErr); addSystemChatMessage(renameErr);
+                if (charRenameCallback_) charRenameCallback_(false, renameErr);
             }
             LOG_INFO("SMSG_CHAR_RENAME: result=", static_cast<int>(result),
                      " newName=", newName);
@@ -421,6 +502,16 @@ void GameHandler::registerCoreOpcodes() {
     // Bind / heartstone / phase / barber / corpse
     // -----------------------------------------------------------------------
     dispatchTable_[Opcode::SMSG_PLAYERBOUND] = [this](network::Packet& packet) {
+        // 4.1644: AC Spell::EffectBind writes the caster guid and the area id
+        // only (12 bytes), right after SMSG_BINDPOINTUPDATE has carried the
+        // map, area and position. The 16-byte layout below read a map id that
+        // is not there. The update handler above already stores the bind and
+        // announces a changed home, so the WotLK path only consumes this.
+        if (!isPreWotlk()) {
+            if (packet.hasRemaining(12)) { packet.readUInt64(); packet.readUInt32(); }
+            packet.skipAll();
+            return;
+        }
         if (!packet.hasRemaining(16)) return;
         /*uint64_t binderGuid =*/ packet.readUInt64();
         uint32_t mapId  = packet.readUInt32();
@@ -441,16 +532,22 @@ void GameHandler::registerCoreOpcodes() {
     // draws the gossip window now and follows the real flow: the server asks,
     // a popup accepts, and the reply goes back.
     dispatchTable_[Opcode::SMSG_BINDER_CONFIRM] = [this](network::Packet& packet) {
-        binderGuid_ = packet.hasRemaining(8) ? packet.readUInt64() : 0;
+        // AC Player::SetBindPoint: data << guid (parseGuidNotice).
+        if (!parseGuidNotice(packet, binderGuid_)) binderGuid_ = 0;
         // Who is asking. StaticPopup_Show("CONFIRM_BINDER", arg1) puts the name
         // into "Do you want to make <name> your new home?" - without it the
         // question had a hole where the innkeeper should be.
         fireAddonEvent("CONFIRM_BINDER", {lookupName(binderGuid_)});
     };
-    // WotLK phase-mask packet is known (uint32), but phase-aware terrain and
-    // visibility are not implemented here. Server object creates/destroys still
-    // apply normally; consuming this packet is not full phasing support.
-    registerSkipHandler(Opcode::SMSG_SET_PHASE_SHIFT);
+    // WotLK phase mask (WorldSession::SendSetPhaseShift: uint32). The server
+    // already filters what it creates and destroys by phase, so the client
+    // keeps the mask (getServerPhaseMask) rather than re-filtering objects.
+    // 4.1498: read and kept instead of skipped.
+    dispatchTable_[Opcode::SMSG_SET_PHASE_SHIFT] = [this](network::Packet& packet) {
+        // AC WorldSession::SendSetPhaseShift: uint32 PhaseShift (parseU32Notice).
+        if (uint32_t phase = 0; parseU32Notice(packet, phase)) serverPhaseMask_ = phase;
+        packet.skipAll();
+    };
     dispatchTable_[Opcode::SMSG_TOGGLE_XP_GAIN] = [this](network::Packet& packet) {
         if (!packet.hasRemaining(1)) return;
         uint8_t enabled = packet.readUInt8();
@@ -480,15 +577,18 @@ void GameHandler::registerCoreOpcodes() {
             }
         }
     };
+    // AC-layout: SMSG_CORPSE_NOT_IN_INSTANCE - AzerothCore 4e80596 MapMgr::PlayerCannotEnter writes
+    // `WorldPacket data(SMSG_CORPSE_NOT_IN_INSTANCE, 0)`, no body; nothing is read.
     dispatchTable_[Opcode::SMSG_CORPSE_NOT_IN_INSTANCE] = [this](network::Packet& /*packet*/) {
         addUIError("Your corpse is outside this instance.");
         addSystemChatMessage("Your corpse is outside this instance. Release spirit to retrieve it.");
     };
     dispatchTable_[Opcode::SMSG_CROSSED_INEBRIATION_THRESHOLD] = [this](network::Packet& packet) {
-        if (packet.hasRemaining(16)) {
-            uint64_t guid      = packet.readUInt64();
-            uint32_t threshold = packet.readUInt32();
-            uint32_t itemId    = packet.readUInt32();
+        // AC WorldPackets::Misc::CrossedInebriationThreshold::Write (parseCrossedInebriation).
+        if (InebriationData ci; parseCrossedInebriation(packet, ci)) {
+            const uint64_t guid = ci.guid;
+            const uint32_t threshold = ci.threshold;
+            const uint32_t itemId = ci.itemId;
             if (guid == playerGuid) {
                 const float amount = static_cast<float>(std::min(threshold, 3u)) / 3.0f;
                 if (threshold == 1) addSystemChatMessage("You feel tipsy.");
@@ -525,14 +625,26 @@ void GameHandler::registerCoreOpcodes() {
     for (auto op : {
         Opcode::SMSG_FLIGHT_SPLINE_SYNC, Opcode::SMSG_FORCE_DISPLAY_UPDATE,
         Opcode::SMSG_FORCE_SEND_QUEUED_PACKETS, Opcode::SMSG_FORCE_SET_VEHICLE_REC_ID,
-        Opcode::SMSG_CORPSE_MAP_POSITION_QUERY_RESPONSE, Opcode::SMSG_DAMAGE_CALC_LOG,
-        Opcode::SMSG_DYNAMIC_DROP_ROLL_RESULT, Opcode::SMSG_DESTRUCTIBLE_BUILDING_DAMAGE,
+        Opcode::SMSG_DAMAGE_CALC_LOG, // 4.1490 SMSG_CORPSE_MAP_POSITION_QUERY_RESPONSE: registerExternalSyncHandlers
+        Opcode::SMSG_DYNAMIC_DROP_ROLL_RESULT,
     }) { registerSkipHandler(op); }
+    // GameObject::ModifyHealth: packed building, packed attacker or healer, packed owning player, uint32 change
+    // (negative heals: SPELL_BUILDING_HEAL, else SPELL_BUILDING_DAMAGE), uint32 spell. Shown as the hit's combat text on
+    // the building (siege vehicles in Wintergrasp and Strand of the Ancients). It was skipped before.
+    dispatchTable_[Opcode::SMSG_DESTRUCTIBLE_BUILDING_DAMAGE] = [this](network::Packet& packet) {
+        DestructibleDamageData d;   // 4.1894 notice_packets.cpp (AC GameObject::ModifyHealth)
+        if (!parseDestructibleBuildingDamage(packet, d)) { packet.skipAll(); return; }
+        const uint64_t building = d.building, attacker = d.attacker, owner = d.owner;
+        const int32_t change = d.change;
+        const uint32_t spellId = d.spellId;
+        addCombatText(change < 0 ? CombatTextEntry::HEAL : CombatTextEntry::SPELL_DAMAGE, change < 0 ? -change : change,
+                      spellId, owner == playerGuid, 0, attacker, building);
+    };
 
     // Game object despawn animation - reset state to closed before actual despawn
     dispatchTable_[Opcode::SMSG_GAMEOBJECT_DESPAWN_ANIM] = [this](network::Packet& packet) {
-        if (!packet.hasRemaining(8)) return;
-        uint64_t guid = packet.readUInt64();
+        uint64_t guid = 0;   // 4.1894 AC WorldObject::SendObjectDeSpawnAnim: data << guid (parseGuidNotice)
+        if (!parseGuidNotice(packet, guid)) return;
         // Trigger a CLOSE animation / freeze before the object is removed
         if (gameObjectStateCallback_) gameObjectStateCallback_(guid, 0);
     };
@@ -549,6 +661,7 @@ void GameHandler::registerCoreOpcodes() {
         corpseZ_ = movementInfo.z;
         corpseMapId_ = currentMapId_;
         corpsePositionValid_ = true;
+        corpseInInstance_ = false;
         if (ghostStateCallback_) ghostStateCallback_(false);
         fireAddonEvent("PLAYER_DEAD", {});
         addSystemChatMessage("You have been killed.");
@@ -557,8 +670,7 @@ void GameHandler::registerCoreOpcodes() {
     };
     // SMSG_DEFENSE_MESSAGE - moved to ChatHandler::registerOpcodes
     dispatchTable_[Opcode::SMSG_CORPSE_RECLAIM_DELAY] = [this](network::Packet& packet) {
-        if (packet.hasRemaining(4)) {
-            uint32_t delayMs = packet.readUInt32();
+        if (uint32_t delayMs = 0; parseUInt32Notice(packet, delayMs)) {   // 4.1892 Player::SendCorpseReclaimDelay
             auto nowMs = static_cast<uint64_t>(
                 std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now().time_since_epoch()).count());
@@ -567,9 +679,10 @@ void GameHandler::registerCoreOpcodes() {
         }
     };
     dispatchTable_[Opcode::SMSG_DEATH_RELEASE_LOC] = [this](network::Packet& packet) {
-        if (packet.hasRemaining(16)) {
-            uint32_t relMapId = packet.readUInt32();
-            float relX = packet.readFloat(), relY = packet.readFloat(), relZ = packet.readFloat();
+        // AC Player::ResurrectPlayer: uint32 map (-1 clears), float x, y, z (parseDeathReleaseLoc).
+        if (DeathReleaseLocData dr; parseDeathReleaseLoc(packet, dr)) {
+            uint32_t relMapId = dr.mapId;
+            float relX = dr.x, relY = dr.y, relZ = dr.z;
             // Read and logged and nothing else, until now: this is where the
             // server says the nearest spirit healer is, and a ghost with no
             // marker for it has to go looking.
@@ -589,6 +702,8 @@ void GameHandler::registerCoreOpcodes() {
             }
         }
     };
+    // AC-layout: SMSG_ENABLE_BARBER_SHOP - AzerothCore 4e80596 GameObject::Use (barber chair) writes
+    // `WorldPacket data(SMSG_ENABLE_BARBER_SHOP, 0)`, no body; nothing is read.
     dispatchTable_[Opcode::SMSG_ENABLE_BARBER_SHOP] = [this](network::Packet& /*packet*/) {
         LOG_INFO("SMSG_ENABLE_BARBER_SHOP: barber shop available");
         barberShopOpen_ = true;
@@ -627,6 +742,15 @@ void GameHandler::registerCoreOpcodes() {
         corpseZ_ = cz;
         corpseMapId_ = travelMapId;
         corpsePositionValid_ = true;
+        corpseInInstance_ = corpseMapId != travelMapId;   // 4.1935 the point is the corpse's dungeon entrance
+        // a corpse inside a dungeon: the position on the dungeon's own map is a separate question,
+        // CMSG_CORPSE_MAP_POSITION_QUERY (uint32; AC QueryPackets.cpp CorpseMapPositionQuery::Read reads it as `unk`),
+        // which WorldSession::HandleCorpseMapPositionQuery answers with four floats - all 0 in AzerothCore 4e80596,
+        // which the SMSG_CORPSE_MAP_POSITION_QUERY_RESPONSE handler reads as "not known". External realm only.
+        if (corpseInInstance_ && socket && !localExploration_ && wireOpcode(Opcode::CMSG_CORPSE_MAP_POSITION_QUERY) != 0xFFFF) {
+            network::Packet q = request::corpseMapPositionQuery(corpseMapId);
+            socket->send(q);
+        }
         LOG_INFO("MSG_CORPSE_QUERY: walk to (", cx, ",", cy, ",", cz,
                  ") on map ", travelMapId,
                  corpseMapId != travelMapId
@@ -637,12 +761,16 @@ void GameHandler::registerCoreOpcodes() {
         addUIError("Your Feign Death was resisted.");
         addSystemChatMessage("Your Feign Death attempt was resisted.");
     };
-    dispatchTable_[Opcode::SMSG_CHANNEL_MEMBER_COUNT] = [](network::Packet& packet) {
-        std::string chanName = packet.readString();
-        if (packet.hasRemaining(5)) {
-            /*uint8_t flags =*/ packet.readUInt8();
-            uint32_t count = packet.readUInt32();
+    dispatchTable_[Opcode::SMSG_CHANNEL_MEMBER_COUNT] = [this](network::Packet& packet) {
+        // AC WorldSession::HandleGetChannelMemberCount: name, uint8 flags, uint32 count (parseChannelMemberCount).
+        std::string chanName; uint8_t flags = 0; uint32_t count = 0;
+        if (parseChannelMemberCount(packet, chanName, flags, count)) {
             LOG_DEBUG("SMSG_CHANNEL_MEMBER_COUNT: channel=", chanName, " members=", count);
+            // CHANNEL_COUNT_UPDATE(displayIndex, count): ChannelFrame.lua's ChannelList_CountUpdate finds the row
+            // as ChannelButton<index>, as the roster path does (ChatHandler::handleChannelList).
+            const int displayIndex = getChannelIndex(chanName);
+            if (displayIndex > 0)
+                fireAddonEvent("CHANNEL_COUNT_UPDATE", {std::to_string(displayIndex), std::to_string(count)});
         }
     };
     for (auto op : { Opcode::SMSG_GAMETIME_SET, Opcode::SMSG_GAMETIME_UPDATE }) {
@@ -675,6 +803,7 @@ void GameHandler::registerCoreOpcodes() {
     dispatchTable_[Opcode::SMSG_GAMETIMEBIAS_SET] = [](network::Packet& packet) {
         packet.skipAll();
     };
+    // reviewed: AC AchievementMgr::Reset writes uint32 achievement id.
     dispatchTable_[Opcode::SMSG_ACHIEVEMENT_DELETED] = [this](network::Packet& packet) {
         if (packet.hasRemaining(4)) {
             uint32_t achId = packet.readUInt32();
@@ -683,6 +812,7 @@ void GameHandler::registerCoreOpcodes() {
         }
         packet.skipAll();
     };
+    // reviewed: AC AchievementMgr::RemoveCriteriaProgress writes uint32 criteria id.
     dispatchTable_[Opcode::SMSG_CRITERIA_DELETED] = [this](network::Packet& packet) {
         if (packet.hasRemaining(4)) {
             uint32_t critId = packet.readUInt32();
@@ -702,8 +832,8 @@ void GameHandler::registerCoreOpcodes() {
         }
     };
     dispatchTable_[Opcode::SMSG_CLEAR_TARGET] = [this](network::Packet& packet) {
-        if (packet.hasRemaining(8)) {
-            uint64_t cGuid = packet.readUInt64();
+        // AC Spell::EffectForceDeselect writes the caster's full guid (notice_packets.cpp).
+        if (uint64_t cGuid = 0; parseClearTarget(packet, cGuid)) {
             if (cGuid == 0 || cGuid == targetGuid) targetGuid = 0;
         }
     };
@@ -916,16 +1046,14 @@ void GameHandler::registerCoreOpcodes() {
         // two hundred and fifty-five - and the dialog was raised offering a
         // resurrection from that. Everything after it was out of step too, so
         // the sickness flag was never read at all.
-        if (!packet.hasRemaining(12)) { packet.skipAll(); return; }
-        const uint64_t casterGuid = packet.readUInt64();
-        /*uint32_t nameLength =*/ packet.readUInt32();
-        std::string casterName = packet.readString();
-        if (packet.hasRemaining(1)) packet.readUInt8();   // the second terminator
-        const bool sickness = packet.hasRemaining(1) && packet.readUInt8() != 0;
+        ResurrectRequestData rr;   // 4.1894 parseResurrectRequest (notice_packets.cpp)
+        if (!parseResurrectRequest(packet, rr)) { packet.skipAll(); return; }
+        const uint64_t casterGuid = rr.caster;
+        std::string casterName = rr.name;
+        const bool sickness = rr.sickness;
         // The trailing word is present only when the spell waives the reclaim
         // delay, so having one means there is no timer to wait out.
-        const bool hasTimer = !packet.hasRemaining(4);
-        packet.skipAll();
+        const bool hasTimer = !rr.noTimer;
 
         if (!casterGuid) return;
         resurrectCasterGuid_ = casterGuid;
@@ -944,9 +1072,7 @@ void GameHandler::registerCoreOpcodes() {
         if (!packet.hasRemaining(4)) return;
         uint32_t counter = packet.readUInt32();
         if (socket) {
-            network::Packet resp(wireOpcode(Opcode::CMSG_TIME_SYNC_RESP));
-            resp.writeUInt32(counter);
-            resp.writeUInt32(nextMovementTimestampMs());
+            auto resp = buildTimeSyncResp(counter, nextMovementTimestampMs());  // 4.1890 AC HandleTimeSyncResp
             socket->send(resp);
         }
     };
@@ -955,10 +1081,13 @@ void GameHandler::registerCoreOpcodes() {
 
     // Minimap ping
     dispatchTable_[Opcode::MSG_MINIMAP_PING] = [this](network::Packet& packet) {
-        const bool mmTbcLike = isPreWotlk();
-        if (!packet.hasRemaining(mmTbcLike ? 8u : 1u) ) return;
-        uint64_t senderGuid = mmTbcLike
-            ? packet.readUInt64() : packet.readPackedGuid();
+        // 4.1644: AC writes the sender as a full uint64 on WotLK too
+        // (WorldPackets::Misc::MinimapPing::Write `<< SourceGuid`, and the
+        // sentry totem ping `<< GetGUID()`), not a packed guid. The packed read
+        // took the guid's low byte as a mask, so the ping landed at garbage
+        // coordinates and was attributed to a non-existent sender.
+        if (!packet.hasRemaining(8)) return;
+        uint64_t senderGuid = packet.readUInt64();
         if (!packet.hasRemaining(8)) return;
         float pingX = packet.readFloat();
         float pingY = packet.readFloat();
@@ -987,30 +1116,12 @@ void GameHandler::registerCoreOpcodes() {
                                         std::to_string(ping.wowX)});
     };
     dispatchTable_[Opcode::SMSG_ZONE_UNDER_ATTACK] = [this](network::Packet& packet) {
-        if (packet.hasRemaining(4)) {
-            uint32_t areaId = packet.readUInt32();
-            std::string areaName = getAreaName(areaId);
-            // The zone name goes with it: the interface writes its own warning
-            // from arg1 rather than reusing the chat line.
-            if (addonEventCallback_) addonEventCallback_("ZONE_UNDER_ATTACK", {areaName});
-            // ...which is why this client only writes the line when nothing
-            // else will. chatframe.lua's own ZONE_UNDER_ATTACK branch calls
-            // AddMessage with ZONE_UNDER_ATTACK formatted from arg1, so with
-            // the interface in charge the player read every attack twice in
-            // chat and a third time on the error line - which the real client
-            // never puts it on at all. Booty Bay under sustained attack filled
-            // the window.
-            if (!ui::frameXmlOwns(ui::UiElement::Chat)) {
-                const std::string msg = areaName.empty()
-                    ? std::string("A zone is under attack!")
-                    : (areaName + " is under attack!");
-                addUIError(msg);
-                addSystemChatMessage(msg);
-            }
-        }
+        // AC Creature::SendZoneUnderAttackMessage: uint32 area (notice_packets.cpp).
+        if (uint32_t area = 0; parseZoneUnderAttack(packet, area)) presentZoneUnderAttack(area);
     };
 
     // Spirit healer time / durability
+    // reviewed: AC BattlegroundMgr::SendAreaSpiritHealerQueryOpcode writes ObjectGuid healer, uint32 time.
     dispatchTable_[Opcode::SMSG_AREA_SPIRIT_HEALER_TIME] = [this](network::Packet& packet) {
         if (!packet.hasRemaining(12)) { packet.skipAll(); return; }
         const uint64_t guid = packet.readUInt64();
@@ -1038,22 +1149,27 @@ void GameHandler::registerCoreOpcodes() {
                 "You have lost %u%% of your gear's durability due to death.", pct);
             addUIError(buf);
             addSystemChatMessage(buf);
+        } else if (!isPreWotlk()) {
+            // 4.1644: AC's WorldPackets::Misc::DurabilityDamageDeath is empty
+            // (the loss is the realm's DurabilityLoss.OnDeath setting, not on
+            // the wire), so the uint32 read never ran and the death went
+            // unannounced.
+            const char* msg = "Your equipment has lost durability due to death.";
+            addUIError(msg);
+            addSystemChatMessage(msg);
         }
     };
 
     // (SMSG_INITIALIZE_FACTIONS, SMSG_SET_FACTION_STANDING,
     //  SMSG_SET_FACTION_ATWAR, SMSG_SET_FACTION_VISIBLE → moved to SocialHandler)
-    dispatchTable_[Opcode::SMSG_FEATURE_SYSTEM_STATUS] = [](network::Packet& packet) {
-        packet.skipAll();
-    };
+    // (SMSG_FEATURE_SYSTEM_STATUS → registerExternalSyncHandlers, 4.1490)
 
     // (SMSG_SET_FLAT_SPELL_MODIFIER, SMSG_SET_PCT_SPELL_MODIFIER, SMSG_SPELL_DELAYED → moved to SpellHandler)
 
     // Proficiency
     dispatchTable_[Opcode::SMSG_SET_PROFICIENCY] = [this](network::Packet& packet) {
-        if (!packet.hasRemaining(5)) return;
-        uint8_t  itemClass = packet.readUInt8();
-        uint32_t mask      = packet.readUInt32();
+        uint8_t itemClass = 0; uint32_t mask = 0;   // 4.1894 AC Player::SendProficiency (parseU8U32Notice)
+        if (!parseU8U32Notice(packet, itemClass, mask)) return;
         if (itemClass == 2) weaponProficiency_ = mask;
         else if (itemClass == 4) armorProficiency_ = mask;
     };
@@ -1065,8 +1181,8 @@ void GameHandler::registerCoreOpcodes() {
 
     // Play sound
     dispatchTable_[Opcode::SMSG_PLAY_SOUND] = [this](network::Packet& packet) {
-        if (packet.hasRemaining(4)) {
-            uint32_t soundId = packet.readUInt32();
+        // AC WorldPackets::Misc::Playsound::Write: SoundKitID (parseU32Notice).
+        if (uint32_t soundId = 0; parseU32Notice(packet, soundId)) {
             if (playSoundCallback_) playSoundCallback_(soundId);
         }
     };
@@ -1075,21 +1191,30 @@ void GameHandler::registerCoreOpcodes() {
     // SMSG_CHAT_SERVER_MESSAGE - moved to ChatHandler::registerOpcodes
     // SMSG_AREA_TRIGGER_MESSAGE - moved to ChatHandler::registerOpcodes
     dispatchTable_[Opcode::SMSG_TRIGGER_CINEMATIC] = [this](network::Packet& packet) {
+        // AC Player::SendCinematicStart: uint32 CinematicSequenceId, read now (it was skipped).
+        uint32_t sequenceId = 0;
+        (void)parseU32Notice(packet, sequenceId);
         packet.skipAll();
-        network::Packet ack(wireOpcode(Opcode::CMSG_NEXT_CINEMATIC_CAMERA));
+        fireAddonEvent("CINEMATIC_START", {});   // 4.1909 CinematicFrame.lua: the frame that covers the screen
+        network::Packet ack = request::nextCinematicCamera();
         socket->send(ack);
+        // the cinematic's end. HandleNextCinematicCamera begins the server's CinematicMgr camera (the player's
+        // sight bound to the cinematic's waypoint path) and only CMSG_COMPLETE_CINEMATIC (no payload;
+        // HandleCompleteCinematic -> CinematicMgr::EndCinematic) ends it. Deviation: this client does not play the
+        // movie, so the end follows the start at once instead of after the movie's length.
+        network::Packet done = request::completeCinematic();
+        socket->send(done);
+        fireAddonEvent("CINEMATIC_STOP", {});
     };
 
     // ---- Batch 5: Teleport, taxi, BG, LFG, arena, movement relay, mail, bank, auction, quests ----
 
     // Teleport
     dispatchTable_[Opcode::SMSG_TRANSFER_PENDING] = [](network::Packet& packet) {
-        uint32_t pendingMapId = packet.readUInt32();
-        if (packet.hasRemaining(8)) {
-            packet.readUInt32(); // transportEntry
-            packet.readUInt32(); // transportMapId
-        }
-        (void)pendingMapId;
+        // Player::TeleportTo, read by parseTransferPending (the transport pair only when riding one).
+        TransferPendingData d;
+        if (!parseTransferPending(packet, d)) { packet.skipAll(); return; }
+        LOG_DEBUG("SMSG_TRANSFER_PENDING: map=", d.mapId, d.onTransport ? " on transport " : "", d.transportEntry);
     };
     dispatchTable_[Opcode::SMSG_TRANSFER_ABORTED] = [this](network::Packet& packet) {
         // uint32 mapId + uint8 reason, and a further uint8 for exactly three of
@@ -1103,9 +1228,10 @@ void GameHandler::registerCoreOpcodes() {
         // includes the one a map refusing entry outright sends.
         //
         // So a refusal always said something, and what it said was not why.
-        if (!packet.hasRemaining(4)) { packet.skipAll(); return; }
-        /*uint32_t mapId =*/ packet.readUInt32();
-        const uint8_t reason = packet.hasRemaining(1) ? packet.readUInt8() : 0;
+        // read whole by parseTransferAborted (Player::SendTransferAborted).
+        TransferAbortedData d;
+        if (!parseTransferAborted(packet, d)) { packet.skipAll(); return; }
+        const uint8_t reason = d.reason;
         const char* abortMsg = nullptr;
         switch (reason) {
             case 0x01: abortMsg = "Transfer aborted: an error occurred."; break;
@@ -1134,8 +1260,8 @@ void GameHandler::registerCoreOpcodes() {
 
     // Taxi
     dispatchTable_[Opcode::SMSG_STANDSTATE_UPDATE] = [this](network::Packet& packet) {
-        if (packet.hasRemaining(1)) {
-            const uint8_t newStandState = packet.readUInt8();
+        // Unit::SetStandState: uint8 state (parseU8Notice).
+        if (uint8_t newStandState = 0; parseU8Notice(packet, newStandState)) {
             if (newStandState == standState_) {
                 return;
             }
@@ -1149,6 +1275,8 @@ void GameHandler::registerCoreOpcodes() {
     };
     dispatchTable_[Opcode::SMSG_NEW_TAXI_PATH] = [this](network::Packet& /*packet*/) {
         addSystemChatMessage("New flight path discovered!");
+        // the original client's UISoundLookups NEWTAXIPATH (igNewTaxiNodeDiscovered).
+        withSoundManager(&audio::AudioCoordinator::getUiSoundManager, [](auto* sfx) { sfx->playNewTaxiPath(); });
     };
 
     // (MSG_TALENT_WIPE_CONFIRM → registered by SpellHandler, which owns the
@@ -1195,9 +1323,9 @@ void GameHandler::registerCoreOpcodes() {
 
     // Item refund / socket gems / item time
     dispatchTable_[Opcode::SMSG_ITEM_REFUND_RESULT] = [this](network::Packet& packet) {
-        if (packet.hasRemaining(12)) {
-            packet.readUInt64(); // itemGuid
-            uint32_t result = packet.readUInt32();
+        // parseItemRefundResult (session_packets.cpp) reads the refunded costs after a success too.
+        if (ItemRefundData r; parseItemRefundResult(packet, r)) {
+            const uint32_t result = r.result;
             addSystemChatMessage(result == 0 ? "Item returned. Refund processed."
                                              : "Could not return item for refund.");
         }
@@ -1209,16 +1337,16 @@ void GameHandler::registerCoreOpcodes() {
         // success. This read a uint32 at offset zero and called it the result,
         // which is the low half of the item's guid: never zero, so socketing a
         // gem always reported that it had failed.
-        if (!packet.hasRemaining(8)) return;
-        const uint64_t itemGuid = packet.readUInt64();
+        SocketGemsResultData sg;   // 4.1894 parseSocketGemsResult reads the four enchant ids too
+        if (!parseSocketGemsResult(packet, sg)) return;
+        const uint64_t itemGuid = sg.itemGuid;
         addSystemChatMessage("Gems socketed successfully.");
         LOG_DEBUG("SMSG_SOCKET_GEMS_RESULT: itemGuid=0x", std::hex, itemGuid, std::dec);
     };
     dispatchTable_[Opcode::SMSG_ITEM_TIME_UPDATE] = [](network::Packet& packet) {
-        if (packet.hasRemaining(12)) {
-            packet.readUInt64(); // itemGuid
-            packet.readUInt32(); // durationMs
-        }
+        // AC Item::SendTimeUpdate: GetGUID, uint32 duration (parseGuidU32Notice).
+        uint64_t itemGuid = 0; uint32_t duration = 0;
+        (void)parseGuidU32Notice(packet, itemGuid, duration);
     };
 
     // ---- Batch 6: Spell miss / env damage / control / spell failure ----
@@ -1233,21 +1361,38 @@ void GameHandler::registerCoreOpcodes() {
     // ERR_FISH_ESCAPED are globalstrings. raiseUiError puts them there, fires
     // UI_ERROR_MESSAGE so the interface's own error frame draws them, and
     // keeps the chat line this client has always written.
+    // AC-layout: SMSG_FISH_NOT_HOOKED - AzerothCore 4e80596 GameObject::Use (fishing node) writes
+    // `WorldPacket data(SMSG_FISH_NOT_HOOKED, 0)`, no body; nothing is read.
     dispatchTable_[Opcode::SMSG_FISH_NOT_HOOKED] = [this](network::Packet& /*packet*/) {
         hookedFishingBobberGuid_ = 0;
         raiseUiError("Your fish got away.");
     };
+    // AC-layout: SMSG_FISH_ESCAPED - AzerothCore 4e80596 GameObject::Update (bobber timeout) writes
+    // `WorldPacket data(SMSG_FISH_ESCAPED, 0)`, no body; nothing is read.
     dispatchTable_[Opcode::SMSG_FISH_ESCAPED] = [this](network::Packet& /*packet*/) {
         hookedFishingBobberGuid_ = 0;
         raiseUiError("Your fish escaped!");
     };
 
     // ---- Auto-repeat / auras / dispel / totem ----
-    dispatchTable_[Opcode::SMSG_CANCEL_AUTO_REPEAT] = [this](network::Packet& /*packet*/) {
+    dispatchTable_[Opcode::SMSG_CANCEL_AUTO_REPEAT] = [this](network::Packet& packet) {
+        // 4.1644: AC Player::SendAutoRepeatCancel carries a packed guid and is
+        // sent with SendMessageToSet, so every player in range also receives
+        // another player's cancel. Another player's guid does not stop ours;
+        // our own guid, or a non-player unit (AC's Totem path passes the
+        // totem), does.
+        if (!isPreWotlk() && packet.hasFullPackedGuid()) {
+            const uint64_t who = packet.readPackedGuid();
+            if (who != playerGuid) {
+                auto ent = getEntityManager().getEntity(who);
+                if (!ent || ent->getType() == ObjectType::PLAYER) return;
+            }
+        }
         // The server saying a repeating spell has stopped. Nothing in this
         // client's own interface reads it, which is why it did nothing - but
         // the action button flashes for as long as one is running and stops on
         // exactly this.
+        if (spellHandler_) spellHandler_->autoRepeatStopped(); // 4.1498 the next press starts it again
         fireAddonEvent("STOP_AUTOREPEAT_SPELL", {});
     };
 
@@ -1255,6 +1400,8 @@ void GameHandler::registerCoreOpcodes() {
     // ---- Batch 7: World states, action buttons, level-up, vendor, inventory ----
 
     // ---- SMSG_INIT_WORLD_STATES ----
+    // AC-layout: SMSG_INIT_WORLD_STATES - AzerothCore 4e80596 WorldPackets::WorldState::InitWorldStates::Write:
+    // int32 MapID, ZoneID, AreaID, uint16 count, count x { int32 VariableID, int32 Value }; the WotLK path below.
     dispatchTable_[Opcode::SMSG_INIT_WORLD_STATES] = [this](network::Packet& packet) {
         // WotLK/TBC format: uint32 mapId, uint32 zoneId, uint32 areaId, uint16 count, N*(uint32 key, uint32 val)
         // Classic format: uint32 mapId, uint32 zoneId, uint16 count, N*(uint32 key, uint32 val)
@@ -1298,6 +1445,8 @@ void GameHandler::registerCoreOpcodes() {
                 return;
             }
         }
+        const auto seasonBefore = std::make_pair(getWorldState(kWorldStateArenaSeasonProgress),
+                                                 getWorldState(kWorldStateArenaSeasonId));
         worldStates_.clear();
         worldStates_.reserve(count);
         for (uint16_t i = 0; i < count; ++i) {
@@ -1305,9 +1454,15 @@ void GameHandler::registerCoreOpcodes() {
             uint32_t val = packet.readUInt32();
             worldStates_[key] = val;
         }
+        if (seasonBefore != std::make_pair(getWorldState(kWorldStateArenaSeasonProgress),
+                                           getWorldState(kWorldStateArenaSeasonId)))
+            fireAddonEvent("ARENA_SEASON_WORLD_STATE", {});
     };
 
     // ---- SMSG_ACTION_BUTTONS ----
+    // AC-layout: SMSG_ACTION_BUTTONS - AzerothCore 4e80596 Player::SendActionButtons writes uint8 state, then
+    // unless state is 2 (clear) MAX_ACTION_BUTTONS (144) x uint32 packedData; the WotLK path reads the byte
+    // and then the slots while four bytes remain, so state 2 reads the byte alone.
     dispatchTable_[Opcode::SMSG_ACTION_BUTTONS] = [this](network::Packet& packet) {
         // Slot encoding differs by expansion:
         //   Classic/Turtle: uint16 actionId + uint8 type + uint8 misc
@@ -1352,13 +1507,15 @@ void GameHandler::registerCoreOpcodes() {
                 type = static_cast<uint8_t>((packed >> 24) & 0xFF);
                 id = packed & 0x00FFFFFFu;
             }
-            if (id == 0) continue;
+            if (id == 0 && type != 0x20) continue;   // 4.1948 equipment set 0 is a set
             ActionBarSlot slot;
             switch (type) {
                 case 0x00: slot.type = ActionBarSlot::SPELL; slot.id = id; break;
                 case 0x01: slot.type = ActionBarSlot::ITEM;  slot.id = id; break;  // Classic item
                 case 0x80: slot.type = ActionBarSlot::ITEM;  slot.id = id; break;  // TBC/WotLK item
                 case 0x40: slot.type = ActionBarSlot::MACRO; slot.id = id; break;  // macro (all expansions)
+                case 0x20: if (!isClassicLikeExpansion()) { slot.type = ActionBarSlot::EQUIPMENT_SET; slot.id = id; break; }
+                           continue;   // 4.1948 ACTION_BUTTON_EQSET, WotLK
                 default:   continue;  // unknown - leave as-is
             }
             actionBar[i] = slot;
@@ -1407,12 +1564,24 @@ void GameHandler::registerCoreOpcodes() {
         dispatchTable_[op] = [this](network::Packet& packet) {
             // Server-authoritative level-up event.
             // WotLK layout: uint32 newLevel + uint32 hpDelta + uint32 manaDelta + 5x uint32 statDeltas
-            if (packet.hasRemaining(4)) {
-                uint32_t newLevel = packet.readUInt32();
+            // WotLK reads AC WorldPackets::Misc::LevelUpInfo::Write with parseLevelUpInfo: Level,
+            // HealthDelta, all MAX_POWERS (7) power deltas, then the 5 stat deltas (4.1551 had found the powers
+            // between mana and the stats); the older layouts keep the inline read.
+            LevelUpInfoData lu;
+            const bool acBody = isActiveExpansion("wotlk") && parseLevelUpInfo(packet, lu);
+            if (acBody || packet.hasRemaining(4)) {
+                uint32_t newLevel = acBody ? lu.level : packet.readUInt32();
                 if (newLevel > 0) {
-                    // Parse stat deltas (WotLK layout has 7 more uint32s)
                     lastLevelUpDeltas_ = {};
-                    if (packet.hasRemaining(28)) {
+                    if (acBody) {
+                        lastLevelUpDeltas_.hp    = lu.healthDelta;
+                        lastLevelUpDeltas_.mana  = lu.powerDelta[0];
+                        lastLevelUpDeltas_.str   = lu.statDelta[0];
+                        lastLevelUpDeltas_.agi   = lu.statDelta[1];
+                        lastLevelUpDeltas_.sta   = lu.statDelta[2];
+                        lastLevelUpDeltas_.intel = lu.statDelta[3];
+                        lastLevelUpDeltas_.spi   = lu.statDelta[4];
+                    } else if (packet.hasRemaining(28)) {
                         lastLevelUpDeltas_.hp    = packet.readUInt32();
                         lastLevelUpDeltas_.mana  = packet.readUInt32();
                         lastLevelUpDeltas_.str   = packet.readUInt32();
@@ -1463,6 +1632,14 @@ void GameHandler::registerCoreOpcodes() {
                             std::to_string(lastLevelUpDeltas_.intel),
                             std::to_string(lastLevelUpDeltas_.spi),
                         });
+                        // a new battleground bracket: AzerothCore's brackets are ten levels wide (PvPDifficulty,
+                        // GetBattlegroundBracketByLevel), so reaching 20, 30 ... 80 changes which battlegrounds and
+                        // which of their brackets GetBattlegroundInfo offers. PVPBattlegroundFrame.lua:222 resets its
+                        // list on PVPQUEUE_ANYWHERE_UPDATE_AVAILABLE - "We may be changing brackets, so we don't want
+                        // someone to see an outdated version of the data."
+                        if (newLevel % 10 == 0) fireAddonEvent("PVPQUEUE_ANYWHERE_UPDATE_AVAILABLE", {});
+                        if (oldLevel) GlyphSockets::fireSocketChanges(oldLevel, newLevel,
+                            [&](const char* ev, std::string socket) { fireAddonEvent(ev, {std::move(socket)}); });
                     }
                 }
             }
@@ -1537,10 +1714,10 @@ void GameHandler::registerCoreOpcodes() {
     // ---- SMSG_BARBER_SHOP_RESULT ----
     dispatchTable_[Opcode::SMSG_BARBER_SHOP_RESULT] = [this](network::Packet& packet) {
         // uint32 result: 0=success, 1/3=not enough money, 2=not seated at barber
-        if (packet.hasRemaining(4)) {
-            uint32_t result = packet.readUInt32();
+        if (uint32_t result = 0; parseUInt32Notice(packet, result)) {   // 4.1892 WorldSession::HandleAlterAppearance
             if (result == 0) {
                 addSystemChatMessage("Hairstyle changed.");
+                fireAddonEvent("BARBER_SHOP_SUCCESS", {});   // 4.1909 Blizzard_BarberShopUI: the haircut sound and update
                 barberShopOpen_ = false;
                 fireAddonEvent("BARBER_SHOP_CLOSE", {});
             } else {
@@ -1570,10 +1747,9 @@ void GameHandler::registerRemainingOpcodes() {
     // uint32 currentZoneLightId + uint32 overrideLightId + uint32 transitionMs
     dispatchTable_[Opcode::SMSG_OVERRIDE_LIGHT] = [this](network::Packet& packet) {
         // uint32 currentZoneLightId + uint32 overrideLightId + uint32 transitionMs
-        if (packet.hasRemaining(12)) {
-            uint32_t zoneLightId     = packet.readUInt32();
-            uint32_t overrideLightId = packet.readUInt32();
-            uint32_t transitionMs    = packet.readUInt32();
+        // AC Map::SendZoneDynamicInfo: default, override, fade ms (parseU32TripleNotice).
+        if (uint32_t zoneLightId = 0, overrideLightId = 0, transitionMs = 0;
+            parseU32TripleNotice(packet, zoneLightId, overrideLightId, transitionMs)) {
             overrideLightId_      = overrideLightId;
             overrideLightTransMs_ = transitionMs;
             LOG_DEBUG("SMSG_OVERRIDE_LIGHT: zone=", zoneLightId,
@@ -1585,11 +1761,13 @@ void GameHandler::registerRemainingOpcodes() {
     dispatchTable_[Opcode::SMSG_WEATHER] = [this](network::Packet& packet) {
         // Classic 1.12: uint32 weatherType + float intensity (8 bytes, no isAbrupt)
         // TBC 2.4.3 / WotLK 3.3.5a: uint32 weatherType + float intensity + uint8 isAbrupt (9 bytes)
-        if (packet.hasRemaining(8)) {
-            uint32_t wType = packet.readUInt32();
-            float wIntensity = packet.readFloat();
-            if (packet.hasRemaining(1))
-                /*uint8_t isAbrupt =*/ packet.readUInt8();
+        if (WeatherData wd; parseWeather(packet, wd)) {   // 4.1894 AC WorldPackets::Misc::Weather::Write
+            uint32_t wType = wd.weatherId;
+            float wIntensity = wd.intensity;
+            // AzerothCore sends its WeatherState (Weather::GetWeatherState): 3..5 rain, 6..8 snow,
+            // 22/41/42 sandstorm, 1 fog. The renderer's category comes from it; 1 is fog, not rain.
+            weatherState_ = wType;
+            wType = weatherCategory(wType);
             uint32_t prevWeatherType = weatherType_;
             weatherType_ = wType;
             weatherIntensity_ = wIntensity;
@@ -1630,6 +1808,35 @@ void GameHandler::registerRemainingOpcodes() {
     };
     // uint64 targetGuid + uint64 casterGuid + uint32 spellId + uint32 displayId + uint32 animType
     dispatchTable_[Opcode::SMSG_ENCHANTMENTLOG] = [this](network::Packet& packet) {
+        // AzerothCore 4e80596 (WorldPackets::Item::EnchantmentLog) on 3.3.5a:
+        //   packed target + packed caster + uint32 itemId + uint32 enchantId.
+        // The classic/TBC branch below read two full GUIDs and a spell id, so on this
+        // server it never matched the player and the message never showed.
+        if (isActiveExpansion("wotlk")) {
+            if (!packet.hasFullPackedGuid()) { packet.skipAll(); return; }
+            const uint64_t enchTargetGuid = packet.readPackedGuid();
+            if (!packet.hasFullPackedGuid()) { packet.skipAll(); return; }
+            const uint64_t enchCasterGuid = packet.readPackedGuid();
+            if (!packet.hasRemaining(8)) { packet.skipAll(); return; }
+            const uint32_t enchItemId = packet.readUInt32();
+            /*uint32_t enchantId =*/ packet.readUInt32();
+            if (enchTargetGuid != playerGuid && enchCasterGuid != playerGuid) return;
+            // Deviation: the enchantment's own name (SpellItemEnchantment.dbc) is not
+            // looked up; the message names the item instead.
+            ensureItemInfo(enchItemId);
+            const auto* info = getItemInfo(enchItemId);
+            const std::string itemName = (info && !info->name.empty()) ? info->name : std::string("your item");
+            if (enchCasterGuid == playerGuid && enchTargetGuid == playerGuid) {
+                addSystemChatMessage("You enchant " + itemName + ".");
+            } else if (enchCasterGuid == playerGuid) {
+                addSystemChatMessage("You enchant " + lookupName(enchTargetGuid) + "'s " + itemName + ".");
+            } else {
+                const std::string casterName = lookupName(enchCasterGuid);
+                addSystemChatMessage((casterName.empty() ? std::string("Someone") : casterName)
+                                     + " enchants your " + itemName + ".");
+            }
+            return;
+        }
         // uint64 targetGuid + uint64 casterGuid + uint32 spellId + uint32 displayId + uint32 animType
         if (packet.hasRemaining(28)) {
             uint64_t enchTargetGuid = packet.readUInt64();
@@ -1655,39 +1862,83 @@ void GameHandler::registerRemainingOpcodes() {
             }
         }
     };
+    // MSG_TABARDVENDOR_ACTIVATE: AzerothCore NPCHandler.cpp SendTabardVendorActivate writes the designer's guid
+    // (the gossip option and the direct request both end there) - the designer opens on it.
+    dispatchTable_[Opcode::MSG_TABARDVENDOR_ACTIVATE] = [this](network::Packet& packet) {
+        uint64_t npc = 0;
+        if (wotlk_misc::parseGuid(packet, npc) && npc != 0) openTabardDesigner(npc);
+    };
+    // MSG_SAVE_GUILD_EMBLEM answer: Guild::SendSaveEmblemResult, PlayerSaveGuildEmblem::Write's int32 Error
+    // (GuildEmblemError: 0 success, 1 invalid colors, 2 no guild, 3 not guild master, 4 not enough money, 5 invalid vendor).
+    // The texts are the ones the local realm already answers the same refusals with.
+    dispatchTable_[Opcode::MSG_SAVE_GUILD_EMBLEM] = [this](network::Packet& packet) {
+        int32_t err = 0;
+        if (!wotlk_misc::parseInt32(packet, err)) return;
+        tabardSavePending_ = false;   // 4.1940 answered; update() announces the CanSaveTabardNow that follows
+        static const char* const kText[] = {
+            "Guild emblem saved", "Invalid guild emblem", "You are not in a guild",
+            "Only guild leaders can create emblems.", "You can't afford to do that.",
+            "You are too far away from the tabard designer"};
+        if (err == 0) {
+            addSystemChatMessage(kText[0]);
+            closeTabardDesigner();
+            fireAddonEvent("CLOSE_TABARD_FRAME", {});
+        } else if (err > 0 && err < 6) {
+            raiseUiError(kText[err]);
+        }
+    };
+    // MSG_PETITION_RENAME answer: PetitionsHandler.cpp HandlePetitionRenameOpcode, `data << petitionGuid;
+    // data << newName;` - the name the server accepted, which the signature frame shows from then on.
+    dispatchTable_[Opcode::MSG_PETITION_RENAME] = [this](network::Packet& packet) {
+        uint64_t petition = 0;
+        std::string name;
+        if (!wotlk_misc::parsePetitionRename(packet, petition, name)) return;
+        if (socialHandler_) socialHandler_->applyPetitionRename(petition, name);
+    };
+    // MSG_PETITION_DECLINE to the owner: PetitionsHandler.cpp, `data << _player->GetGUID()` - who refused.
+    dispatchTable_[Opcode::MSG_PETITION_DECLINE] = [this](network::Packet& packet) {
+        uint64_t who = 0;
+        if (!wotlk_misc::parseGuid(packet, who)) return;
+        std::string name = lookupName(who);
+        addSystemChatMessage((name.empty() ? std::string("Someone") : name) + " has declined to sign your petition.");
+    };
     // WotLK: uint64 playerGuid + uint8 teamCount + per-team fields
     dispatchTable_[Opcode::MSG_INSPECT_ARENA_TEAMS] = [this](network::Packet& packet) {
-        // WotLK: uint64 playerGuid + uint8 teamCount + per-team fields
-        if (!packet.hasRemaining(9)) {
-            packet.skipAll();
-            return;
-        }
-        uint64_t inspGuid  = packet.readUInt64();
-        uint8_t  teamCount = packet.readUInt8();
-        if (teamCount > 3) teamCount = 3; // 2v2, 3v3, 5v5
+        // One packet per team, as AzerothCore's ArenaTeam::Inspect writes it:
+        // the player guid, the slot (0 2v2, 1 3v3, 2 5v5), the team id, the
+        // team's rating, season games and season wins, then the member's own
+        // season games and personal rating - 33 bytes, no count and no name.
+        // This read a team count and a week/season/name record per team, so the
+        // slot became the count and every value came from the wrong field; the
+        // inspect arena tab showed numbers that were team ids and ratings. The
+        // name is not on the wire: it is filled from the teams this client
+        // already knows, and is otherwise empty (the original client queries it).
+        if (!packet.hasRemaining(33)) { packet.skipAll(); return; }
+        const uint64_t inspGuid = packet.readUInt64();
+        const uint8_t slot = packet.readUInt8();
+        SocialHandler::InspectArenaTeam team;
+        team.teamId         = packet.readUInt32();
+        team.rating         = packet.readUInt32();
+        team.seasonGames    = packet.readUInt32();
+        team.seasonWins     = packet.readUInt32();
+        team.playerGames    = packet.readUInt32();
+        team.personalRating = packet.readUInt32();
+        team.type = slot == 0 ? 2 : slot == 1 ? 3 : 5;
+        packet.skipAll();
         if (socialHandler_) {
+            for (const auto& s : socialHandler_->getArenaTeamStats())
+                if (s.teamId == team.teamId) { team.name = s.teamName; break; }
             auto& ir = socialHandler_->mutableInspectResult();
             if (inspGuid == ir.guid || ir.guid == 0) {
                 ir.guid = inspGuid;
-                ir.arenaTeams.clear();
-                for (uint8_t t = 0; t < teamCount; ++t) {
-                    if (!packet.hasRemaining(21)) break;
-                    SocialHandler::InspectArenaTeam team;
-                    team.teamId         = packet.readUInt32();
-                    team.type           = packet.readUInt8();
-                    team.weekGames      = packet.readUInt32();
-                    team.weekWins       = packet.readUInt32();
-                    team.seasonGames    = packet.readUInt32();
-                    team.seasonWins     = packet.readUInt32();
-                    team.name           = packet.readString();
-                    if (!packet.hasRemaining(4)) break;
-                    team.personalRating = packet.readUInt32();
-                    ir.arenaTeams.push_back(std::move(team));
-                }
+                bool replaced = false;
+                for (auto& t : ir.arenaTeams) if (t.type == team.type) { t = team; replaced = true; break; }
+                if (!replaced) ir.arenaTeams.push_back(std::move(team));
+                fireAddonEvent("INSPECT_HONOR_UPDATE", {});
             }
         }
         LOG_DEBUG("MSG_INSPECT_ARENA_TEAMS: guid=0x", std::hex, inspGuid, std::dec,
-                  " teams=", static_cast<int>(teamCount));
+                  " slot=", static_cast<int>(slot));
     };
     // auctionId(u32) + action(u32) + error(u32) + itemEntry(u32) + randomPropertyId(u32) + ...
     // action: 0=sold/won, 1=expired, 2=bid placed on your auction
@@ -1700,12 +1951,22 @@ void GameHandler::registerRemainingOpcodes() {
     dispatchTable_[Opcode::SMSG_PLAYER_VEHICLE_DATA] = [this](network::Packet& packet) {
         // PackedGuid (player guid) + uint32 vehicleId
         // vehicleId == 0 means the player left the vehicle
+        // AzerothCore sends it to the whole set when a player gets or loses a vehicle kit of its own
+        // (Unit::CreateVehicleKit / RemoveVehicleKit on a player: the multi-passenger mounts). Another player's
+        // row is that player's own vehicle id - kept per player for CMSG_PLAYER_VEHICLE_ENTER - and no longer
+        // overwrites this client's vehicle state.
+        uint64_t vehiclePlayer = 0;
         if (packet.hasRemaining(1)) {
-            (void)packet.readPackedGuid(); // player guid (unused)
+            vehiclePlayer = packet.readPackedGuid();
         }
         uint32_t newVehicleId = 0;
         if (packet.hasRemaining(4)) {
             newVehicleId = packet.readUInt32();
+        }
+        if (vehiclePlayer != 0 && vehiclePlayer != getPlayerGuid()) {
+            if (newVehicleId) playerVehicleIds_[vehiclePlayer] = newVehicleId;
+            else playerVehicleIds_.erase(vehiclePlayer);
+            return;
         }
         bool wasInVehicle = vehicleId_ != 0;
         bool nowInVehicle = newVehicleId != 0;
@@ -1758,9 +2019,10 @@ void GameHandler::registerRemainingOpcodes() {
         }
     };
     dispatchTable_[Opcode::SMSG_ITEM_NAME_QUERY_RESPONSE] = [this](network::Packet& packet) {
-        if (packet.hasRemaining(4)) {
-            uint32_t itemId = packet.readUInt32();
-            std::string name = packet.readString();
+        // parseItemNameQueryResponse (session_packets.cpp) reads AC's trailing InventoryType too.
+        if (ItemNameQueryData q; parseItemNameQueryResponse(packet, q)) {
+            const uint32_t itemId = q.itemId;
+            std::string name = std::move(q.name);
             if (!itemInfoCache_.count(itemId) && !name.empty()) {
                 ItemQueryResponseData stub;
                 stub.entry = itemId;
@@ -1777,18 +2039,32 @@ void GameHandler::registerRemainingOpcodes() {
         if (packet.hasRemaining(8)) (void)packet.readUInt64();
     };
     dispatchTable_[Opcode::SMSG_CHAR_CUSTOMIZE] = [this](network::Packet& packet) {
-        if (packet.hasRemaining(1)) {
-            uint8_t result = packet.readUInt8();
-            addSystemChatMessage(result == 0 ? "Character customization complete."
-                                             : "Character customization failed.");
+        // parseCharChangeResult (session_packets.cpp) reads the new look after a success too.
+        if (CharChangeResultData r; parseCharChangeResult(packet, false, r)) {
+            const uint8_t result = r.result;
+            // AC sends a ResponseCodes value; a refusal now names its reason.
+            const char* why = (result != 0 && isActiveExpansion("wotlk")) ? wotlkCharResponseText(result) : nullptr;
+            const std::string text = result == 0 ? std::string("Character customization complete.")
+                                   : why ? std::string("Character customization failed: ") + why : std::string("Character customization failed.");
+            addSystemChatMessage(text);
+            // the answer to CMSG_CHAR_CUSTOMIZE (AzerothCore SendCharCustomize): refresh the list on success.
+            if (charRenameCallback_) charRenameCallback_(result == 0, text);
+            if (result == 0 && state == WorldState::CHAR_LIST_RECEIVED) requestCharacterList();
         }
         packet.skipAll();
     };
     dispatchTable_[Opcode::SMSG_CHAR_FACTION_CHANGE] = [this](network::Packet& packet) {
-        if (packet.hasRemaining(1)) {
-            uint8_t result = packet.readUInt8();
-            addSystemChatMessage(result == 0 ? "Faction change complete."
-                                             : "Faction change failed.");
+        // the answer to CMSG_CHAR_FACTION_CHANGE / CMSG_CHAR_RACE_CHANGE (AzerothCore SendCharFactionChange,
+        // parseCharChangeResult): refresh the list on success, as for a customization.
+        if (CharChangeResultData r; parseCharChangeResult(packet, true, r)) {
+            const uint8_t result = r.result;
+            // AC sends a ResponseCodes value; a refusal now names its reason.
+            const char* why = (result != 0 && isActiveExpansion("wotlk")) ? wotlkCharResponseText(result) : nullptr;
+            const std::string text = result == 0 ? std::string("Faction change complete.")
+                                   : why ? std::string("Faction change failed: ") + why : std::string("Faction change failed.");
+            addSystemChatMessage(text);
+            if (charRenameCallback_) charRenameCallback_(result == 0, text);
+            if (result == 0 && state == WorldState::CHAR_LIST_RECEIVED) requestCharacterList();
         }
         packet.skipAll();
     };
@@ -1800,12 +2076,15 @@ void GameHandler::registerRemainingOpcodes() {
     };
     // uint32 movieId - we don't play movies; acknowledge immediately.
     dispatchTable_[Opcode::SMSG_TRIGGER_MOVIE] = [this](network::Packet& packet) {
-        // uint32 movieId - we don't play movies; acknowledge immediately.
+        // uint32 movieId (AC Player::SendMovieStart) - we don't play movies; acknowledge immediately.
+        uint32_t movieId = 0;
+        (void)parseU32Notice(packet, movieId);
         packet.skipAll();
         // WotLK servers expect CMSG_COMPLETE_MOVIE after the movie finishes;
         // without it, the server may hang or disconnect the client.
+        // P20 LAN272 a local realm's notice reaches this handler with no world socket (nothing waits for the answer there).
         uint16_t wire = wireOpcode(Opcode::CMSG_COMPLETE_MOVIE);
-        if (wire != 0xFFFF) {
+        if (wire != 0xFFFF && socket) {
             network::Packet ack(wire);
             socket->send(ack);
             LOG_DEBUG("SMSG_TRIGGER_MOVIE: skipped, sent CMSG_COMPLETE_MOVIE");
@@ -1934,6 +2213,7 @@ void GameHandler::registerRemainingOpcodes() {
     // against 1 - so a ticket that went through reported that it had not.
     constexpr uint32_t kTicketAlreadyExists = 1, kTicketCreated = 2,
                        kTicketUpdated = 4, kTicketDeleted = 9;
+    // reviewed: AC WorldSession::HandleGMTicketCreateOpcode writes uint32 GMTicketResponse.
     dispatchTable_[Opcode::SMSG_GMTICKET_CREATE] = [this](network::Packet& packet) {
         if (packet.hasRemaining(4)) {
             const uint32_t res = packet.readUInt32();
@@ -1943,6 +2223,7 @@ void GameHandler::registerRemainingOpcodes() {
                                             : "Failed to submit GM ticket.");
         }
     };
+    // reviewed: AC WorldSession::HandleGMTicketUpdateOpcode writes uint32 GMTicketResponse.
     dispatchTable_[Opcode::SMSG_GMTICKET_UPDATETEXT] = [this](network::Packet& packet) {
         if (packet.hasRemaining(4)) {
             const uint32_t res = packet.readUInt32();
@@ -1951,8 +2232,8 @@ void GameHandler::registerRemainingOpcodes() {
         }
     };
     dispatchTable_[Opcode::SMSG_GMTICKET_DELETETICKET] = [this](network::Packet& packet) {
-        if (packet.hasRemaining(4)) {
-            const uint32_t res = packet.readUInt32();
+        // AC TicketHandler.cpp writes uint32(GMTICKET_RESPONSE_TICKET_DELETED) alone (parseUInt32Notice).
+        if (uint32_t res = 0; parseUInt32Notice(packet, res)) {
             addSystemChatMessage(res == kTicketDeleted ? "GM ticket deleted."
                                                        : "No ticket to delete.");
         }
@@ -1972,6 +2253,50 @@ void GameHandler::registerRemainingOpcodes() {
         //   uint32  ticketAge       (seconds old)
         //   uint32  daysUntilOld    (days remaining before escalation)
         //   float   waitTimeHours   (estimated GM wait time)
+        // 4.1644: AC TicketMgr::SendTicket / GmTicket::WritePacket writes a
+        // uint32 status (6 HASTEXT, else 10 DEFAULT = none), then for a ticket
+        // uint32 id, cstring text, uint8 needMoreHelp, float ticket age in
+        // days, float oldest open ticket's age in days, float days since the
+        // queue last changed, uint8 escalated, uint8 viewed by a GM. The
+        // uint8-status layout below read the ticket id's bytes as the text.
+        if (!isPreWotlk()) {
+            if (!packet.hasRemaining(4)) { packet.skipAll(); return; }
+            const uint32_t status = packet.readUInt32();
+            if (status != 6 || !packet.hasRemaining(4)) {
+                gmTicketActive_ = false;
+                gmTicketText_.clear();
+                fireAddonEvent("UPDATE_TICKET", {});
+                packet.skipAll();
+                return;
+            }
+            packet.readUInt32();                               // ticket id
+            gmTicketText_ = packet.readString();
+            if (!packet.hasRemaining(1 + 12 + 2)) { packet.skipAll(); return; }
+            packet.readUInt8();                                // needMoreHelp
+            const float ageDays = packet.readFloat();
+            const float oldestDays = packet.readFloat();
+            const float changedDays = packet.readFloat();
+            const uint8_t escalated = packet.readUInt8();
+            const uint8_t viewed = packet.readUInt8();
+            gmTicketActive_ = true;
+            gmTicketWaitHours_ = std::max(0.0f, oldestDays - ageDays) * 24.0f;
+            char buf[256];
+            std::snprintf(buf, sizeof(buf),
+                "You have an open GM ticket (submitted %um ago). Estimated wait: %.1f hours.",
+                static_cast<uint32_t>(std::max(0.0f, ageDays) * 1440.0f), gmTicketWaitHours_);
+            addSystemChatMessage(buf);
+            auto days = [](double v) {
+                char out[32];
+                std::snprintf(out, sizeof(out), "%.6f", v);
+                return std::string(out);
+            };
+            fireAddonEvent("UPDATE_TICKET", {
+                "1", gmTicketText_, days(ageDays), days(oldestDays), days(changedDays),
+                escalated ? "1" : "0", viewed ? "1" : "0",
+            });
+            packet.skipAll();
+            return;
+        }
         if (!packet.hasRemaining(1)) { packet.skipAll(); return; }
         uint8_t gmStatus = packet.readUInt8();
         // Status 6 = GMTICKET_STATUS_HASTEXT - open ticket with text
@@ -2045,6 +2370,7 @@ void GameHandler::registerRemainingOpcodes() {
         packet.skipAll();
     };
     // uint32 status: 1 = GM support available, 0 = offline/unavailable
+    // reviewed: AC WorldSession::HandleGMTicketSystemStatusOpcode writes uint32 queue status.
     dispatchTable_[Opcode::SMSG_GMTICKET_SYSTEMSTATUS] = [this](network::Packet& packet) {
         // uint32 status: 1 = GM support available, 0 = offline/unavailable
         if (packet.hasRemaining(4)) {
@@ -2065,12 +2391,9 @@ void GameHandler::registerRemainingOpcodes() {
     // uint8 runeIndex + uint8 newRuneType (0=Blood,1=Unholy,2=Frost,3=Death)
     dispatchTable_[Opcode::SMSG_CONVERT_RUNE] = [this](network::Packet& packet) {
         // uint8 runeIndex + uint8 newRuneType (0=Blood,1=Unholy,2=Frost,3=Death)
-        if (!packet.hasRemaining(2)) {
-            packet.skipAll();
-            return;
-        }
-        uint8_t idx  = packet.readUInt8();
-        uint8_t type = packet.readUInt8();
+        ConvertRuneData cr;   // 4.1894 AC Player::ConvertRune (notice_packets.cpp)
+        if (!parseConvertRune(packet, cr)) { packet.skipAll(); return; }
+        const uint8_t idx = cr.index, type = cr.type;
         if (idx < 6 && type < 4) {
             playerRunes_[idx].type = static_cast<RuneType>(type);
             // Stored and never announced: the rune bar redraws a rune on this
@@ -2094,18 +2417,15 @@ void GameHandler::registerRemainingOpcodes() {
     // The type is in here too and was never read, so a rune converted to Death
     // kept whatever it was at login.
     dispatchTable_[Opcode::SMSG_RESYNC_RUNES] = [this](network::Packet& packet) {
-        if (!packet.hasRemaining(4)) {
-            packet.skipAll();
-            return;
-        }
-        const uint32_t count = packet.readUInt32();
-        if (count>playerRunes_.size() || !packet.hasRemaining(count*2)) {
-            LOG_WARNING("[RUNE_UI] rejected incomplete/oversized resync count=",count);
+        ResyncRunesData rs;   // 4.1894 AC Player::ResyncRunes (notice_packets.cpp)
+        if (!parseResyncRunes(packet, rs) || rs.runes.size() > playerRunes_.size()) {
+            LOG_WARNING("[RUNE_UI] rejected incomplete/oversized resync");
             packet.skipAll();return;
         }
+        const uint32_t count = static_cast<uint32_t>(rs.runes.size());
         auto next=playerRunes_;
         for (uint32_t i=0;i<count;++i) {
-            const uint8_t type=packet.readUInt8(),elapsed=packet.readUInt8();
+            const uint8_t type=rs.runes[i].type,elapsed=rs.runes[i].elapsed;
             if (type>=4) {LOG_WARNING("[RUNE_UI] rejected resync type=",int(type));packet.skipAll();return;}
             next[i].type=static_cast<RuneType>(type);
             next[i].readyFraction=elapsed/255.0f;
@@ -2119,11 +2439,8 @@ void GameHandler::registerRemainingOpcodes() {
     // uint32 runeMask (bit i=1 → rune i just became ready)
     dispatchTable_[Opcode::SMSG_ADD_RUNE_POWER] = [this](network::Packet& packet) {
         // uint32 runeMask (bit i=1 → rune i just became ready)
-        if (!packet.hasRemaining(4)) {
-            packet.skipAll();
-            return;
-        }
-        uint32_t runeMask = packet.readUInt32();
+        uint32_t runeMask = 0;   // 4.1894 AC Player::AddRunePower (notice_packets.cpp)
+        if (!parseAddRunePower(packet, runeMask)) { packet.skipAll(); return; }
         for (int i = 0; i < 6; i++) {
             if (runeMask & (1u << i)) {
                 playerRunes_[i].ready = true;
@@ -2136,8 +2453,8 @@ void GameHandler::registerRemainingOpcodes() {
     // uint8 result: 0=success, 1=failed, 2=disabled
     dispatchTable_[Opcode::SMSG_COMPLAIN_RESULT] = [this](network::Packet& packet) {
         // uint8 result: 0=success, 1=failed, 2=disabled
-        if (packet.hasRemaining(1)) {
-            uint8_t result = packet.readUInt8();
+        // AC WorldPackets::Misc::ComplainResult::Write: uint8 (parseU8Notice).
+        if (uint8_t result = 0; parseU8Notice(packet, result)) {
             if (result == 0)
                 addSystemChatMessage("Your complaint has been submitted.");
             else if (result == 2)
@@ -2162,8 +2479,9 @@ void GameHandler::registerRemainingOpcodes() {
             kAddTimer = 3, kEnableObjective = 4, kUpdateObjective = 5,
             kDisableObjective = 6, kRefreshFrames = 7,
         };
-        if (!packet.hasRemaining(4)) { packet.skipAll(); return; }
-        const uint32_t type = packet.readUInt32();
+        EncounterUnitData eu;   // 4.1894 AC InstanceScript::SendEncounterUnit (parseEncounterUnit)
+        if (!parseEncounterUnit(packet, eu)) { packet.skipAll(); return; }
+        const uint32_t type = eu.type;
         if (!socialHandler_) { packet.skipAll(); return; }
 
         const uint32_t kSlots = game::SocialHandler::kMaxEncounterSlots;
@@ -2172,12 +2490,11 @@ void GameHandler::registerRemainingOpcodes() {
         case kEngage:
         case kDisengage:
         case kUpdatePriority: {
-            if (!packet.hasRemaining(1)) { packet.skipAll(); return; }
-            const uint64_t unit = packet.readPackedGuid();
+            const uint64_t unit = eu.guid;
             // Non-zero means the encounter wants this unit in a particular
             // frame - Halion's two bodies ask for one and two. Zero, which is
             // the default and what most scripts send, means anywhere.
-            const uint8_t priority = packet.hasRemaining(1) ? packet.readUInt8() : 0;
+            const uint8_t priority = eu.param1;
             if (!unit) break;
 
             uint32_t existing = kSlots;
@@ -2232,6 +2549,7 @@ void GameHandler::registerRemainingOpcodes() {
         fireAddonEvent("INSTANCE_ENCOUNTER_ENGAGE_UNIT", {});
     };
     // charName (cstring) + guid (uint64) + achievementId (uint32) + ...
+    // reviewed: AC AchievementMgr::SendAchievementEarned: name, uint64 guid, uint32 id, uint32 link flag (not used here).
     dispatchTable_[Opcode::SMSG_SERVER_FIRST_ACHIEVEMENT] = [this](network::Packet& packet) {
         // charName (cstring) + guid (uint64) + achievementId (uint32) + ...
         if (packet.hasData()) {
@@ -2273,7 +2591,8 @@ void GameHandler::registerRemainingOpcodes() {
         // SMSG_PRE_RESURRECT: packed GUID of the player who can self-resurrect.
         // Sent when the dead player has Reincarnation (Shaman), Twisting Nether (Warlock),
         // or Deathpact (Death Knight passive). The client must send CMSG_SELF_RES to accept.
-        uint64_t targetGuid = packet.readPackedGuid();
+        uint64_t targetGuid = 0;   // 4.1894 AC Player::BuildPlayerRepop: GetPackGUID (parsePackedGuidNotice)
+        if (!parsePackedGuidNotice(packet, targetGuid)) return;
         if (targetGuid == playerGuid || targetGuid == 0) {
             selfResAvailable_ = true;
             LOG_INFO("SMSG_PRE_RESURRECT: self-resurrection available (guid=0x",
@@ -2306,11 +2625,8 @@ void GameHandler::registerRemainingOpcodes() {
     // graveyard. A player got one line of the wrong explanation and no
     // countdown at all.
     dispatchTable_[Opcode::SMSG_RAID_GROUP_ONLY] = [this](network::Packet& packet) {
-        uint32_t timerMs = 0;
-        if (packet.hasRemaining(8)) {
-            timerMs = packet.readUInt32();
-            packet.readUInt32();   // reason; only 0 and 1 are ever sent
-        }
+        uint32_t timerMs = 0, reason = 0;   // 4.1894 AC Player::UpdateHomebindTime (parseU32PairNotice)
+        if (!parseU32PairNotice(packet, timerMs, reason)) timerMs = 0;
         packet.skipAll();
 
         if (timerMs == 0) {
@@ -2336,6 +2652,9 @@ void GameHandler::registerRemainingOpcodes() {
         }
     };
     dispatchTable_[Opcode::SMSG_RESET_FAILED_NOTIFY] = [this](network::Packet& packet) {
+        // AC WorldPackets::Instance::ResetFailedNotify::Write: MapId, read now (it was skipped).
+        uint32_t mapId = 0;
+        (void)parseU32Notice(packet, mapId);
         addUIError("Cannot reset instance: another player is still inside.");
         raiseUiError("Cannot reset instance: another player is still inside.");
         packet.skipAll();
@@ -2348,6 +2667,16 @@ void GameHandler::registerRemainingOpcodes() {
         uint32_t splitType = 0;
         if (packet.hasRemaining(4))
             splitType = packet.readUInt32();
+        // 4.1644: on AC this is the ANSWER to CMSG_REALM_SPLIT
+        // (MiscHandler HandleRealmSplitOpcode: echoed uint32, uint32 split
+        // state, date string); replying to it again makes AC answer again,
+        // an endless exchange. The WotLK path only reads it.
+        if (!isPreWotlk()) {
+            const uint32_t state = packet.hasRemaining(4) ? packet.readUInt32() : 0;
+            LOG_DEBUG("SMSG_REALM_SPLIT: echo=", splitType, " state=", state);
+            packet.skipAll();
+            return;
+        }
         packet.skipAll();
         if (socket) {
             network::Packet resp(wireOpcode(Opcode::CMSG_REALM_SPLIT));
@@ -2387,16 +2716,14 @@ void GameHandler::registerRemainingOpcodes() {
         fireAddonEvent("GROUP_ROSTER_UPDATE", {});
     };
     dispatchTable_[Opcode::SMSG_PLAY_MUSIC] = [this](network::Packet& packet) {
-        if (packet.hasRemaining(4)) {
-            uint32_t soundId = packet.readUInt32();
+        // AC WorldPackets::Misc::PlayMusic::Write: SoundKitID (parseU32Notice).
+        if (uint32_t soundId = 0; parseU32Notice(packet, soundId)) {
             if (playMusicCallback_) playMusicCallback_(soundId);
         }
     };
     dispatchTable_[Opcode::SMSG_PLAY_OBJECT_SOUND] = [this](network::Packet& packet) {
-        if (packet.hasRemaining(12)) {
-            // uint32 soundId + uint64 sourceGuid
-            uint32_t soundId = packet.readUInt32();
-            uint64_t srcGuid = packet.readUInt64();
+        uint32_t soundId = 0; uint64_t srcGuid = 0;
+        if (parseU32GuidNotice(packet, soundId, srcGuid)) {   // 4.1894 AC PlayObjectSound::Write
             LOG_DEBUG("SMSG_PLAY_OBJECT_SOUND: id=", soundId, " src=0x", std::hex, srcGuid, std::dec);
             if (playPositionalSoundCallback_) playPositionalSoundCallback_(soundId, srcGuid);
             else if (playSoundCallback_) playSoundCallback_(soundId);
@@ -2408,11 +2735,9 @@ void GameHandler::registerRemainingOpcodes() {
     // uint64 targetGuid + uint32 visualId (same structure as SMSG_PLAY_SPELL_VISUAL)
     dispatchTable_[Opcode::SMSG_PLAY_SPELL_IMPACT] = [this](network::Packet& packet) {
         // uint64 targetGuid + uint32 visualId (same structure as SMSG_PLAY_SPELL_VISUAL)
-        if (!packet.hasRemaining(12)) {
-            packet.skipAll(); return;
-        }
-        uint64_t impTargetGuid = packet.readUInt64();
-        uint32_t impVisualId   = packet.readUInt32();
+        // AC Unit::SendPlaySpellImpact: ObjectGuid, uint32 id (notice_packets.cpp).
+        uint64_t impTargetGuid = 0; uint32_t impVisualId = 0;
+        if (!parsePlaySpellImpact(packet, impTargetGuid, impVisualId)) { packet.skipAll(); return; }
         if (impVisualId == 0) return;
         auto* renderer = services_.renderer;
         if (!renderer) return;
@@ -2442,10 +2767,29 @@ void GameHandler::registerRemainingOpcodes() {
     // These pet opcodes have incompatible formats - just consume the packet.
     // Previously they shared the unlearn handler, which misinterpreted sound IDs
     // or GUID lists as unlearn costs and could trigger a bogus unlearn dialog.
-    for (auto op : { Opcode::SMSG_PET_GUIDS, Opcode::SMSG_PET_DISMISS_SOUND,
-                     Opcode::SMSG_PET_ACTION_SOUND }) {
-        dispatchTable_[op] = [](network::Packet& packet) { packet.skipAll(); };
-    }
+    // SMSG_PET_GUIDS: AzerothCore never sends it (protocol_census.py lists it as not applicable).
+    dispatchTable_[Opcode::SMSG_PET_GUIDS] = [](network::Packet& packet) { packet.skipAll(); };
+    // the pet's voice when it is ordered (PetHandler: PET_ACTION_ATTACK on an attack order, SPECIAL_SPELL on a
+    // spell) and when it is dismissed, from its CreatureSoundData (Unit::SendPetActionSound / SendPetDismissSound).
+    dispatchTable_[Opcode::SMSG_PET_ACTION_SOUND] = [this](network::Packet& packet) {
+        uint64_t unit = 0; int32_t action = 0;
+        if (!parsePetActionSound(packet, unit, action)) { packet.skipAll(); return; }
+        auto* audio = services_.audioCoordinator;
+        auto* voices = audio ? audio->getNpcVoiceManager() : nullptr;
+        auto entity = entityController_->getEntityManager().getEntity(unit);
+        if (!voices || !entity || entity->getType() != ObjectType::UNIT) return;
+        auto u = std::static_pointer_cast<Unit>(entity);
+        voices->playPetAction(u->getDisplayId(), action,
+            core::coords::canonicalToRender(glm::vec3(u->getLatestX(), u->getLatestY(), u->getLatestZ())));
+    };
+    dispatchTable_[Opcode::SMSG_PET_DISMISS_SOUND] = [this](network::Packet& packet) {
+        int32_t model = 0; float x = 0, y = 0, z = 0;
+        if (!parsePetDismissSound(packet, model, x, y, z)) { packet.skipAll(); return; }
+        auto* audio = services_.audioCoordinator;
+        if (auto* voices = audio ? audio->getNpcVoiceManager() : nullptr)
+            voices->playPetDismiss(static_cast<uint32_t>(model),
+                                   core::coords::canonicalToRender(core::coords::serverToCanonical(glm::vec3(x, y, z))));
+    };
     // Server signals that the pet can now be named (first tame)
     dispatchTable_[Opcode::SMSG_PET_RENAMEABLE] = [this](network::Packet& packet) {
         // Server signals that the pet can now be named (first tame)
@@ -2456,8 +2800,26 @@ void GameHandler::registerRemainingOpcodes() {
         packet.skipAll();
     };
     dispatchTable_[Opcode::SMSG_PET_NAME_INVALID] = [this](network::Packet& packet) {
-        addUIError("That pet name is invalid. Please choose a different name.");
-        raiseUiError("That pet name is invalid. Please choose a different name.");
+        // 4.1644: AC SendPetNameInvalid writes uint32 PetNameInvalidReason
+        // (SharedDefines.h), the name, and a declined-names flag; the reason
+        // picks the message instead of one generic line for all of them.
+        const char* msg = "That pet name is invalid. Please choose a different name.";
+        if (!isPreWotlk() && packet.hasRemaining(4)) {
+            switch (packet.readUInt32()) {
+                case 2:  msg = "You must enter a name."; break;
+                case 3:  msg = "That name is too short."; break;
+                case 4:  msg = "That name is too long."; break;
+                case 6:  msg = "You cannot mix languages in a name."; break;
+                case 7:  msg = "That name contains profanity."; break;
+                case 8:  msg = "That name is reserved."; break;
+                case 11: msg = "A name cannot have the same letter three times in a row."; break;
+                case 12: msg = "A name cannot contain spaces or symbols there."; break;
+                case 13: msg = "A name cannot contain consecutive spaces."; break;
+                default: break;
+            }
+        }
+        addUIError(msg);
+        raiseUiError(msg);
         packet.skipAll();
     };
     // Classic 1.12: PackedGUID + 19×uint32 itemEntries (EQUIPMENT_SLOT_END=19)
@@ -2528,6 +2890,32 @@ void GameHandler::registerRemainingOpcodes() {
     };
     // Same wire format as SMSG_COMPRESSED_MOVES: uint8 size + uint16 opcode + payload[]
     dispatchTable_[Opcode::SMSG_MULTIPLE_MOVES] = [this](network::Packet& packet) {
+        // AC 4e80596 Player::SendInitialPacketsAfterAddToMap writes SMSG_MULTIPLE_MOVES uncompressed as a
+        // uint32 byte count (size - 4) followed by entries of uint8 size (opcode + payload) + uint16 opcode + payload.
+        // Its sub-opcodes are SMSG_FORCE_MOVE_ROOT / SMSG_MOVE_FEATHER_FALL / SMSG_MOVE_WATER_WALK / SMSG_MOVE_SET_HOVER,
+        // which the compressed-moves decoder only logged as unhandled (a ghost's water walk 8326 or a rooted character
+        // after a login or teleport was never applied); each entry now re-enters the normal dispatch.
+        if (isActiveExpansion("wotlk")) {
+            const auto& d = packet.getData();
+            const size_t start = packet.getReadPos();
+            if (d.size() >= start + 4) {
+                const uint32_t declared = static_cast<uint32_t>(d[start]) | (static_cast<uint32_t>(d[start + 1]) << 8) |
+                                          (static_cast<uint32_t>(d[start + 2]) << 16) | (static_cast<uint32_t>(d[start + 3]) << 24);
+                const size_t end = std::min(d.size(), start + 4 + static_cast<size_t>(declared));
+                size_t pos = start + 4;
+                std::vector<network::Packet> subs;
+                while (pos + 3 <= end) {
+                    const uint8_t subSize = d[pos];
+                    if (subSize < 2 || pos + 1 + subSize > end) break;
+                    const uint16_t subOpcode = static_cast<uint16_t>(d[pos + 1]) | (static_cast<uint16_t>(d[pos + 2]) << 8);
+                    subs.emplace_back(subOpcode, std::vector<uint8_t>(d.begin() + pos + 3, d.begin() + pos + 1 + subSize));
+                    pos += 1 + subSize;
+                }
+                for (auto& sub : std::views::reverse(subs)) enqueueIncomingPacketFront(std::move(sub));
+                packet.skipAll();
+                return;
+            }
+        }
         // Same wire format as SMSG_COMPRESSED_MOVES: uint8 size + uint16 opcode + payload[]
         if (movementHandler_) movementHandler_->handleCompressedMoves(packet);
     };
@@ -2573,8 +2961,8 @@ void GameHandler::registerRemainingOpcodes() {
     dispatchTable_[Opcode::SMSG_PROPOSE_LEVEL_GRANT] = [this](network::Packet& packet) {
         // Recruit-A-Friend: a mentor is offering to grant you a level.
         // HandleGrantLevel writes GetPackGUID(), so this is packed.
-        if (packet.hasRemaining(1)) {
-            uint64_t mentorGuid = packet.readPackedGuid();
+        // AC-layout: SMSG_PROPOSE_LEVEL_GRANT AzerothCore 4e80596 HandleGrantLevel: data2 << _player->GetPackGUID()
+        if (uint64_t mentorGuid = 0; parsePackedGuidNotice(packet, mentorGuid)) {   // 4.1903 notice_packets.cpp
             std::string mentorName;
             auto ent = entityController_->getEntityManager().getEntity(mentorGuid);
             if (auto* unit = dynamic_cast<Unit*>(ent.get())) mentorName = unit->getName();
@@ -2582,6 +2970,10 @@ void GameHandler::registerRemainingOpcodes() {
             addSystemChatMessage(mentorName.empty()
                 ? "A player is offering to grant you a level."
                 : (mentorName + " is offering to grant you a level."));
+            // kept for AcceptLevelGrant (CMSG_ACCEPT_LEVEL_GRANT names the mentor), and announced as the
+            // original UI's LEVEL_GRANT_PROPOSED(name) that shows the LEVEL_GRANT_PROPOSED static popup.
+            levelGrantMentorGuid_ = mentorGuid;
+            fireAddonEvent("LEVEL_GRANT_PROPOSED", {mentorName});
         }
         packet.skipAll();
     };
@@ -2590,24 +2982,16 @@ void GameHandler::registerRemainingOpcodes() {
     // SMSG_REPORT_PVP_AFK_RESULT - moved to SocialHandler::registerOpcodes
     dispatchTable_[Opcode::SMSG_RESPOND_INSPECT_ACHIEVEMENTS] = [this](network::Packet& packet) {
         loadAchievementNameCache();
-        if (!packet.hasRemaining(1)) return;
-        uint64_t inspectedGuid = packet.readPackedGuid();
+        // parseRespondInspectAchievements (session_packets.cpp). The criteria records carry two packed guids
+        // (AchievementMgr::BuildAllDataPacket); they were read here as a fixed uint64 and two words, which lost the
+        // records after the first.
+        uint64_t inspectedGuid = 0;
+        AchievementDataBlock block;
+        parseRespondInspectAchievements(packet, inspectedGuid, block);
         if (inspectedGuid == 0) { packet.skipAll(); return; }
         std::unordered_map<uint32_t, uint32_t> achievements;
-        while (packet.hasRemaining(4)) {
-            uint32_t id = packet.readUInt32();
-            if (id == 0xFFFFFFFF) break;
-            if (!packet.hasRemaining(4)) break;
-            // Kept rather than skipped: the comparison tab prints the date each
-            // row was earned beside it.
-            achievements[id] = packet.readUInt32();
-        }
-        while (packet.hasRemaining(4)) {
-            uint32_t id = packet.readUInt32();
-            if (id == 0xFFFFFFFF) break;
-            if (!packet.hasRemaining(16)) break;
-            packet.readUInt64(); packet.readUInt32(); packet.readUInt32();
-        }
+        // Kept rather than skipped: the comparison tab prints the date each row was earned beside it.
+        for (const auto& [id, date] : block.earned) achievements[id] = date;
         inspectedPlayerAchievements_[inspectedGuid] = std::move(achievements);
         LOG_INFO("SMSG_RESPOND_INSPECT_ACHIEVEMENTS: guid=0x", std::hex, inspectedGuid, std::dec,
                  " achievements=", inspectedPlayerAchievements_[inspectedGuid].size());
@@ -2615,21 +2999,42 @@ void GameHandler::registerRemainingOpcodes() {
         // without it the panel sat on whatever it had when it opened.
         fireAddonEvent("INSPECT_ACHIEVEMENT_READY", {});
     };
-    dispatchTable_[Opcode::SMSG_ON_CANCEL_EXPECTED_RIDE_VEHICLE_AURA] = [this](network::Packet& packet) {
-        const bool wasRiding = vehicleId_ != 0;
-        vehicleId_ = 0;  // Vehicle ride cancelled; clear UI
-        if (vehicleStateCallback_) {
-            vehicleStateCallback_(false, 0);
-        }
-        if (wasRiding) {
-            fireAddonEvent("VEHICLE_UPDATE", {});
-            fireAddonEvent("UNIT_EXITED_VEHICLE", {"player"});
-            fireAddonEvent("UPDATE_BONUS_ACTIONBAR", {});
-        }
+    // Empty, and not a dismount: AzerothCore sends it in Unit::_EnterVehicle
+    // just before the player is seated, and right after SMSG_PLAYER_VEHICLE_DATA
+    // when the player's own multi-passenger mount gets its vehicle kit
+    // (AuraEffect::HandleAuraControlVehicle / Unit::CreateVehicleKit). It tells
+    // the client to drop the "expected ride" it holds for a spell click. Read as
+    // "ride cancelled" it cleared the vehicle id the packet before had just set,
+    // so the owner of a two-seat mount lost its vehicle bar and was told
+    // UNIT_EXITED_VEHICLE the moment it mounted. Leaving is reported by
+    // SMSG_PLAYER_VEHICLE_DATA with id 0.
+    dispatchTable_[Opcode::SMSG_ON_CANCEL_EXPECTED_RIDE_VEHICLE_AURA] = [](network::Packet& packet) {
+        LOG_DEBUG("SMSG_ON_CANCEL_EXPECTED_RIDE_VEHICLE_AURA");
         packet.skipAll();
     };
     // uint32 type (0=normal, 1=heavy, 2=tired/restricted) + uint32 minutes played
     dispatchTable_[Opcode::SMSG_PLAY_TIME_WARNING] = [this](network::Packet& packet) {
+        // AzerothCore 4e80596 (WorldPackets::Misc::PlayTimeWarning): uint32 PlayTimeFlag
+        // mask + int32 play time remaining in seconds. The reader below took a small type
+        // and minutes played, so the countdown read as hours of play.
+        if (isActiveExpansion("wotlk")) {
+            if (!packet.hasRemaining(8)) { packet.skipAll(); return; }
+            const uint32_t flags = packet.readUInt32();
+            const int32_t remainingSec = static_cast<int32_t>(packet.readUInt32());
+            char buf[160];
+            if (flags & 0x80000000u) {          // PTF_UNHEALTHY_TIME
+                std::snprintf(buf, sizeof(buf), "[Tired] You have been playing for too long; experience and loot are reduced.");
+            } else if (flags & (0x1000u | 0x2000u)) { // PTF_APPROACHING_PARTIAL / NO_PLAY_TIME
+                const int32_t minutes = std::max<int32_t>(0, remainingSec) / 60;
+                std::snprintf(buf, sizeof(buf), "[Play Time] %d minute%s of healthy play time left.",
+                              minutes, minutes == 1 ? "" : "s");
+            } else {
+                return;
+            }
+            addSystemChatMessage(buf);
+            addUIError(buf);
+            return;
+        }
         // uint32 type (0=normal, 1=heavy, 2=tired/restricted) + uint32 minutes played
         if (packet.hasRemaining(4)) {
             uint32_t warnType = packet.readUInt32();
@@ -2672,14 +3077,12 @@ void GameHandler::registerRemainingOpcodes() {
         //   Followed by equipped item display IDs (11 × uint32) if casterGuid != 0
         // Purpose: tells client how to render the image (same appearance as caster).
         // We parse the GUIDs so units render correctly via their existing display IDs.
-        if (!packet.hasRemaining(8)) return;
-        uint64_t mirrorGuid = packet.readUInt64();
-        if (!packet.hasRemaining(4)) return;
-        uint32_t displayId  = packet.readUInt32();
-        if (!packet.hasRemaining(3)) return;
-        /*uint8_t raceId   =*/ packet.readUInt8();
-        /*uint8_t gender   =*/ packet.readUInt8();
-        /*uint8_t classId  =*/ packet.readUInt8();
+        // AC WorldSession::HandleMirrorImageDataRequest; parseMirrorImageData reads the whole
+        // appearance and item block (notice_packets.cpp), which the old read left on the wire.
+        MirrorImageData mi;
+        if (!parseMirrorImageData(packet, mi)) return;
+        const uint64_t mirrorGuid = mi.guid;
+        const uint32_t displayId = mi.displayId;
         // Apply display ID to the mirror image unit so it renders correctly
         if (mirrorGuid != 0 && displayId != 0) {
             auto entity = entityController_->getEntityManager().getEntity(mirrorGuid);
@@ -2702,12 +3105,10 @@ void GameHandler::registerRemainingOpcodes() {
         // time and the handler never ran once. The event was written down as
         // never fired, which was true and was the symptom rather than the
         // cause.
-        if (!packet.hasRemaining(12)) {
+        uint32_t bfBattleId = 0, bfZoneId = 0, expireTime = 0;   // 4.1894 AC SendBfInvitePlayerToWar
+        if (!parseU32TripleNotice(packet, bfBattleId, bfZoneId, expireTime)) {
             packet.skipAll(); return;
         }
-        const uint32_t bfBattleId = packet.readUInt32();
-        const uint32_t bfZoneId   = packet.readUInt32();
-        const uint32_t expireTime = packet.readUInt32();
         (void)expireTime;
         bfMgrBattleId_ = bfBattleId;
         // Store the invitation so the UI can show a prompt
@@ -2758,11 +3159,11 @@ void GameHandler::registerRemainingOpcodes() {
         // uint32 battleId + uint8 warmup - five bytes, and this required
         // twenty. Same shape as the entry invite above: never ran, and the
         // event it fires was recorded as one the server never sends.
-        if (!packet.hasRemaining(5)) {
+        uint32_t bfId = 0; uint8_t warmupByte = 0;   // 4.1894 AC SendBfInvitePlayerToQueue (parseU32U8Notice)
+        if (!parseU32U8Notice(packet, bfId, warmupByte)) {
             packet.skipAll(); return;
         }
-        const uint32_t bfId = packet.readUInt32();
-        const bool warmup = packet.readUInt8() != 0;
+        const bool warmup = warmupByte != 0;
         bfMgrBattleId_ = bfId;
         bfMgrInvitePending_ = true;
         bfMgrZoneId_        = bfId;
@@ -2790,11 +3191,18 @@ void GameHandler::registerRemainingOpcodes() {
         uint32_t bfId2    = packet.readUInt32();
         /*uint32_t teamId =*/ packet.readUInt32();
         uint8_t accepted  = packet.readUInt8();
-        /*uint8_t logging =*/ packet.readUInt8();
+        const uint8_t logging = packet.readUInt8();
         uint8_t result    = packet.readUInt8();
         (void)bfId2;
         if (accepted) {
             addSystemChatMessage("You have joined the battlefield queue.");
+        } else if (!isPreWotlk()) {
+            // 4.1644: AC SendBfQueueInviteResponse has no error code - the
+            // last byte is a constant warmup 1 (read below as "Not in a
+            // group." on every refusal). The second byte is "logging in":
+            // 0 means the battlefield is full.
+            addSystemChatMessage(logging == 0 ? "Battlefield: The battlefield is full."
+                                              : "Battlefield: You cannot queue for this battlefield.");
         } else {
             static const char* kBfQueueErrors[] = {
                 "Queued for battlefield.", "Not in a group.", "Level too high.",
@@ -2843,11 +3251,12 @@ void GameHandler::registerRemainingOpcodes() {
         // This guarded seventeen and read a guid, two thirty-two-bit fields and
         // a flag, so it never ran once - and the reason it treated as a small
         // enum is a bit mask, which would have named the wrong thing if it had.
-        if (!packet.hasRemaining(7)) { packet.skipAll(); return; }
-        const uint32_t battleId = packet.readUInt32();
-        const uint8_t reason = packet.readUInt8();
-        const uint8_t battleStatus = packet.readUInt8();
-        const uint8_t relocated = packet.readUInt8();
+        U32ThreeBytesData ej;   // 4.1894 AC WorldSession::SendBfLeaveMessage (parseU32ThreeBytes)
+        if (!parseU32ThreeBytes(packet, ej)) { packet.skipAll(); return; }
+        const uint32_t battleId = ej.value;
+        const uint8_t reason = ej.a;
+        const uint8_t battleStatus = ej.b;
+        const uint8_t relocated = ej.c;
         packet.skipAll();
 
         constexpr uint8_t kClose = 0x01, kExited = 0x08, kLowLevel = 0x10;
@@ -2914,6 +3323,16 @@ void GameHandler::registerRemainingOpcodes() {
         LOG_INFO("SMSG_CALENDAR_SEND_EVENT: '", calendarEventDetail_.title,
                  "' with ", calendarEventDetail_.invitees.size(), " invitee(s)");
         if (addonEventCallback_) addonEventCallback_("CALENDAR_UPDATE_EVENT", {});
+        // AC CalendarMgr::SendCalendarEvent's sendType: GET (0) answers CalendarOpenEvent and Blizzard_Calendar's
+        // CALENDAR_OPEN_EVENT (calendarType) shows it; ADD (1) / COPY (2) confirm a created event, and
+        // CALENDAR_NEW_EVENT (isCopy) closes the create frame.
+        if (addonEventCallback_) {
+            const auto& ev = calendarEventDetail_;
+            if (ev.sendType == 0)
+                addonEventCallback_("CALENDAR_OPEN_EVENT", {ev.type == 4 ? "GUILD_ANNOUNCEMENT"
+                                                            : (ev.flags & 0x0400u) ? "GUILD_EVENT" : "PLAYER"});
+            else addonEventCallback_("CALENDAR_NEW_EVENT", {eventBool(ev.sendType == 2)});
+        }
         packet.skipAll();
     };
 
@@ -2944,7 +3363,7 @@ void GameHandler::registerRemainingOpcodes() {
     };
     // uint32 numPending - number of unacknowledged calendar invites
     dispatchTable_[Opcode::SMSG_CALENDAR_SEND_NUM_PENDING] = [this](network::Packet& packet) {
-        // uint32 numPending - number of unacknowledged calendar invites
+        // uint32 numPending - number of unacknowledged calendar invites (AC WorldSession::HandleCalendarGetNumPending)
         if (packet.hasRemaining(4)) {
             uint32_t numPending = packet.readUInt32();
             const bool countChanged = (calendarPendingInvites_ != numPending);
@@ -2966,158 +3385,197 @@ void GameHandler::registerRemainingOpcodes() {
             LOG_DEBUG("SMSG_CALENDAR_SEND_NUM_PENDING: ", numPending, " pending invites");
         }
     };
-    // uint32 command + uint8 result + cstring info
-    // result 0 = success; non-zero = error code
-    // command values: 0=add,1=get,2=guild_filter,3=arena_team,4=update,5=remove,
-    //                 6=copy,7=invite,8=rsvp,9=remove_invite,10=status,11=moderator_status
+    // the calendar packets below are read by the parse* functions in calendar_data.cpp, each in the order
+    // AzerothCore 4e80596's CalendarMgr (or WorldSession / Guild) writes it, and tested against that order in
+    // tools/tests/wotlk_server_packets_ac_test.cpp. AC CalendarMgr::SendCalendarCommandResult: uint32 0, uint8 0,
+    // cstring parameter (only for the errors that name someone - 4, 10, 13 - else one zero byte), uint32 error.
     dispatchTable_[Opcode::SMSG_CALENDAR_COMMAND_RESULT] = [this](network::Packet& packet) {
-        // uint32 command + uint8 result + cstring info
-        // result 0 = success; non-zero = error code
-        // command values: 0=add,1=get,2=guild_filter,3=arena_team,4=update,5=remove,
-        //                 6=copy,7=invite,8=rsvp,9=remove_invite,10=status,11=moderator_status
-        if (!packet.hasRemaining(5)) {
-            packet.skipAll(); return;
-        }
-        /*uint32_t command =*/ packet.readUInt32();
-        uint8_t result    = packet.readUInt8();
-        std::string info  = (packet.hasData()) ? packet.readString() : "";
-        if (result != 0) {
-            // Map common calendar error codes to friendly strings
-            static const char* kCalendarErrors[] = {
-                "",
-                "Calendar: Internal error.",           // 1 = CALENDAR_ERROR_INTERNAL
-                "Calendar: Guild event limit reached.",// 2
-                "Calendar: Event limit reached.",      // 3
-                "Calendar: You cannot invite that player.", // 4
-                "Calendar: No invites remaining.",     // 5
-                "Calendar: Invalid date.",             // 6
-                "Calendar: Cannot invite yourself.",   // 7
-                "Calendar: Cannot modify this event.", // 8
-                "Calendar: Not invited.",              // 9
-                "Calendar: Already invited.",          // 10
-                "Calendar: Player not found.",         // 11
-                "Calendar: Not enough focus.",         // 12
-                "Calendar: Event locked.",             // 13
-                "Calendar: Event deleted.",            // 14
-                "Calendar: Not a moderator.",          // 15
-            };
-            const char* errMsg = (result < 16) ? kCalendarErrors[result]
-                                               : "Calendar: Command failed.";
-            if (errMsg && errMsg[0] != '\0') addSystemChatMessage(errMsg);
-            else if (!info.empty()) addSystemChatMessage("Calendar: " + info);
-        }
-        packet.skipAll();
-    };
-    // Rich notification: eventId(8) + title(cstring) + eventTime(8) + flags(4) +
-    //                   eventType(1) + dungeonId(4) + inviteId(8) + status(1) + rank(1) +
-    //                   isGuildEvent(1) + inviterGuid(8)
-    dispatchTable_[Opcode::SMSG_CALENDAR_EVENT_INVITE_ALERT] = [this](network::Packet& packet) {
-        // eventId(8) + title(cstring) + eventTime(4, packed) + flags(4) +
-        // eventType(4) + dungeonId(4, signed) + inviteId(8) + status(1) +
-        // rank(1) + creatorGuid(packed) + senderGuid(packed).
-        //
-        // Only the id and the title are read; the rest is skipped. The widths
-        // written here before were a different shape - an eight-byte time, a
-        // one-byte type, an isGuildEvent that is not sent, and two full guids
-        // where the wire has packed ones - which would misread everything past
-        // the title for whoever went to use it.
-        if (!packet.hasRemaining(9)) {
-            packet.skipAll(); return;
-        }
-        /*uint64_t eventId =*/ packet.readUInt64();
-        std::string title = (packet.hasData()) ? packet.readString() : "";
-        packet.skipAll(); // consume remaining fields
-        if (!title.empty()) {
-            addSystemChatMessage("Calendar invite: " + title);
-        } else {
-            addSystemChatMessage("You have a new calendar invite.");
-        }
-        if (calendarPendingInvites_ < 255) ++calendarPendingInvites_;
-        // Same indicator, and this is the path that matters most: an invite
-        // arriving mid-session is exactly when the button has to light up.
-        if (addonEventCallback_)
-            addonEventCallback_("CALENDAR_UPDATE_PENDING_INVITES", {});
-        LOG_INFO("SMSG_CALENDAR_EVENT_INVITE_ALERT: title='", title, "'");
-    };
-    // Sent when an event invite's RSVP status changes for the local player
-    // Format: inviteId(8) + eventId(8) + eventType(1) + flags(4) +
-    //         inviteTime(8) + status(1) + rank(1) + isGuildEvent(1) + title(cstring)
-    dispatchTable_[Opcode::SMSG_CALENDAR_EVENT_STATUS] = [this](network::Packet& packet) {
-        // Sent when an event invite's RSVP status changes for the local player
-        // Format: inviteId(8) + eventId(8) + eventType(1) + flags(4) +
-        //         inviteTime(8) + status(1) + rank(1) + isGuildEvent(1) + title(cstring)
-        if (!packet.hasRemaining(31)) {
-            packet.skipAll(); return;
-        }
-        /*uint64_t inviteId =*/ packet.readUInt64();
-        /*uint64_t eventId  =*/ packet.readUInt64();
-        /*uint8_t  evType   =*/ packet.readUInt8();
-        /*uint32_t flags    =*/ packet.readUInt32();
-        /*uint64_t invTime  =*/ packet.readUInt64();
-        uint8_t status     = packet.readUInt8();
-        /*uint8_t rank      =*/ packet.readUInt8();
-        /*uint8_t isGuild   =*/ packet.readUInt8();
-        std::string evTitle = (packet.hasData()) ? packet.readString() : "";
-        // status: 0=Invited,1=Accepted,2=Declined,3=Confirmed,4=Out,5=Standby,6=SignedUp,7=Not Signed Up,8=Tentative
-        static const char* kRsvpStatus[] = {
-            "invited", "accepted", "declined", "confirmed",
-            "out", "on standby", "signed up", "not signed up", "tentative"
+        CalendarCommandResult r;
+        if (!parseCalendarCommandResult(packet, r)) { packet.skipAll(); return; }
+        const std::string& param = r.param;
+        const uint32_t error = r.error;
+        // GlobalStrings CALENDAR_ERROR_* by CalendarError.
+        static const struct { uint32_t code; const char* text; } kErrors[] = {
+            {1, "Guild events exceeded."}, {2, "You have created too many events."},
+            {3, "You have too many invites."}, {4, "%s has too many invites."},
+            {5, "You don't have permission to do that."}, {6, "That event no longer exists."},
+            {7, "You are not invited to this event."}, {8, "Internal calendar error."},
+            {9, "You are not in a guild."}, {10, "%s has already been invited."},
+            {11, "Cannot find player."}, {12, "You cannot invite players of the opposite faction."},
+            {13, "%s is ignoring you."}, {14, "You have reached the maximum number of invites."},
+            {16, "Invalid date."}, {17, "Invalid time."}, {19, "Your event needs a title."},
+            {20, "That event has already passed."}, {21, "That event is locked."},
+            {22, "You cannot remove the event's creator."}, {24, "The calendar is disabled."},
+            {25, "Your account is restricted."}, {26, "Arena team events exceeded."},
+            {27, "You are not high enough level to use the calendar."}, {28, "You are squelched."},
+            {29, "You are not invited."}, {36, "That event is on another realm."},
+            {37, "That invite is on another realm."}, {38, "You cannot invite guild members to guild events."},
+            {39, "Invalid sign-up."}, {40, "You are not a moderator of this event."},
         };
-        const char* statusStr = (status < 9) ? kRsvpStatus[status] : "unknown";
-        if (!evTitle.empty()) {
-            char buf[256];
-            std::snprintf(buf, sizeof(buf), "Calendar event '%s': your RSVP is %s.",
-                          evTitle.c_str(), statusStr);
-            addSystemChatMessage(buf);
+        for (const auto& row : kErrors) {
+            if (row.code != error) continue;
+            char buf[192];
+            std::snprintf(buf, sizeof(buf), row.text, param.c_str());
+            // Blizzard_Calendar's CALENDAR_UPDATE_ERROR (message) shows the CALENDAR_ERROR popup.
+            if (addonEventCallback_) fireAddonEvent("CALENDAR_UPDATE_ERROR", {buf});
+            else addSystemChatMessage(buf);
+            break;
         }
-        // The chat line is the whole of it, deliberately. framexml_event_gap
-        // pairs this message with CALENDAR_UPDATE_EVENT on the words they
-        // share, but an RSVP changing is CALENDAR_UPDATE_INVITE_LIST in
-        // retail - and both are read by a calendar that would re-read nothing,
-        // since no event list is kept here for either to draw from.
+        if (addonEventCallback_) addonEventCallback_("CALENDAR_ACTION_PENDING", {"0"});
+        LOG_INFO("SMSG_CALENDAR_COMMAND_RESULT: error ", error, param.empty() ? "" : " (" + param + ")");
+    };
+    // AC CalendarMgr::SendCalendarEventInviteAlert (parseCalendarEventInviteAlert). The invite and its event join
+    // the calendar this client holds.
+    dispatchTable_[Opcode::SMSG_CALENDAR_EVENT_INVITE_ALERT] = [this](network::Packet& packet) {
+        CalendarInviteAlert a;
+        if (!parseCalendarEventInviteAlert(packet, a)) { packet.skipAll(); return; }
+        const CalendarEvent& ev = a.event;
+        const CalendarInvite& inv = a.invite;
+        auto& events = calendarData_.events;
+        auto e = std::find_if(events.begin(), events.end(), [&](const auto& x) { return x.eventId == ev.eventId; });
+        if (e == events.end()) events.push_back(ev); else *e = ev;
+        auto& invites = calendarData_.invites;
+        auto i = std::find_if(invites.begin(), invites.end(), [&](const auto& x) { return x.eventId == inv.eventId; });
+        if (i == invites.end()) invites.push_back(inv); else *i = inv;
+        if (ev.creatorGuid != playerGuid) {
+            addSystemChatMessage(ev.title.empty() ? std::string("You have a new calendar invite.") : "Calendar invite: " + ev.title);
+            if (calendarPendingInvites_ < 255) ++calendarPendingInvites_;
+        }
+        if (addonEventCallback_) {
+            addonEventCallback_("CALENDAR_UPDATE_EVENT_LIST", {});
+            addonEventCallback_("CALENDAR_UPDATE_PENDING_INVITES", {});
+        }
+        LOG_INFO("SMSG_CALENDAR_EVENT_INVITE_ALERT: '", ev.title, "'");
+    };
+    // AC CalendarMgr::SendCalendarEventStatus (parseCalendarEventStatus), to everyone related to the event: the
+    // open event's row and, for this player, the invite.
+    dispatchTable_[Opcode::SMSG_CALENDAR_EVENT_STATUS] = [this](network::Packet& packet) {
+        CalendarStatusUpdate s;
+        if (!parseCalendarEventStatus(packet, s)) { packet.skipAll(); return; }
+        if (calendarEventDetail_.eventId == s.eventId)
+            for (auto& row : calendarEventDetail_.invitees)
+                if (row.guid == s.invitee) { row.status = s.status; row.rank = s.rank; row.statusTime = s.statusTime; }
+        if (s.invitee == playerGuid)
+            for (auto& inv : calendarData_.invites)
+                if (inv.eventId == s.eventId) { inv.status = s.status; inv.rank = s.rank; }
+        if (addonEventCallback_) {
+            addonEventCallback_("CALENDAR_UPDATE_INVITE_LIST", {});
+            if (s.invitee == playerGuid) addonEventCallback_("CALENDAR_UPDATE_EVENT_LIST", {});
+        }
+    };
+    // AC CalendarMgr::SendCalendarEventInvite (parseCalendarEventInvite).
+    dispatchTable_[Opcode::SMSG_CALENDAR_EVENT_INVITE] = [this](network::Packet& packet) {
+        CalendarInviteUpdate u;
+        if (!parseCalendarEventInvite(packet, u)) { packet.skipAll(); return; }
+        if (calendarEventDetail_.eventId == u.eventId || !u.eventId) {
+            auto& rows = calendarEventDetail_.invitees;
+            auto it = std::find_if(rows.begin(), rows.end(), [&](const auto& x) { return x.guid == u.row.guid; });
+            if (it == rows.end()) rows.push_back(u.row); else *it = u.row;
+        }
+        if (addonEventCallback_) addonEventCallback_("CALENDAR_UPDATE_INVITE_LIST", {});
+    };
+    // AC CalendarMgr::SendCalendarEventInviteRemove (parseCalendarEventInviteRemoved).
+    dispatchTable_[Opcode::SMSG_CALENDAR_EVENT_INVITE_REMOVED] = [this](network::Packet& packet) {
+        CalendarInviteRemoved r;
+        if (!parseCalendarEventInviteRemoved(packet, r)) { packet.skipAll(); return; }
+        if (calendarEventDetail_.eventId == r.eventId)
+            std::erase_if(calendarEventDetail_.invitees, [&](const auto& x) { return x.guid == r.invitee; });
+        if (addonEventCallback_) addonEventCallback_("CALENDAR_UPDATE_INVITE_LIST", {});
+    };
+    // AC CalendarMgr::SendCalendarEventInviteRemoveAlert (parseCalendarEventInviteRemovedAlert): this player's
+    // invite is gone.
+    dispatchTable_[Opcode::SMSG_CALENDAR_EVENT_INVITE_REMOVED_ALERT] = [this](network::Packet& packet) {
+        CalendarInviteRemovedAlert r;
+        if (!parseCalendarEventInviteRemovedAlert(packet, r)) { packet.skipAll(); return; }
+        std::erase_if(calendarData_.invites, [&](const auto& x) { return x.eventId == r.eventId; });
+        std::erase_if(calendarData_.events, [&](const auto& x) { return x.eventId == r.eventId; });
+        addSystemChatMessage("You have been removed from a calendar event.");
+        if (addonEventCallback_) addonEventCallback_("CALENDAR_UPDATE_EVENT_LIST", {});
+    };
+    // AC CalendarMgr::SendCalendarEventUpdateAlert (parseCalendarEventUpdatedAlert).
+    dispatchTable_[Opcode::SMSG_CALENDAR_EVENT_UPDATED_ALERT] = [this](network::Packet& packet) {
+        CalendarEventUpdate u;
+        if (!parseCalendarEventUpdatedAlert(packet, u)) { packet.skipAll(); return; }
+        for (auto& ev : calendarData_.events)
+            if (ev.eventId == u.eventId) {
+                ev.flags = u.flags; ev.eventTimePacked = u.eventTimePacked; ev.eventTime = unpackWowPackedTime(u.eventTimePacked);
+                ev.type = u.type; ev.dungeonId = u.dungeonId; ev.title = u.title;
+            }
+        if (calendarEventDetail_.eventId == u.eventId) {
+            auto& d = calendarEventDetail_;
+            d.flags = u.flags; d.eventTimePacked = u.eventTimePacked; d.eventTime = unpackWowPackedTime(u.eventTimePacked);
+            d.type = u.type; d.dungeonId = u.dungeonId; d.title = u.title; d.description = u.description;
+            d.repeatOption = u.repeatOption; d.maxInvites = u.maxInvites;
+        }
+        if (addonEventCallback_) {
+            addonEventCallback_("CALENDAR_UPDATE_EVENT_LIST", {});
+            if (calendarEventDetail_.eventId == u.eventId) addonEventCallback_("CALENDAR_UPDATE_EVENT", {});
+        }
+    };
+    // AC CalendarMgr::SendCalendarEventRemovedAlert (parseCalendarEventRemovedAlert).
+    dispatchTable_[Opcode::SMSG_CALENDAR_EVENT_REMOVED_ALERT] = [this](network::Packet& packet) {
+        CalendarEventRemoved r;
+        if (!parseCalendarEventRemovedAlert(packet, r)) { packet.skipAll(); return; }
+        const uint64_t eventId = r.eventId;
+        std::erase_if(calendarData_.invites, [&](const auto& x) { return x.eventId == eventId; });
+        std::erase_if(calendarData_.events, [&](const auto& x) { return x.eventId == eventId; });
+        const bool open = calendarEventDetail_.eventId == eventId;
+        if (open) calendarEventDetail_ = CalendarEventDetail{};
+        if (addonEventCallback_) {
+            addonEventCallback_("CALENDAR_UPDATE_EVENT_LIST", {});
+            if (open) addonEventCallback_("CALENDAR_CLOSE_EVENT", {});
+        }
+    };
+    // AC CalendarMgr::SendCalendarEventModeratorStatusAlert (parseCalendarEventModeratorStatus).
+    dispatchTable_[Opcode::SMSG_CALENDAR_EVENT_MODERATOR_STATUS_ALERT] = [this](network::Packet& packet) {
+        CalendarModeratorStatus m;
+        if (!parseCalendarEventModeratorStatus(packet, m)) { packet.skipAll(); return; }
+        if (calendarEventDetail_.eventId == m.eventId)
+            for (auto& row : calendarEventDetail_.invitees) if (row.guid == m.invitee) row.rank = m.rank;
+        if (m.invitee == playerGuid)
+            for (auto& inv : calendarData_.invites) if (inv.eventId == m.eventId) inv.rank = m.rank;
+        if (addonEventCallback_) addonEventCallback_("CALENDAR_UPDATE_INVITE_LIST", {});
+    };
+    // No payload (AC CalendarMgr::SendCalendarClearPendingAction): the request the interface was waiting on is done.
+    dispatchTable_[Opcode::SMSG_CALENDAR_CLEAR_PENDING_ACTION] = [this](network::Packet& packet) {
+        if (addonEventCallback_) addonEventCallback_("CALENDAR_ACTION_PENDING", {"0"});
         packet.skipAll();
     };
-    // uint64 inviteId + uint64 eventId + uint32 mapId + uint32 difficulty + uint64 resetTime
-    dispatchTable_[Opcode::SMSG_CALENDAR_RAID_LOCKOUT_ADDED] = [this](network::Packet& packet) {
-        // uint64 inviteId + uint64 eventId + uint32 mapId + uint32 difficulty + uint64 resetTime
-        if (packet.hasRemaining(28)) {
-            /*uint64_t inviteId =*/ packet.readUInt64();
-            /*uint64_t eventId  =*/ packet.readUInt64();
-            uint32_t mapId     = packet.readUInt32();
-            uint32_t difficulty = packet.readUInt32();
-            /*uint64_t resetTime =*/ packet.readUInt64();
-            std::string mapLabel = getMapName(mapId);
-            if (mapLabel.empty()) mapLabel = "map #" + std::to_string(mapId);
-            static const char* kDiff[] = {"Normal","Heroic","25-Man","25-Man Heroic"};
-            const char* diffStr = (difficulty < 4) ? kDiff[difficulty] : nullptr;
-            std::string msg = "Calendar: Raid lockout added for " + mapLabel;
-            if (diffStr) msg += std::string(" (") + diffStr + ")";
-            msg += '.';
-            addSystemChatMessage(msg);
-            LOG_DEBUG("SMSG_CALENDAR_RAID_LOCKOUT_ADDED: mapId=", mapId, " difficulty=", difficulty);
-        }
+    // AC Guild::MassInviteToEvent / ArenaTeam::MassInviteToEvent (same layout, parseCalendarMassInvite): the
+    // members to invite, kept until the event is created.
+    auto massInvite = [this](network::Packet& packet) {
+        parseCalendarMassInvite(packet, calendarMassInvitees_, 100);
+        if (addonEventCallback_) addonEventCallback_("CALENDAR_UPDATE_INVITE_LIST", {});
         packet.skipAll();
     };
-    // uint64 inviteId + uint64 eventId + uint32 mapId + uint32 difficulty
-    dispatchTable_[Opcode::SMSG_CALENDAR_RAID_LOCKOUT_REMOVED] = [this](network::Packet& packet) {
-        // uint64 inviteId + uint64 eventId + uint32 mapId + uint32 difficulty
-        if (packet.hasRemaining(20)) {
-            /*uint64_t inviteId =*/ packet.readUInt64();
-            /*uint64_t eventId  =*/ packet.readUInt64();
-            uint32_t mapId     = packet.readUInt32();
-            uint32_t difficulty = packet.readUInt32();
-            std::string mapLabel = getMapName(mapId);
-            if (mapLabel.empty()) mapLabel = "map #" + std::to_string(mapId);
-            static const char* kDiff[] = {"Normal","Heroic","25-Man","25-Man Heroic"};
-            const char* diffStr = (difficulty < 4) ? kDiff[difficulty] : nullptr;
-            std::string msg = "Calendar: Raid lockout removed for " + mapLabel;
-            if (diffStr) msg += std::string(" (") + diffStr + ")";
-            msg += '.';
-            addSystemChatMessage(msg);
-            LOG_DEBUG("SMSG_CALENDAR_RAID_LOCKOUT_REMOVED: mapId=", mapId,
-                      " difficulty=", difficulty);
-        }
+    dispatchTable_[Opcode::SMSG_CALENDAR_FILTER_GUILD] = massInvite;
+    dispatchTable_[Opcode::SMSG_CALENDAR_ARENA_TEAM] = massInvite;
+    // AC WorldSession::SendCalendarRaidLockout (parseCalendarRaidLockout): [packed time, ADDED only] uint32
+    // mapId, uint32 difficulty, uint32 seconds to reset, uint64 instance guid. The difficulty is named per map kind
+    // (raid 10/25 and heroic, dungeon normal/heroic) via lockoutDifficultyName.
+    auto calendarLockout = [this](network::Packet& packet, bool added) {
+        CalendarLockoutChange c;
+        if (!parseCalendarRaidLockout(packet, added, c)) { packet.skipAll(); return; }
+        const uint32_t mapId = c.lockout.mapId;
+        const uint32_t difficulty = c.lockout.difficulty;
+        const uint32_t resetSecs = c.lockout.secondsRemaining;
+        std::string mapLabel = getMapName(mapId);
+        if (mapLabel.empty()) mapLabel = "map #" + std::to_string(mapId);
+        const char* diffStr = lockoutDifficultyName(mapId, difficulty);
+        std::string msg = std::string("Calendar: Raid lockout ") + (added ? "added" : "removed") + " for " + mapLabel;
+        if (diffStr) msg += std::string(" (") + diffStr + ")";
+        msg += '.';
+        addSystemChatMessage(msg);
+        LOG_DEBUG("SMSG_CALENDAR_RAID_LOCKOUT_", added ? "ADDED" : "REMOVED", ": mapId=", mapId,
+                  " difficulty=", difficulty, " reset=", resetSecs);
+        if (addonEventCallback_) addonEventCallback_("CALENDAR_UPDATE_EVENT_LIST", {});
         packet.skipAll();
+    };
+    dispatchTable_[Opcode::SMSG_CALENDAR_RAID_LOCKOUT_ADDED] = [calendarLockout](network::Packet& packet) {
+        calendarLockout(packet, true);
+    };
+    dispatchTable_[Opcode::SMSG_CALENDAR_RAID_LOCKOUT_REMOVED] = [calendarLockout](network::Packet& packet) {
+        calendarLockout(packet, false);
     };
     // uint32 unixTime - server's current unix timestamp; use to sync gameTime_
     dispatchTable_[Opcode::SMSG_SERVERTIME] = [](network::Packet& packet) {
@@ -3188,17 +3646,29 @@ void GameHandler::registerRemainingOpcodes() {
         uint32_t ticketId = packet.readUInt32();
         std::string subject;
         std::string body;
+        std::string responseText;
+        if (!isPreWotlk()) {
+            // 4.1644: AC GmTicket::SendResponse writes uint32 responseId (1),
+            // uint32 ticketId, the ticket's own text, then the reply split into
+            // four cstrings of up to 3999 bytes (empty ones are a lone 0). No
+            // subject and no count: the layout below took the ticket id as the
+            // subject and the ticket text as the body, and lost the reply.
+            if (!packet.hasRemaining(4)) { packet.skipAll(); return; }
+            ticketId = packet.readUInt32();
+            if (packet.hasData()) subject = packet.readString();
+            for (int i = 0; i < 4 && packet.hasData(); ++i) responseText += packet.readString();
+        } else {
         if (packet.hasData()) subject = packet.readString();
         if (packet.hasData()) body    = packet.readString();
         uint32_t responseCount = 0;
         if (packet.hasRemaining(4))
             responseCount = packet.readUInt32();
-        std::string responseText;
         for (uint32_t i = 0; i < responseCount && i < 10; ++i) {
             if (packet.hasData()) {
                 std::string t = packet.readString();
                 if (i == 0) responseText = t;
             }
+        }
         }
         (void)ticketId;
         std::string msg;
@@ -3225,6 +3695,7 @@ void GameHandler::registerRemainingOpcodes() {
         LOG_INFO("SMSG_GMRESPONSE_RECEIVED: ticketId=", ticketId,
                  " subject='", subject, "'");
     };
+    // reviewed: AC WorldSession::HandleGMResponseResolve writes uint8 getSurvey.
     dispatchTable_[Opcode::SMSG_GMRESPONSE_STATUS_UPDATE] = [this](network::Packet& packet) {
         // One byte, and it is not a status: SendGMResponse writes
         // uint8(getSurvey), which asks whether to offer the survey now that the
@@ -3232,7 +3703,11 @@ void GameHandler::registerRemainingOpcodes() {
         // across five bytes, so it never ran once.
         if (packet.hasRemaining(1)) {
             const uint32_t ticketId = 0;
-            const uint8_t  status   = packet.readUInt8() ? 2u : 1u;
+            const uint8_t  getSurvey = packet.readUInt8();
+            const uint8_t  status   = getSurvey ? 2u : 1u;
+            // 4.1894 1 is EVENT_GMSURVEY_DISPLAY (UIParent loads Blizzard_GMSurveyUI and shows
+            // GMSurveyFrame), 0 EVENT_UPDATE_TICKET (AzerothCore Opcodes.h).
+            fireAddonEvent(getSurvey ? "GMSURVEY_DISPLAY" : "UPDATE_TICKET", {});
             const char* statusStr = (status == 1) ? "open"
                                   : (status == 2) ? "answered"
                                   : (status == 3) ? "needs more info"
@@ -3250,13 +3725,14 @@ void GameHandler::registerRemainingOpcodes() {
     // MSG_MOVE_SET_COLLISION_HGT is registered by MovementHandler below.
     // Client uses this outbound; treat inbound variant as no-op for robustness.
     registerSkipHandler(Opcode::MSG_MOVE_WORLDPORT_ACK);
-    // Observed custom server packet (8 bytes). Safe-consume for now.
-    registerSkipHandler(Opcode::MSG_MOVE_TIME_SKIPPED);
+    // MSG_MOVE_TIME_SKIPPED is registered by MovementHandler (AC HandleMoveTimeSkippedOpcode's relay).
     // loggingOut_ already cleared by cancelLogout(); this is server's confirmation
     // Not skipped: this is the server confirming a logout was called off, and
     // the interface hides its countdown on it. The client already cancels
     // optimistically in cancelLogout(), so the ack changes no state here - it
     // is the only thing that tells the interface the countdown is over.
+    // AC-layout: SMSG_LOGOUT_CANCEL_ACK - AzerothCore 4e80596 WorldPackets::Character::LogoutCancelAck is
+    // `ServerPacket(SMSG_LOGOUT_CANCEL_ACK, 0)` with no fields; nothing is read.
     dispatchTable_[Opcode::SMSG_LOGOUT_CANCEL_ACK] = [this](network::Packet& packet) {
         if (addonEventCallback_) addonEventCallback_("LOGOUT_CANCEL", {});
         packet.skipAll();
@@ -3283,42 +3759,28 @@ void GameHandler::registerRemainingOpcodes() {
     // nil and the refund lock never appeared. The client was never sent this
     // unasked - it is a reply to CMSG_ITEM_REFUND_INFO, and nothing asked.
     dispatchTable_[Opcode::SMSG_ITEM_REFUND_INFO_RESPONSE] = [this](network::Packet& packet) {
-        if (!packet.hasRemaining(8 + 4 * 3)) return;
-        const uint64_t itemGuid = packet.readUInt64();
+        // parseItemRefundInfoResponse (session_packets.cpp), checked against AC's Player::SendRefundInfo.
+        ItemRefundData r;
+        if (!parseItemRefundInfoResponse(packet, r)) return;
+        const uint64_t itemGuid = r.itemGuid;
         ItemRefundInfo info;
-        info.money = packet.readUInt32();
-        info.honor = packet.readUInt32();
-        info.arena = packet.readUInt32();
-        // Five cost slots, id and count together - the same interleaving the
-        // item query's sockets use, and the same trap if read as two runs.
-        for (auto& slot : info.items) {
-            if (!packet.hasRemaining(8)) break;
-            slot.first  = packet.readUInt32();
-            slot.second = packet.readUInt32();
-        }
-        if (packet.hasRemaining(8)) {
-            packet.readUInt32();                       // always zero
-            info.playedSincePurchase = packet.readUInt32();
-        }
+        info.money = r.money; info.honor = r.honor; info.arena = r.arena;
+        info.items = r.items; info.playedSincePurchase = r.playedSincePurchase;
         packet.skipAll();
         itemRefundInfo_[itemGuid] = info;
         fireAddonEvent("UPDATE_INVENTORY_ALERTS", {});
     };
     // Consume silently - informational, no UI action needed
-    registerSkipHandler(Opcode::SMSG_LOOT_LIST);
     // Same format as LOCKOUT_ADDED; consume
-    registerSkipHandler(Opcode::SMSG_CALENDAR_RAID_LOCKOUT_UPDATED);
     // Sent one line before SMSG_DESTROY_OBJECT and carrying the same guid, and
     // only inside an arena - Object::DestroyForPlayer writes both. The unit is
     // removed by the second one whatever happens here, so this is a decision
     // rather than a gap: the real client uses it to tell an arena opponent who
     // died from one who merely went out of range, and nothing here draws that
     // distinction.
-    registerSkipHandler(Opcode::SMSG_ARENA_UNIT_DESTROYED);
     // Consume - remaining server notifications not yet parsed
     for (auto op : {
         Opcode::SMSG_AFK_MONITOR_INFO_RESPONSE,
-        Opcode::SMSG_AUCTION_LIST_PENDING_SALES,
         Opcode::SMSG_AVAILABLE_VOICE_CHANNEL,
         Opcode::SMSG_CALENDAR_ARENA_TEAM,
         Opcode::SMSG_CALENDAR_CLEAR_PENDING_ACTION,
@@ -3367,7 +3829,6 @@ void GameHandler::registerRemainingOpcodes() {
         Opcode::SMSG_NOTIFY_DANCE,
         Opcode::SMSG_NOTIFY_DEST_LOC_SPELL_CAST,
         Opcode::SMSG_PETGODMODE,
-        Opcode::SMSG_PET_UPDATE_COMBO_POINTS,
         Opcode::SMSG_PLAY_DANCE,
         Opcode::SMSG_PROFILEDATA_RESPONSE,
         Opcode::SMSG_PVP_QUEUE_STATS,
@@ -3378,15 +3839,10 @@ void GameHandler::registerRemainingOpcodes() {
         Opcode::SMSG_SEND_ALL_COMBAT_LOG,
         Opcode::SMSG_SET_EXTRA_AURA_INFO_NEED_UPDATE,
         Opcode::SMSG_SET_PLAYER_DECLINED_NAMES_RESULT,
-        Opcode::SMSG_SET_PROJECTILE_POSITION,
         Opcode::SMSG_SPELL_CHANCE_RESIST_PUSHBACK,
         Opcode::SMSG_SPELL_UPDATE_CHAIN_TARGETS,
         Opcode::SMSG_STOP_DANCE,
         Opcode::SMSG_TEST_DROP_RATE_RESULT,
-        Opcode::SMSG_UPDATE_ACCOUNT_DATA,
-        Opcode::SMSG_UPDATE_ACCOUNT_DATA_COMPLETE,
-        Opcode::SMSG_UPDATE_INSTANCE_OWNERSHIP,
-        Opcode::SMSG_UPDATE_LAST_INSTANCE,
         Opcode::SMSG_VOICESESSION_FULL,
         Opcode::SMSG_VOICE_CHAT_STATUS,
         Opcode::SMSG_VOICE_PARENTAL_CONTROLS,
@@ -3397,6 +3853,9 @@ void GameHandler::registerRemainingOpcodes() {
         Opcode::SMSG_VOICE_SET_TALKER_MUTED
     }) { registerSkipHandler(op); }
 
+    // account data sync, saved-instance notices, calendar lockout updates, loot list, vehicle combo
+    // points, feature status, corpse map position, pending sales, arena unit destroyed.
+    registerExternalSyncHandlers();
 }
 
 // The domain handlers registering their own.
@@ -3469,11 +3928,13 @@ void GameHandler::handlePacket(network::Packet& packet) {
             float wIntensity = packet.readFloat();
             uint8_t abrupt = packet.readUInt8();
             bool plausibleWeather =
-                (wType <= 3) &&
+                isWeatherState(wType) &&
                 std::isfinite(wIntensity) &&
                 (wIntensity >= 0.0f && wIntensity <= 1.5f) &&
                 (abrupt <= 1);
             if (plausibleWeather) {
+                weatherState_ = wType;              // 4.1894 the WeatherState, then its category
+                wType = weatherCategory(wType);
                 weatherType_ = wType;
                 weatherIntensity_ = wIntensity;
                 const char* typeName =
@@ -3681,5 +4142,43 @@ void GameHandler::processQueuedIncomingPackets() {
 }
 
 
+// the local realm's BREATH_TIMER, the start and stop above with the authority's numbers.
+void GameHandler::applyLocalBreathTimer(int32_t value, int32_t maxValue, int32_t scale, int timer) {
+    auto& t = mirrorTimers_[timer];
+    if (value < 0 || maxValue <= 0) {
+        if (t.active) { t.active = false; t.value = 0; fireAddonEvent("MIRROR_TIMER_STOP", {kMirrorTimerNames[timer]}); }
+        return;
+    }
+    t.value = value; t.maxValue = maxValue; t.scale = scale; t.paused = false; t.active = true; t.pendingMs = 0.0f;
+    fireAddonEvent("MIRROR_TIMER_START", {kMirrorTimerNames[timer], std::to_string(value), std::to_string(maxValue),
+                                          std::to_string(scale), "0", kMirrorTimerLabels[timer]});
+}
+
+// SMSG_ZONE_UNDER_ATTACK (also 4.1380 the local realm's SMART_ACTION_ZONE_UNDER_ATTACK, the dialogue row).
+void GameHandler::presentZoneUnderAttack(uint32_t areaId) {
+    std::string areaName = getAreaName(areaId);
+    // The zone name goes with it: the interface writes its own warning
+    // from arg1 rather than reusing the chat line.
+    if (addonEventCallback_) addonEventCallback_("ZONE_UNDER_ATTACK", {areaName});
+    // ...which is why this client only writes the line when nothing
+    // else will. chatframe.lua's own ZONE_UNDER_ATTACK branch calls
+    // AddMessage with ZONE_UNDER_ATTACK formatted from arg1, so with
+    // the interface in charge the player read every attack twice in
+    // chat and a third time on the error line - which the real client
+    // never puts it on at all. Booty Bay under sustained attack filled
+    // the window.
+    if (!ui::frameXmlOwns(ui::UiElement::Chat)) {
+        const std::string msg = areaName.empty()
+            ? std::string("A zone is under attack!")
+            : (areaName + " is under attack!");
+        addUIError(msg);
+        addSystemChatMessage(msg);
+    }
+}
+
+// the ResponseCodes texts for the local character screen (Application::changeLocalCharacter).
+const char* charResponseText(uint8_t code) { return wotlkCharResponseText(code); }
+
 } // namespace game
+
 } // namespace wowee

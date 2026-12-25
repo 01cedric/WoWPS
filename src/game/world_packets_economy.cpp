@@ -170,6 +170,20 @@ network::Packet ActivateTaxiPacket::build(uint64_t npcGuid, uint32_t srcNode, ui
     return packet;
 }
 
+// AzerothCore TaxiHandler.cpp HandleTaxiNodeStatusQueryOpcode: recvData >> guid.
+network::Packet TaxiNodeStatusQueryPacket::build(uint64_t npcGuid) {
+    network::Packet packet(wireOpcode(Opcode::CMSG_TAXINODE_STATUS_QUERY));
+    packet.writeUInt64(npcGuid);
+    return packet;
+}
+
+// AzerothCore TaxiHandler.cpp HandleTaxiQueryAvailableNodes: recvData >> guid.
+network::Packet TaxiQueryAvailableNodesPacket::build(uint64_t npcGuid) {
+    network::Packet packet(wireOpcode(Opcode::CMSG_TAXIQUERYAVAILABLENODES));
+    packet.writeUInt64(npcGuid);
+    return packet;
+}
+
 network::Packet GameObjectUsePacket::build(uint64_t guid) {
     network::Packet packet(wireOpcode(Opcode::CMSG_GAMEOBJ_USE));
     packet.writeUInt64(guid);
@@ -238,10 +252,12 @@ network::Packet MailDeletePacket::build(uint64_t mailboxGuid, uint32_t mailId, u
     return packet;
 }
 
-network::Packet MailReturnToSenderPacket::build(uint64_t mailboxGuid, uint32_t mailId) {
+network::Packet MailReturnToSenderPacket::build(uint64_t mailboxGuid, uint32_t mailId, uint64_t senderGuid) {
+    // AzerothCore MailHandler.cpp HandleMailReturnToSender: mailbox, mailId, read_skip<uint64> (original sender).
     network::Packet packet(wireOpcode(Opcode::CMSG_MAIL_RETURN_TO_SENDER));
     packet.writeUInt64(mailboxGuid);
     packet.writeUInt32(mailId);
+    packet.writeUInt64(senderGuid);
     return packet;
 }
 
@@ -489,14 +505,14 @@ network::Packet GuildBankSwapItemsPacket::buildInventoryToBank(
     return p;
 }
 
-bool GuildBankListParser::parse(network::Packet& packet, GuildBankData& data) {
+bool GuildBankListParser::parse(network::Packet& packet, GuildBankData& data, bool tabListOnTabZeroOnly) {
     if (!packet.hasRemaining(14)) return false;
 
     data.money = packet.readUInt64();
     data.tabId = packet.readUInt8();
     data.withdrawAmount = static_cast<int32_t>(packet.readUInt32());
     uint8_t fullUpdate = packet.readUInt8();
-    data.tabsIncluded = (fullUpdate != 0);
+    data.tabsIncluded = (fullUpdate != 0) && (!tabListOnTabZeroOnly || data.tabId == 0); // 4.1552
 
     // The flag alone decides it. GuildBankQueryResults::Write - which does gate
     // the tab list on `!Tab && FullUpdate` - is Cataclysm's packet; 3.3.5 and
@@ -507,7 +523,10 @@ bool GuildBankListParser::parse(network::Packet& packet, GuildBankData& data) {
     // the names attached: the block is on the wire, this skipped it, and every
     // field after it was then read one block early - the item count out of the
     // tab count, the items out of the names.
-    if (fullUpdate) {
+    // AzerothCore 4e80596 does use GuildBankQueryResults on 3.3.5 (Guild::_SendBankList), and it writes the
+    // tab list only for `!Tab && FullUpdate`; a full update of tab 1..5 (HandleGuildBankQueryTab with
+    // sendAllSlots) carries none. The WotLK caller passes tabListOnTabZeroOnly; the older cores keep the flag rule.
+    if (fullUpdate && (!tabListOnTabZeroOnly || data.tabId == 0)) {
         if (!packet.hasRemaining(1)) {
             LOG_WARNING("GuildBankListParser: truncated before tabCount");
             data.tabs.clear();
@@ -817,10 +836,9 @@ network::Packet ListStabledPetsPacket::build(uint64_t stableMasterGuid) {
     return p;
 }
 
-network::Packet StablePetPacket::build(uint64_t stableMasterGuid, uint8_t slot) {
+network::Packet StablePetPacket::build(uint64_t stableMasterGuid, uint8_t /*slot*/) {
     network::Packet p(wireOpcode(Opcode::CMSG_STABLE_PET));
     p.writeUInt64(stableMasterGuid);
-    p.writeUInt8(slot);
     return p;
 }
 

@@ -41,6 +41,35 @@ public:
     /// and nothing can be both.
     bool playFile(const std::string& path);
 
+    /// 4.1618 Play a sound by its SoundEntries.dbc row id - PlaySound(856) and
+    /// every other numeric id the interface or an addon hands it. The row's
+    /// name is looked up and played as playByName plays it, so an id and its
+    /// name sound the same. False when the id is not in the table.
+    bool playById(uint32_t soundId);
+
+    /// 4.1868 UISoundLookups: the names the original client's own code plays its interface sounds by
+    /// (LEVELUP, TELLMESSAGE, NEWTAXIPATH, MINIMAPZOOMIN, ...), each naming a SoundEntries row. False
+    /// when the name is not listed or its files do not load.
+    bool playUiLookup(std::string_view lookupName);
+    /// New flight path learned (SMSG_NEW_TAXI_PATH): UISoundLookups NEWTAXIPATH.
+    void playNewTaxiPath();
+
+    /// 4.1645 The character's spoken error line (VocalUISounds.dbc) for one
+    /// VocalUIEnum, in the voice of this race and gender. False when the race
+    /// has no line for it. Throttled: the client does not repeat a voice while
+    /// the previous one is still speaking.
+    /// 4.1894 soundFilterId: the SoundFilter chain a death knight speaker's voice goes through (0 = none).
+    bool playVocalError(int vocalEnum, uint8_t race, bool female, uint32_t soundFilterId = 0);
+
+    /// 4.1645 The sound a text emote makes for a speaker of this race and
+    /// gender (EmotesTextSound.dbc - /cheer, /laugh, /roar and the rest).
+    bool playTextEmoteSound(uint32_t textEmoteId, uint8_t race, bool female, uint32_t soundFilterId = 0);
+    /// 4.1894 the cursor sound of an item: ItemDisplayInfo field 12 GroupSoundIndex -> ItemGroupSounds
+    /// (1 pick-up, 2 put-down), the client's per-material clink, cloth rustle or gem tick.
+    bool playItemGroupSound(uint32_t displayId, bool putDown);
+    /// The SoundEntries id that would play (0 when none); answers without the audio engine.
+    uint32_t itemGroupSoundId(uint32_t displayId, bool putDown);
+
     // Volume control
     void setVolumeScale(float scale);
     [[nodiscard]] float getVolumeScale() const { return volumeScale_; }
@@ -103,6 +132,11 @@ public:
     void playMinimapPing();
 
 private:
+    uint32_t voiceFilter_ = 0;   // 4.1894 the SoundFilter of the line playByName is playing
+    bool itemSoundTablesBuilt_ = false;
+    std::unordered_map<uint32_t, uint32_t> displayGroupSound_;                    // display -> group
+    std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> itemGroupSounds_; // group -> (pick up, put down)
+
     std::chrono::steady_clock::time_point lastLevelUpAt_{};
     struct UISample {
         std::string path;
@@ -164,12 +198,24 @@ private:
     void ensureSoundEntriesLoaded();
     bool soundEntriesBuilt_ = false;
     std::unordered_map<std::string, std::vector<std::string>> soundPathsByName_;
+    /// 4.1618 Row id to upper-cased name, filled by the same build.
+    std::unordered_map<uint32_t, std::string> soundNameById_;
+    /// 4.1868 UISoundLookups name (upper-cased) -> SoundEntries id, built with the entries.
+    std::unordered_map<std::string, uint32_t> uiLookupIds_;
     /// Samples loaded on demand by name. Kept because a UI sound is played
     /// again and again, and reading it from the archive each time is the one
     /// cost this has that the preloaded libraries do not.
     std::unordered_map<std::string, UISample> namedSamples_;
     pipeline::AssetManager* assets_ = nullptr;
     void playSound(const std::vector<UISample>& library);
+    /// 4.1645 VocalUISounds by (enum << 8 | race) -> {male, female} sound ids,
+    /// and EmotesTextSound by (emote << 16 | race << 1 | female) -> sound id;
+    /// both read once, on first use.
+    void ensureVoiceTablesLoaded();
+    bool voiceTablesBuilt_ = false;
+    std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> vocalErrorSounds_;
+    std::unordered_map<uint64_t, uint32_t> textEmoteSounds_;
+    double lastVocalErrorTime_ = -100.0;
 };
 
 } // namespace audio

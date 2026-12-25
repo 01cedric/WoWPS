@@ -20,6 +20,7 @@
 #include <memory>
 #include <chrono>
 #include <map>
+#include <string_view>
 #include <string>
 #include <vector>
 #include <deque>
@@ -36,9 +37,9 @@ namespace wowee {
 
 // Forward declarations
 namespace rendering { class Renderer; }
-namespace ui { class UIManager; }
+namespace ui { class UIManager; class GameSelectScreen; }
 namespace auth { class AuthHandler; }
-namespace game { class GameHandler; class World; class ExpansionRegistry; class LocalRealm; struct LocalSpellImport; struct ExpansionProfile; }
+namespace game { class GameHandler; class World; class ExpansionRegistry; class LocalRealm; struct LocalSpellImport; struct ExpansionProfile; class LocalMapArea; struct LocalCharacterChange; }
 namespace pipeline { class AssetManager; class DBCLayout; struct M2Model; struct WMOModel; }
 namespace audio { enum class VoiceType; class AudioCoordinator; }
 namespace addons { class AddonManager; }
@@ -138,6 +139,8 @@ public:
     void refreshLanCharacters();
     void enterLocalCharacter(uint64_t guid);
     void createLocalCharacter(const game::CharCreateData& data);
+    void changeLocalCharacter(uint64_t guid, const game::LocalCharacterChange& change); // 4.1905
+    void ensureLocalMapArea(); // 4.1863 / 4.1907
     void deleteLocalCharacter(uint64_t guid);
     void leaveLocalCharacterFlow();
     void refreshLocalCharacterList();
@@ -187,6 +190,8 @@ private:
     void performLogoutToLogin();
     bool rebuildSessionRenderer();
     bool shutdownStarted_ = false;
+    std::unique_ptr<ui::GameSelectScreen> gameSelect_;  // shown before login
+    bool gameSelectDone_ = false;                       // chosen; free after this frame
     void processDeferredLogoutToLogin();
     void updateLocalRealm(float deltaTime);
     /// Create the ten level-80 one-per-class test characters in the local save
@@ -199,6 +204,11 @@ private:
     /// Square/keyboard use of the nearest local object; chairs seat locally.
     void useLocalRealmObject(uint32_t objectId);
     void updateLocalChairSeat(const game::LocalRealmPlayer& self);
+    void updateBindSightView(const game::LocalRealmPlayer& self); // 4.364 Mind Vision
+    void syncChannelBeams(); // P19 the units' channel beams (UNIT_FIELD_CHANNEL_OBJECT) for the renderer
+    void steerPossessedEye(const game::LocalRealmPet& eye, bool groundUnit = false); // 4.375 Eye of Kilrogg (4.1110 the Risen Ally)
+    /// P4 the steering of any possessed unit (the eye's, the Risen Ally's; a character possessed by Mind Control at `groundSpeed`).
+    void steerPossessedUnit(uint64_t guid, float x, float y, float z, float o, bool groundUnit, float groundSpeed);
     /// Read the taxi network out of the player's own client DBCs. Without it
     /// the local realm has no flight masters and no transports.
     void loadLocalTravelNetwork();
@@ -219,6 +229,9 @@ private:
     void renderCharacterIntroOverlay();
     [[nodiscard]] bool characterIntroOwnsView() const;
     bool enterLocalRealmPortal(uint32_t portalId, bool privateInstance);
+    /// World entry recovery: the character's saved position could not be entered (map data missing, no floor after the
+    /// warmup, the scene never loaded). The authority relocates it (graveyard, home, start) instead of a logout.
+    bool recoverLocalEntryPosition(const std::string& reason);
     /// How long the player has been standing in the entrance they are in, and
     /// which one. Walking into a dungeon entrance takes you in, the way it does
     /// in the real client - but not instantly: a trigger volume is wide enough
@@ -257,7 +270,9 @@ private:
     /// that answers "where does the frame go" was never in the logs it was
     /// built for. With the flag set it is reported at warning instead.
     bool frameProfileEnabled_ = false;
-    std::map<std::string, StageStat> stageStats_;
+    // transparent comparator: noteStageTime finds a stage by its literal
+    // without building a std::string (a heap allocation) per stage per frame.
+    std::map<std::string, StageStat, std::less<>> stageStats_;
     std::chrono::steady_clock::time_point stageStatsSince_{};
     int stageStatFrames_ = 0;
 
@@ -276,11 +291,15 @@ private:
     std::unique_ptr<rendering::Renderer> renderer;
     std::unique_ptr<ui::UIManager> uiManager;
     std::unique_ptr<auth::AuthHandler> authHandler;
+    std::vector<uint8_t> reconnectSessionKey_;  // 4.1969 the logon reconnect after a world disconnect
+    std::string reconnectAccount_;
     std::unique_ptr<game::GameHandler> gameHandler;
     std::unique_ptr<game::LocalRealm> localRealm_;
     addons::LocalFrameXml localFrameXml_;
     void prepareLocalFrameXml();
     std::unique_ptr<game::LocalSpellImport> localSpellImport_;
+    // the realm's runtime map data (area, zone, grid height) from the client's own archives (local_map_area.hpp).
+    std::shared_ptr<game::LocalMapArea> localMapArea_;
     struct LocalRealmRequest {
         int mode; std::string name; std::string host; uint8_t gender, race, classId, characterSlot;
         // Appearance for a character this start creates, from the create screen.
@@ -306,6 +325,10 @@ private:
     uint64_t introEligibilityGuid_ = 0;
     uint32_t introPositionRevision_ = 0;
     bool introReturning_ = false;
+    bool bindSightView_ = false; // 4.364 the view rides a Mind Vision channel target
+    // the steered Eye of Kilrogg (client-side position between realm updates).
+    uint64_t possessEyeGuid_ = 0; float possessEyeX_ = 0, possessEyeY_ = 0, possessEyeZ_ = 0, possessEyeO_ = 0;
+    std::chrono::steady_clock::time_point possessSteerAt_{}, possessSentAt_{};
     bool introCompleteOnReturn_ = false;
     bool introBuffering_ = false;
     bool introSceneVisible_ = false;
@@ -338,6 +361,18 @@ private:
     /// is never in it.
     RetainedGuidSet localRealmPetGuids_;
     RetainedGuidSet localRealmPresentScratch_;
+    std::unordered_map<uint64_t,uint8_t> localRealmTransientGoStates_;
+    // The summoned-object list the presentation sync walks, rebuilt only when its key changes (see
+    // syncLocalRealmTransports); previously transientObjects() copied and filtered the realm's list every frame.
+    std::vector<game::LocalTransientObjectView> localRealmTransientCache_;
+    struct LocalRealmTransientKey {
+        const void* realm=nullptr; uint64_t revision=~0ULL; uint32_t mapId=~0u, instanceId=~0u, positionRevision=~0u, phaseMask=~0u; double builtAt=-1e9;
+    } localRealmTransientKey_;
+    struct LocalRealmPendingGoAnimation {
+        uint32_t mapId=0,instanceId=0;uint64_t objectId=0;uint32_t animationId=0;
+        uint32_t positionRevision=0,phaseMask=0;double expiresAt=0;
+    };
+    std::vector<LocalRealmPendingGoAnimation> localRealmPendingGoAnimations_;
     RetainedGuidSet localRealmMeleeScratch_;
     std::shared_ptr<game::LocalRealmPlayer> localRealmPresentationSnapshot_;
     /// Transports the local realm currently has on screen, by guid.
@@ -352,7 +387,6 @@ private:
     /// the first frame that builds; a long enough run gives up rather than
     /// spinning on a client that cannot draw anything.
     unsigned rendererUpdateOomFrames_ = 0;
-    std::chrono::steady_clock::time_point rendererMemoryRetryAt_{};
     unsigned localPresentationOomFrames_ = 0;
     uint32_t localRealmPositionRevision_ = 0;
     // The seat applied by useLocalRealmObject; any movement stands up.
@@ -363,6 +397,8 @@ private:
     uint32_t localRealmInstanceId_ = 0;
     bool localRealmWmoOnly_ = false;
     std::string localRealmTravelNotice_;
+    std::string localEntryNotice_;     // what the entry recovery corrected, posted to chat once in the world
+    unsigned localEntryRecoveries_ = 0; // relocations this session asked for; bounded so a broken start cannot loop
     uint64_t localRealmTarget_ = 0;
     uint8_t localVehicleAbilitySlot_ = 0;
     ui::LocalVehicleAimInput localVehicleAim_;

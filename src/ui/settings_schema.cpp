@@ -411,6 +411,48 @@ constexpr SettingDesc kSchema[] = {
      "Sell your grey items whenever you open a merchant.", "", 0},
     {"autorepair", "Repair at vendors", SettingKind::Bool, 0, 0, 0, "Gameplay", "",
      "Repair whenever you open a merchant who can.", "", 0},
+
+    // Solo-Balance: an optional rebalancing of the single-player realm in the
+    // style of Wrathnilla 2.1 (game/local_solo_balance.hpp). Off by default,
+    // and never in a LAN session - hosting or joining keeps the normal rules
+    // whatever is ticked here. Each part has its own box under the master one.
+    {"solobalance", "Solo balance", SettingKind::Bool, 0, 0, 0, "Gameplay", "Solo-Balance",
+     "Rebalance the single-player realm in the style of Wrathnilla 2.1.\n"
+     "Only on a single-player realm; LAN sessions keep the normal rules.", "", 0},
+    {"solocompanion", "Companion scaling", SettingKind::Bool, 0, 0, 0, "Gameplay", "",
+     "Alone with a pet in the open world, normal creatures deal 50 % more\n"
+     "damage and have 15 % more health. Elites, rares and bosses do not.", "", 0, "solobalance"},
+    {"solodanger", "Dangerous overworld", SettingKind::Bool, 0, 0, 0, "Gameplay", "",
+     "Every one to three minutes an idle hostile creature nearby comes for\n"
+     "you (with a pet: less often, but up to three). Chat: .danger", "", 0, "solobalance"},
+    {"soloskillgain", "Skill-ups x5", SettingKind::Bool, 0, 0, 0, "Gameplay", "",
+     "Crafting, gathering, weapon and defense skills rise five points at a time.", "", 0, "solobalance"},
+    {"soloprofessions", "Eleven primary professions", SettingKind::Bool, 0, 0, 0, "Gameplay", "",
+     "Learn up to eleven primary professions instead of two.", "", 0, "solobalance"},
+    {"soloxprate", "Experience rate", SettingKind::Enum, 0, 1, 1, "Gameplay", "",
+     "Experience from kills, quests and exploration.", "1.0|0.82", 0, "solobalance"},
+    {"soloinstances", "Scale dungeons and raids", SettingKind::Bool, 0, 0, 0, "Gameplay", "",
+     "Alone in a dungeon or raid, every hostile creature (bosses too) has\n"
+     "health and damage sized for one player: 5-man 32 % / 45 %, 25-man\n"
+     "6.4 % / 13 %. Loot, experience and boss credit stay the same.", "", 0, "solobalance"},
+
+    // Controller: the PS4 pad's sticks (platform/ps4/input_ps4.cpp). Defaults
+    // are the values that were fixed there before.
+    {"stickdeadzone", "Stick dead zone", SettingKind::Float, 0.05f, 0.40f, 0.01f, "Gameplay", "Controller",
+     "How far a stick must move before it counts (both sticks).\n"
+     "Raise it if the character or camera drifts on its own.", "", 0.20f},
+    {"lookspeed", "Camera speed", SettingKind::Float, 0.25f, 3.0f, 0.05f, "Gameplay", "",
+     "How fast the right stick turns the camera (1.00 = default).", "", 1.0f},
+    {"cursorspeed", "Cursor speed", SettingKind::Float, 0.25f, 3.0f, 0.05f, "Gameplay", "",
+     "How fast the right stick moves the cursor (1.00 = default).", "", 1.0f},
+
+    // Playerbots (game/local_bots.cpp). Whether bots run at all is chosen on
+    // the host screen; these tune them.
+    {"worldbotcount", "World bot count", SettingKind::Int, 0, 16, 1, "Gameplay", "Playerbots",
+     "How many bots populate the world when Playerbots is ticked on the\n"
+     "host screen. Takes effect the next time the world is started.", "", 10},
+    {"botfollowextra", "Extra follow distance (yards)", SettingKind::Float, 0, 10, 0.5f, "Gameplay", "",
+     "Extra distance your group's bots keep behind you while following.", "", 0},
 };
 
 }  // namespace

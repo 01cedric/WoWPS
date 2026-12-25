@@ -23,6 +23,7 @@
 #include <unordered_set>
 
 #include "ui/scene_pick.hpp"
+#include "game/local_solo_balance.hpp"
 
 namespace wowee {
 namespace core { class AppearanceComposer; class Window; }
@@ -198,6 +199,11 @@ private:
     bool uiErrorCallbackSet_ = false;
 
     bool showPlayerInfo = false;
+    // Solo-Balance: the options last handed to which local realm, so that a
+    // `.danger` typed in chat (which changes the realm's copy) comes back to
+    // the settings and is saved, rather than being overwritten next frame.
+    const void* soloBalanceRealm_ = nullptr;
+    game::LocalSoloBalance soloBalanceSent_{};
     bool showWorldMap_ = false;  // W key toggles world map
     /// The screen width the tracker was last placed against.
     ///

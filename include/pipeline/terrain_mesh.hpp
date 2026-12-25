@@ -18,6 +18,11 @@ struct TerrainVertex {
     float normal[3];       // Normal vector
     float texCoord[2];     // Base texture coordinates
     float layerUV[2];      // Layer texture coordinates
+    // MCCV vertex shading as stored (blue, green, red order rearranged to RGB):
+    // 127 is 1.0, the shader scales by 255/127 so values up to 255 brighten.
+    // These three bytes and chunkIndex fill what used to be padding: the
+    // vertex stays 44 bytes and the shader reads all four as one UNORM vec4.
+    uint8_t color[3] = {127, 127, 127};
     uint8_t chunkIndex = 0;    // Which chunk this vertex belongs to
 
     TerrainVertex()  {
@@ -27,6 +32,7 @@ struct TerrainVertex {
         layerUV[0] = layerUV[1] = 0.0f;
     }
 };
+static_assert(sizeof(TerrainVertex) == 44, "MCCV colour must stay in the former padding");
 
 /**
  * Triangle index (3 vertices)
@@ -56,6 +62,7 @@ struct ChunkMesh {
         std::vector<uint8_t> alphaData;  // 64x64 alpha map
     };
     std::vector<LayerInfo> layers;
+    std::vector<uint8_t> shadowData;  // MCSH 64x64 (255 = shadow), empty without one
 
     [[nodiscard]] bool isValid() const { return !vertices.empty() && !indices.empty(); }
     [[nodiscard]] size_t getVertexCount() const { return vertices.size(); }

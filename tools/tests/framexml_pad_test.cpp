@@ -48,6 +48,9 @@ int main() {
     require(!padPanelAllows(t,*t.get(popup),*t.get(a)),"popup blocks bank");
     require(!padPanelAllows(t,*t.get(popup),*t.get(action),true),"popup blocks carried action");
     require(padModalPanel("GameMenuFrame") && padModalPanel("InterfaceOptionsFrame"),"menus capture pad");
+    // 4.1645 the stack split and colour picker dialogs own the pad while up; a bag window does not.
+    require(padModalPanel("StackSplitFrame") && padModalPanel("ColorPickerFrame") && !padModalPanel("ContainerFrame7"),
+            "dialogs over a window capture pad");
     t.get(bank)->shown=false;
     require(!padPanelAllows(t,*t.get(bag),*t.get(a)) && !padControlPoint(t,t.get(a),800,600),"hidden ancestor rejected before layout");
     t.get(bank)->shown=true;

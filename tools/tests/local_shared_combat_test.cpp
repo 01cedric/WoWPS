@@ -37,6 +37,8 @@
 // creature; the LAN group drives the shipped LocalRealm host through its own
 // datagram handlers.
 #include "game/local_bots.hpp"
+#include <chrono>
+#include <random>
 #define private public
 #include "game/local_realm.hpp"
 #undef private
@@ -178,6 +180,16 @@ uint32_t plainHumanoid(uint8_t level) {
 
 // --- runtime scaffolding ----------------------------------------------------
 struct Caster { uint8_t classId; LocalResourceType resource; uint8_t level; };
+constexpr uint32_t kEnduranceAura = 990100;
+// fill: full health; otherwise only a caster near death is refilled, so a fixture's deliberate half health
+// (the heal-threat groups) reaches the cast.
+void sustain(LocalRealmPlayer& p, bool fill = true) {
+    auto ward = std::find_if(p.statAuras.begin(), p.statAuras.end(), [](const LocalStatAura& s) { return s.spellId == kEnduranceAura; });
+    if (ward == p.statAuras.end()) { LocalStatAura s; s.spellId = kEnduranceAura; s.casterGuid = p.guid; p.statAuras.push_back(s); ward = p.statAuras.end() - 1; }
+    ward->remainingMs = 3600000; ward->mapId = p.mapId; ward->instanceId = p.instanceId;
+    if (fill) { p.maxHealth = std::max(p.maxHealth, 5000000u); p.health = p.maxHealth; }
+    else if (p.health < 100000) p.health = p.maxHealth; // the stat model holds the aura's maximum (capped at 1000000)
+}
 struct World {
     std::shared_ptr<LocalWorldContent> content;
     LocalGameplay game;
@@ -197,6 +209,12 @@ void buildWorld(World& w, std::vector<uint32_t> spells, std::vector<Caster> cast
                 float npcX = 3, unsigned creatures = 1) {
     w.content = rewardContent();
     for (auto id : spells) w.content->spells.push_back(real(id));
+    // 4.1899 the casters' endurance (local_creature_ports_test's pattern): the authority derives maxHealth from the
+    // character's stats, so the 100000000 set below does not survive a tick, and the creature hits back with its
+    // template's melee range (npcWeaponRoll; target.damage is no longer read) - a long drive killed its casters.
+    { LocalSpellDefinition endure; endure.id = kEnduranceAura; endure.name = "Test endurance"; endure.clientSpell = true;
+      endure.allowableClasses = 0x7ff; endure.buffHealth = 5000000; endure.durationMs = 3600000; endure.buffSelfOnly = true;
+      w.content->spells.push_back(endure); }
     std::sort(w.content->spells.begin(), w.content->spells.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
     target.health = 100000000; target.damage = 0; target.aggroRadius = 0.01f; target.xp = 0; target.money = 0; target.loot.clear();
     w.content->npcs.push_back(target);
@@ -220,6 +238,7 @@ void buildWorld(World& w, std::vector<uint32_t> spells, std::vector<Caster> cast
     }
     w.players.clear();
     for (auto& c : w.casters) w.players.push_back(&c);
+    for (auto& c : w.casters) sustain(c);
     w.game.tick(0, w.players);
     std::vector<LocalRealmNpc> npcs;
     for (unsigned i = 0; i < creatures; ++i) {
@@ -265,8 +284,9 @@ void checkConservation(const LocalCombatEvent& e) {
 }
 void checkConservation(const LocalGameplay& game) { for (const auto& e : game.combatEvents()) checkConservation(e); }
 struct CastResult { bool executed = false; std::string result; std::optional<LocalCombatEvent> event; uint32_t paid = 0; };
-CastResult castOnce(World& w, LocalRealmPlayer& p, uint32_t spellId, uint64_t target = 0, bool heal = false) {
+CastResult castOnce(World& w, LocalRealmPlayer& p, uint32_t spellId, uint64_t target = 0, bool heal = false, uint32_t eventSpell = 0) {
     p.globalCooldownMs = 0; p.cooldowns.clear(); p.categoryCooldowns.clear();
+    for (auto& c : w.casters) if (!c.dead) sustain(c, false); // 4.1899 every cast starts with the endurance aura
     p.mana = p.maxMana; p.comboPoints = 0; p.comboTarget = 0;
     // An avoided or missed cast leaves the caster auto-attacking its target
     // (attackTarget) and the tick that resolves the cast would swing at once;
@@ -280,7 +300,7 @@ CastResult castOnce(World& w, LocalRealmPlayer& p, uint32_t spellId, uint64_t ta
     for (unsigned t = 0; t < 120 && p.castStatus == LocalCastStatus::Casting; ++t) w.game.tick(.05f, w.players);
     assert(p.castStatus != LocalCastStatus::Casting);
     r.paid = p.maxMana - p.mana;
-    r.event = lastEvent(w.game, target, spellId, before, heal);
+    r.event = lastEvent(w.game, target, eventSpell ? eventSpell : spellId, before, heal);
     if (r.event) checkConservation(*r.event);
     return r;
 }
@@ -293,10 +313,11 @@ uint64_t threatOf(const World& w, uint64_t npcGuid, uint64_t player) {
 // The audit's population: hostile-targeted DmgClass 2 with no profile.
 bool unprofiledMeleeClass(const LocalSpellDefinition& d) { return castable(d) && localMeleeClassSpellRoll(d); }
 struct Tally { unsigned hit = 0, crit = 0, miss = 0, dodge = 0, parry = 0, block = 0, other = 0, partialBlocks = 0, blockedCriticals = 0; double hitAmt = 0, critAmt = 0; std::vector<uint32_t> blockedAmounts; };
-Tally drive(World& w, LocalRealmPlayer& p, uint32_t spellId, unsigned n) {
+// eventSpell: the triggered child whose damage the cast lands (Judgement's seal judgement), 0 for the cast itself.
+Tally drive(World& w, LocalRealmPlayer& p, uint32_t spellId, unsigned n, uint32_t eventSpell = 0) {
     Tally t;
     for (unsigned i = 0; i < n; ++i) {
-        auto r = castOnce(w, p, spellId);
+        auto r = castOnce(w, p, spellId, 0, false, eventSpell);
         if (!r.executed) { std::cerr << "FAIL: cast " << spellId << " rejected: " << r.result << "\n"; std::abort(); }
         if (!r.event) { ++t.other; continue; }
         if (r.event->blocked) { ++t.partialBlocks; t.blockedAmounts.push_back(r.event->blocked); if (r.event->outcome == LocalMeleeOutcome::Critical) ++t.blockedCriticals; }
@@ -335,9 +356,19 @@ bool within(unsigned count, const Band& b) { return count >= b.low && count <= b
 // ---------------------------------------------------------------------------
 void census() {
     const auto acceptedIds = auditedAccepted();
-    std::cerr<<"census accepted="<<acceptedIds.size()<<"\n";
     assert(acceptedIds.size() >= 1004); // 1004 when written (990 + 14 form passives); later checkpoints admitted more
     std::map<std::string, unsigned> byName;
+    // 4.1899 the source side: every attribute the census reads, taken from Spell.dbc through the importer's own
+    // SpellInfoCorrections layer (localCorrectedSpellColumn), must equal the definition's flag for every accepted
+    // spell - so each count below is a count of source attributes over the accepted population, not of decoder state.
+    std::map<uint32_t, uint32_t> spellRow;
+    { const auto* spells = gTables->get("Spell"); for (uint32_t row = 0; row < spells->getRecordCount(); ++row) spellRow.emplace(spells->getUInt32(row, 0), row); }
+    const auto source = [&](uint32_t id, uint32_t col) {
+        const auto* spells = gTables->get("Spell"); const auto row = spellRow.at(id);
+        return localCorrectedSpellColumn(id, col, [&](uint32_t c) { return spells->getUInt32(row, c); });
+    };
+    unsigned attributeMismatches = 0; std::string mismatchList;
+    unsigned srcAlwaysHit = 0, srcNoActiveDefense = 0, srcCompletelyBlocked = 0, srcNoThreat = 0, srcSuppress = 0;
     unsigned unprofiled = 0, direct = 0, periodic = 0, alwaysHit = 0, noActiveDefense = 0, profiled = 0, inert = 0;
     unsigned suppressCount = 0, noInitialCount = 0, notCastable = 0, fallbackRows = 0; std::map<std::string, unsigned> inertNames;
     unsigned physicalMeleeDirect = 0, partialBlockEligible = 0, fullyBlockable = 0, completelyBlocked = 0;
@@ -347,6 +378,23 @@ void census() {
     for (const auto& d : gImported.spells) {
         if (!acceptedIds.count(d.id)) continue;
         if (d.clientSpell && d.sourceDamageClass == 2 && (d.comboProfile || d.meleeSpecialProfile || d.stormstrikeProfile == 1) && !d.passive) ++profiled;
+        // Only castable spells come from the generic decoder; passives (weapon skills) and the dedicated importers'
+        // triggered children (Stormstrike's strikes, the pet party auras) are synthesized and read none of these.
+        if (d.clientSpell && spellRow.count(d.id)) {
+            const bool noThreatSrc = (source(d.id, 5) & 0x400u) != 0;
+            if (noThreatSrc) ++srcNoThreat;
+            if (castable(d)) {
+                const bool alwaysHitSrc = (source(d.id, 7) & 0x40000u) != 0, noDefenseSrc = (source(d.id, 4) & 0x200000u) != 0;
+                const bool blockedSrc = (source(d.id, 7) & 0x8u) != 0, suppressSrc = (source(d.id, 7) & 0x20000u) != 0;
+                if (alwaysHitSrc != d.sourceAlwaysHit || noDefenseSrc != d.sourceNoActiveDefense || blockedSrc != d.sourceCompletelyBlocked ||
+                    noThreatSrc != d.sourceNoThreat || suppressSrc != d.sourceSuppressTargetProcs || source(d.id, 213) != d.sourceDamageClass) {
+                    ++attributeMismatches; if (attributeMismatches <= 10) mismatchList += " " + std::to_string(d.id);
+                }
+                if (unprofiledMeleeClass(d)) { srcAlwaysHit += alwaysHitSrc; srcNoActiveDefense += noDefenseSrc; }
+                if (blockedSrc) ++srcCompletelyBlocked;
+                if (suppressSrc) ++srcSuppress;
+            }
+        }
         if (unprofiledMeleeClass(d)) {
             ++unprofiled; ++byName[d.name];
             if (d.damage) ++direct;
@@ -396,18 +444,81 @@ void census() {
     // they never reach the hostile target gate, let alone a roll.
     std::string inertList;
     for (const auto& [name, count] : inertNames) inertList += (inertList.empty() ? "" : ", ") + name + " x" + std::to_string(count);
-    const bool population = expect(unprofiled == 37 && inert == 2 && direct == 22 && periodic == 13 && alwaysHit == 2 && noActiveDefense == 5 && profiled == 79,
+    // 3.51 re-derived over the population the class-trainer releases 3.39-3.50
+    // admitted: 99 gain the roll - 82 of them with direct damage (Heroic Strike
+    // x13, Raptor Strike x11, Maul x10, Revenge x9, Cleave x8, Swipe (Bear) x8,
+    // Mongoose Bite x6, Bash x3, Shield of Righteousness x2, Execute beside the
+    // earlier ones), the same 13 periodic ones, the rest a snare or a control
+    // alone (Hamstring, Wing Clip); still 2 ALWAYS_HIT and 5 NO_ACTIVE_DEFENSE.
+    // 3.52: 112 - Feint x7 and Cower x6 (the threat effect alone) join them -
+    // and 92 profiled with Rupture x9, Kidney Shot x2 and Maim x2.
+    // 3.55: 115 with the interrupts Kick, Pummel and Shield Bash (a
+    // DmgClass MELEE interrupt with no damage of its own).
+    // 3.56: 116 with Sunder Armor (its TRIGGER_SPELL lands 58567), 3 ALWAYS_HIT
+    // with Execute's damage 20647 (SpellMgr::LoadSpellInfoCorrections sets
+    // SPELL_ATTR3_ALWAYS_HIT, now read for character spells too), and 93
+    // profiled with Expose Armor.
+    // 3.58: 140 with the weapon strikes - Mortal Strike x8, Mocking Blow,
+    // Devastate x5, Mangle (Cat) x5 and Mangle (Bear) x5; 105 direct (Mocking
+    // Blow's fixed bonus is 0).
+    // 3.65: 156 and 121 direct with the death knight's strikes - Plague Strike
+    // x6, Blood Strike x6 and Obliterate x4 (each with a fixed bonus).
+    // 3.66: 173 and 138 direct with Death Strike x5, Frost Strike x6 and
+    // Heart Strike x6 (Death Coil's damage 47632 is DmgClass MAGIC).
+    // 3.67: 177 and 142 direct with Scourge Strike x4 (its shadow 70890 is a
+    // triggered child).
+    // 3.76: 193 with Execute x9 and Slam x8 (DUMMYs; Slam's 8 are
+    // NO_ACTIVE_DEFENSE, 5 -> 13); Execute's damage 20647, castable on its own
+    // until now (one of the 3 ALWAYS_HIT, SpellInfoCorrections), is
+    // spell_warr_execute's triggered child: 177 + 17 - 1, 141 direct, 2 ALWAYS_HIT.
+    // Every one is DmgClass MELEE, which Unit::SpellHitResult sends to
+    // MeleeSpellHitResult, profiled or not.
+    // 4.1899 re-derived over the population the class trainers and talents admitted since 3.76 (4332 accepted
+    // spells): 255 gain the roll, 168 with direct damage and 23 with a periodic amount (Rend x10, Lacerate x3,
+    // and Garrote x10); ALWAYS_HIT is 0 now - the two that carried it, the Judgements of Vengeance and
+    // Corruption (31804, 53733), are the seals' judgement damage that Judgement casts triggered (spell_pal_judgement,
+    // sealJudgementSpell), never cast on their own, as 20647 became Execute's child at 3.76; NO_ACTIVE_DEFENSE 53
+    // (counted against Spell.dbc as srcNoActiveDefense). 97 profiled. The 12 "inert" are castable DmgClass MELEE
+    // spells with no damage, snare or control of their own (Bladestorm, Mutilate x6, Recklessness, Retaliation, Rune
+    // Strike, Shield Wall, Shiv), so they have nothing to roll for; the two that were inert before, Holy Vengeance 31803
+    // and Blood Corruption 53742, are triggeredOnly seal children now and leave the castable set. ALWAYS_HIT and
+    // NO_ACTIVE_DEFENSE are counted
+    // again from Spell.dbc below (srcAlwaysHit, srcNoActiveDefense).
+    const bool population = expect(unprofiled == 255 && inert == 12 && direct == 168 && periodic == 23 && alwaysHit == 0 && noActiveDefense == 53 && profiled == 97 &&
+                                   alwaysHit == srcAlwaysHit && noActiveDefense == srcNoActiveDefense,
         "melee-class population: " + std::to_string(unprofiled) + " unprofiled (" + std::to_string(direct) + " direct, " + std::to_string(periodic) +
         " periodic, " + std::to_string(alwaysHit) + " ALWAYS_HIT, " + std::to_string(noActiveDefense) + " NO_ACTIVE_DEFENSE) + " + std::to_string(inert) +
-        " inert, " + std::to_string(profiled) + " profiled, against 37 + 2 / 22 / 13 / 2 / 5 / 79: " + names + "; inert: " + inertList);
+        " inert, " + std::to_string(profiled) + " profiled, against 255 + 12 / 168 / 23 / 0 / 53 / 97 (source attributes " + std::to_string(srcAlwaysHit) + " / " +
+        std::to_string(srcNoActiveDefense) + "): " + names + "; inert: " + inertList);
     // 87 physical melee-class direct-damage spells; Heroic Throw's
     // NO_ACTIVE_DEFENSE exits isSpellBlocked, so 86 roll the partial block
     // (the audit's 86 counted "all but Bloodthirst"; the pinned source's
     // exception is Heroic Throw and Bloodthirst is in).
-    const bool blocks = expect(physicalMeleeDirect == 87 && partialBlockEligible == 86 && completelyBlocked == 5 && fullyBlockable == 0,
+    // 3.51: 147 / 146 over the larger population; COMPLETELY_BLOCKED is now
+    // carried by 7 castable spells - the five Rakes (school damage: no full
+    // block) and Hamstring and Wing Clip, whose only effects are the snare and
+    // no CU_DIRECT_DAMAGE, so MeleeSpellHitResult may block them completely.
+    // 3.52: 149 / 148 with Maim's two ranks (a physical weapon strike).
+    // 3.55: 10 COMPLETELY_BLOCKED, 5 fully blockable - Kick, Pummel and
+    // Shield Bash carry the attribute and no school damage effect either.
+    // 3.56: 147 roll the partial block - Execute's 20647 is ALWAYS_HIT now,
+    // which Unit::isSpellBlocked exits on.
+    // 3.58: 172 / 170 with the 23 weapon strikes that carry a fixed bonus.
+    // 3.65: 188 / 186 with the death knight's 16.
+    // 3.66: 199 / 197 with Death Strike x5 and Heart Strike x6 (Frost Strike
+    // is frost); 16 COMPLETELY_BLOCKED - SpellInfoCorrections sets it on
+    // Frost Strike 1-6, a school damage strike, so still 5 fully blockable.
+    // 3.67: 203 / 201 with Scourge Strike x4.
+    // 3.76: 202 / 201 - 20647 (ALWAYS_HIT, never rolled isSpellBlocked) is now
+    // spell_warr_execute's triggered child.
+    // 4.1899: 229 physical melee-class direct-damage spells over the grown population, 205 roll isSpellBlocked (the
+    // other 24 carry NO_ACTIVE_DEFENSE or ALWAYS_HIT, which Unit::isSpellBlocked exits on); 17 COMPLETELY_BLOCKED
+    // (Spell.dbc AttributesEx3 0x8, counted below as srcCompletelyBlocked), still 5 fully blockable.
+    const bool blocks = expect(physicalMeleeDirect == 229 && partialBlockEligible == 205 && completelyBlocked == 17 && fullyBlockable == 5 &&
+                               completelyBlocked == srcCompletelyBlocked,
         "partial block: " + std::to_string(physicalMeleeDirect) + " physical melee-class direct-damage spells, " + std::to_string(partialBlockEligible) +
         " roll isSpellBlocked, " + std::to_string(completelyBlocked) + " COMPLETELY_BLOCKED of which " + std::to_string(fullyBlockable) +
-        " can be fully blocked, against 87 / 86 / 5 / 0");
+        " can be fully blocked, against 229 / 205 / 17 / 5");
     for (auto rake : {1822u, 9904u, 27003u, 48573u, 48574u}) {
         const auto& d = real(rake);
         assert(d.sourceCompletelyBlocked && d.sourceDirectDamage && !localSpellFullyBlockable(d) && d.comboProfile);
@@ -419,19 +530,114 @@ void census() {
     // the first rank, and a triggeredOnly row is never cast here; the producer
     // count over the castable set is measured and pinned below, with the
     // accounting back to 605 printed. Heals count direct and periodic ones.
-    const bool threat = expect(spellLevelThreat == 579 && spellLevelHeals == 146 && tableDirect == 19 && tableViaFirstRank == 21 && paladinHeals == 31 &&
-                               spellLevelThreat + fallbackRows + suppressCount + noInitialCount + notCastable == 605,
+    // 3.51 re-derived: 750 SpellLevel producers (153 heals), 63 spell_threat rows
+    // of their own and 48 through the first rank (the new Heroic Strike, Cleave,
+    // Maul, Revenge, Swipe, Searing Pain, Frost Shock, Holy Nova, Blessing of
+    // Wisdom and Retribution Aura ranks), the same 31 paladin heals; the
+    // accounting of the whole population is 795.
+    // 3.52: 776 and 821 with the 26 finishers and threat reductions (Rupture,
+    // Kidney Shot, Maim, Feint, Cower), each with a SpellLevel and no row.
+    // 3.53: 794 and 839 with the channels Drain Life 1-9 and Mind Flay 1-9 (a
+    // SpellLevel and no row; Arcane Missiles carries NO_THREAT, below).
+    // 3.54: 814 and 867 with the taunts and hostile area auras: Demoralizing
+    // Shout / Roar 1-8, Taunt, Growl, Hand of Reckoning and Challenging Shout
+    // carry a SpellLevel and no row; Thunder Clap (6343 and 8 ranks through
+    // it) and Challenging Roar have spell_threat rows of their own.
+    // 3.55: 836 and 890 with the interrupts and single-target debuffs: Kick,
+    // Pummel, Shield Bash, Earth Shock 1-10, Insect Swarm 1-7, Scorpid Sting
+    // and Curse of Exhaustion carry a SpellLevel and no row; Counterspell has
+    // a spell_threat row of its own; Shield Bash's Dazed 29703 (a triggered
+    // child with a SpellLevel) is accepted but not castable.
+    // 3.56: 863 and 919 with Healing Wave 1-10 (10 heals), Curse of Weakness
+    // 1-9, Curse of the Elements 1-5, Faerie Fire, Expose Armor and Wind Shear;
+    // Sunder Armor has a spell_threat row of its own; two more triggered
+    // children with a SpellLevel (Sunder Armor's 58567 among them) are
+    // accepted but not castable.
+    // 3.57: 870 and 926 with the class trainer spells whose SkillLineAbility
+    // row names no class: Holy Light 5 (a paladin heal), Riptide 2-4 (three
+    // heals), Lava Burst, Dark Command and Curse of Agony 2 carry a SpellLevel
+    // and no row.
+    // 3.58: 889 and 951 with the weapon strikes: Mortal Strike 1-8, Mocking
+    // Blow and Mangle carry a SpellLevel and no row (19); Devastate has the
+    // row (20243: 5 % of the attack power) - its own for rank 1, through the
+    // first rank for ranks 2-5; Trauma's two triggered children
+    // (MOD_MECHANIC_DAMAGE_TAKEN_PERCENT) are accepted but not castable.
+    // 3.59: 909 and 971 with the hunter's ranged strikes: Aimed Shot 1-9,
+    // Multi-Shot 1-8 and Kill Shot 1-3 carry a SpellLevel and no row (20);
+    // Hunter's Mark carries NO_THREAT (below).
+    // 3.60: 913 and 975 with Steady Shot 1-4 (a SpellLevel and no row).
+    // 3.61: 976 with Rapid Fire (a SpellLevel and no row; SpellMgr::
+    // LoadSpellInfoCustomAttributes marks SPELL_AURA_MOD_RANGED_HASTE
+    // CU_NO_INITIAL_THREAT: 4 -> 5).
+    // 3.62: 984 with Aspect of the Hawk 1-8 (a SpellLevel, no row; the same
+    // function marks every hunter spell of category 47, the aspects: 5 -> 13).
+    // 3.63: 988 with Aspect of the Monkey and of the Dragonhawk 1-2 (13 -> 16)
+    // and Evasion 1, a SpellLevel producer with no row (913 -> 914).
+    // 3.65: 935 and 1009 with Icy Touch 1-5, Plague Strike 1-6, Blood Strike
+    // 1-6 and Obliterate 1-4 (a SpellLevel, no row); their diseases have
+    // SpellLevel 0.
+    // 3.66: 953 and 1028 with Death Strike 1-5, Frost Strike 1-6, Heart
+    // Strike 1-6 and Horn of Winter 1-2 (a SpellLevel, no row; Death Coil
+    // carries NO_THREAT, below); Death Coil's damage 47632, castable on its
+    // own until now, is spell_dk_death_coil's triggered child (accepted but
+    // not castable: 935 + 19 - 1, 10 -> 11 not castable).
+    // 3.67: 957 and 1032 with Blood Boil 1-4 (a SpellLevel, no row); Scourge
+    // Strike 1-4 read their own spell_threat rows (72 direct).
+    // 3.68: 1071 with the 39 create-item spells (Conjure Food / Water /
+    // Refreshment, the warlock's stones): SpellMgr::LoadSpellInfoCustomAttributes
+    // marks SPELL_EFFECT_CREATE_ITEM CU_NO_INITIAL_THREAT (16 -> 55).
+    // 3.69: 970 and 1084 with the 13 Teleport spells (a SpellLevel, no row;
+    // TELEPORT_UNITS is not a CU_NO_INITIAL_THREAT effect).
+    // 3.74: 986 and 1100 with 8 Cone of Cold, 5 Holy Wrath, 2 Shadowflame and
+    // Piercing Howl (each a SpellLevel, no row).
+    // 3.75: 995 and 1113 with the 9 Blast Wave ranks; the 4 Thunderstorm ranks
+    // are CU_NO_INITIAL_THREAT (SPELL_EFFECT_ENERGIZE_PCT, 55 -> 59).
+    // 3.76: 1002 and 1122 with Execute: 8 ranks a SpellLevel producer, rank 5
+    // (20662) SUPPRESS_TARGET_PROCS (0 -> 1); its damage 20647 is
+    // spell_warr_execute's triggered child (accepted but not castable: 995 + 8
+    // - 1, 11 -> 12). Slam 1-8 read their own spell_threat rows (72 -> 80).
+    // 3.77: 1123 with Bloodrage, CU_NO_INITIAL_THREAT (SPELL_EFFECT_ENERGIZE,
+    // 59 -> 60); Life Tap carries NO_THREAT (below); their triggered children
+    // (29131, 31818) have no audit row of their own.
+    // 3.79: 1024 and 1145 with the 14 Power Word: Shield and 8 Ice Barrier
+    // ranks (each a SpellLevel, no row); Weakened Soul (6788) is their
+    // triggered child without an audit row.
+    // 3.80: 1056 and 1177 with 11 Immolate, 5 Unstable Affliction, 6 Shadow
+    // Ward, 2 Demon Skin and 8 Demon Armor ranks (each a SpellLevel, no row).
+    // 3.81: 1064 and 1185 with the 8 Create Healthstone ranks.
+    // 3.83: 1065 and 1186 with Totemic Recall (a SpellLevel, no row). Its one
+    // effect (DESTROY_ALL_TOTEMS) has no implicit target, so the reference's
+    // HandleThreatSpells returns on the empty target list; the local cast
+    // neither heals nor harms a unit and adds none either.
+    // 4.1899 re-derived over the 4332 accepted spells: 1710 SpellLevel producers (196 heals), 89 spell_threat rows of
+    // their own and 65 through the first rank, 30 paladin heals; the accounting of the whole population is
+    // 1710 + 53 first-rank rows + 19 SUPPRESS_TARGET_PROCS + 101 CU_NO_INITIAL_THREAT + 32 accepted but not castable
+    // = 1915. SUPPRESS_TARGET_PROCS is checked against Spell.dbc (srcSuppress).
+    const bool threat = expect(spellLevelThreat == 1710 && spellLevelHeals == 196 && tableDirect == 89 && tableViaFirstRank == 65 && paladinHeals == 30 &&
+                               spellLevelThreat + fallbackRows + suppressCount + noInitialCount + notCastable == 1915 && suppress == srcSuppress,
         "threat producers: " + std::to_string(spellLevelThreat) + " SpellLevel (" + std::to_string(spellLevelHeals) + " heals), " +
         std::to_string(tableDirect) + " direct spell_threat rows + " + std::to_string(tableViaFirstRank) + " through the first rank, " +
         std::to_string(paladinHeals) + " paladin heals, " + std::to_string(fallbackRows) + " fallback rows + " + std::to_string(suppressCount) +
         " SUPPRESS_TARGET_PROCS + " + std::to_string(noInitialCount) + " CU_NO_INITIAL_THREAT + " + std::to_string(notCastable) +
-        " not castable, against 579 / 146 / 19 / 21 / 31 and 605 in total: " + tableList);
+        " not castable, against 1710 / 196 / 89 / 65 / 30 and 1915 in total: " + tableList);
     // NO_THREAT: 31 accepted carried it at the implementation; 32 since the implementation admitted Cat
     // Form (Passive) 3025, whose AttributesEx is exactly SPELL_ATTR1_NO_THREAT.
     // It is a passive the server casts, so the castable-and-damaging count the
     // retirement drove to zero is untouched.
-    const bool noThreatOk = expect(noThreat == 32 && noThreatDamaging == 0,
-        "NO_THREAT: " + std::to_string(noThreat) + " accepted, " + std::to_string(noThreatDamaging) + " castable and damaging, against 32 / 0");
+    // 3.51: 46 accepted (the buffs and area auras admitted since 3.39 carry it);
+    // still none castable and damaging.
+    // 3.53: 59 with Arcane Missiles 1-13, whose channel deals nothing itself
+    // (its missiles, triggered children, do), so still none castable and damaging.
+    // 3.59: 64 with Hunter's Mark 1-5, which deals no damage.
+    // 3.66: 69 with Death Coil 1-5, whose DUMMY deals nothing itself (its
+    // triggered 47632 does).
+    // 3.77: 77 with Life Tap 1-8 (no damage).
+    // 3.78: 78 with Soulshatter (no damage).
+    // 4.1899: 140 accepted carry SPELL_ATTR1_NO_THREAT (Spell.dbc AttributesEx 0x400, srcNoThreat), none castable and damaging.
+    const bool noThreatOk = expect(noThreat == 140 && noThreatDamaging == 0 && noThreat == srcNoThreat,
+        "NO_THREAT: " + std::to_string(noThreat) + " accepted, " + std::to_string(noThreatDamaging) + " castable and damaging, against 140 / 0");
+    const bool attributesOk = expect(attributeMismatches == 0, "census attributes: " + std::to_string(attributeMismatches) +
+        " castable spells whose ALWAYS_HIT / NO_ACTIVE_DEFENSE / COMPLETELY_BLOCKED / NO_THREAT / SUPPRESS_TARGET_PROCS / DmgClass differ from Spell.dbc:" + mismatchList);
     // The table itself: 106 rows, the 19 the audit named with their values.
     constexpr size_t rows = sizeof(kLocalSpellThreat) / sizeof(kLocalSpellThreat[0]);
     assert(rows == 106);
@@ -453,7 +659,7 @@ void census() {
     assert(real(116).spellLevel == gTables->column(116, 39) && real(635).spellLevel == gTables->column(635, 39));
     assert(real(31804).sourceAlwaysHit && real(53733).sourceAlwaysHit && real(57755).sourceNoActiveDefense && real(11297).sourceNoActiveDefense && real(51724).sourceNoActiveDefense);
     assert(real(23922).sourceDirectDamage && real(635).sourceDirectDamage && !real(772).sourceDirectDamage);
-    if (population && blocks && threat && noThreatOk)
+    if (population && blocks && threat && noThreatOk && attributesOk)
         std::cout << "PASS census: " << unprofiled << " hostile-targeted DmgClass 2 spells with no profile gain the melee-class roll (" << direct
                   << " with direct damage gain the 2x critical, " << periodic << " carry a periodic amount, " << alwaysHit << " are ALWAYS_HIT, "
                   << noActiveDefense << " NO_ACTIVE_DEFENSE): " << names << "; the audit's other " << inert << " (" << inertList
@@ -479,7 +685,7 @@ void census() {
 // ---------------------------------------------------------------------------
 void shieldSlamAndFriends() {
     const auto& target = creature(plainHumanoid(80));
-    World w; buildWorld(w, {23922, 133, 31804, 11297, 57755, 1495}, {{1, LocalResourceType::Rage, 80}, {8, LocalResourceType::Mana, 80}, {2, LocalResourceType::Mana, 80},
+    World w; buildWorld(w, {23922, 133, 31801, 20271, 31804, 11297, 57755, 1495}, {{1, LocalResourceType::Rage, 80}, {8, LocalResourceType::Mana, 80}, {2, LocalResourceType::Mana, 80},
                                                                     {4, LocalResourceType::Energy, 80}, {3, LocalResourceType::Mana, 80}}, target, 3);
     auto& warrior = w.casters[0]; auto& mage = w.casters[1]; auto& paladin = w.casters[2]; auto& rogue = w.casters[3]; auto& hunter = w.casters[4];
     for (auto* p : {&warrior, &paladin, &rogue, &hunter}) { p->equipment[15] = 2092; p->inventory.push_back({2092, 1}); }
@@ -542,7 +748,12 @@ void shieldSlamAndFriends() {
         "Fireball " + describe(fireball));
     // Judgement of Vengeance: ALWAYS_HIT - 0 avoided of 2,000, and the melee
     // critical still rolls (holy school, DmgClass 2: the 2x branch).
-    const auto judgement = drive(w, paladin, 31804, N);
+    // 4.1899 31804 is the seal's judgement damage (Seal of Vengeance 31801's EFFECT_2 amount): spell_pal_judgement
+    // casts it triggered when Judgement lands, and a client cannot cast it on its own ("Triggered spell cannot be cast
+    // directly"), so the paladin seals and judges - 20271 at the creature, 31804's damage read from the event.
+    assert(real(31804).triggeredOnly && real(31801).sealJudgementSpell == 31804);
+    { auto r = castOnce(w, paladin, 31801, paladin.guid); assert(r.executed); }
+    const auto judgement = drive(w, paladin, 20271, N, 31804);
     const double judgeRatio = (judgement.hit && judgement.crit) ? (judgement.critAmt / judgement.crit) / (judgement.hitAmt / judgement.hit) : 0;
     const bool judge = expect(judgement.miss == 0 && judgement.dodge == 0 && judgement.parry == 0 && judgement.block == 0 && judgement.partialBlocks == 0 &&
                               judgement.crit > 0 && judgeRatio >= 1.95 && judgeRatio <= 2.05 && judgement.other == 0,
@@ -628,7 +839,10 @@ void criticalShape() {
         if (periodicEffect) ++meleeDots;
         if (d.periodicDamage) ++meleeDotsWithAmount;
     }
-    assert(meleeDots == 31 && meleeDotsWithAmount == 29);
+    // 3.52: 40 / 38 with Rupture 1-9. 4.1899: 48 / 48 over the grown population (Garrote 1-10 among the new rows);
+    // Holy Vengeance and Blood Corruption, the two 0-base-point rows, are triggeredOnly seal children now, so every
+    // castable melee-class PERIODIC_DAMAGE row carries an amount (sourceEffect / effectAura are Spell.dbc's columns).
+    assert(meleeDots == 48 && meleeDotsWithAmount == 48);
     std::cout << "PASS critical multiplier by class: localSpellCriticalAmount doubles a DmgClass 2 or 3 amount and adds half to any other, "
                  "the periodic tick in damageNpc reads it (SpellAuraEffects.cpp:6368 -> SpellCriticalDamageBonus), so the " << meleeDots
               << " accepted melee-class periodic-damage rows (" << meleeDotsWithAmount << " with a non-zero amount) would tick at 2x under a critical grant - none is importable (the reference), so this is shape only; "
@@ -641,7 +855,7 @@ void criticalShape() {
 // ---------------------------------------------------------------------------
 void threat() {
     const auto& target = creature(plainHumanoid(80));
-    World w; buildWorld(w, {116, 47488, 5676, 17919, 57755, 8058, 635, 2050, 33745, 5487}, {{8, LocalResourceType::Mana, 80}, {1, LocalResourceType::Rage, 80},
+    World w; buildWorld(w, {116, 47488, 5676, 17919, 57755, 8058, 635, 2050, 33745, 5487, 57339}, {{8, LocalResourceType::Mana, 80}, {1, LocalResourceType::Rage, 80},
                         {9, LocalResourceType::Mana, 80}, {2, LocalResourceType::Mana, 80}, {5, LocalResourceType::Mana, 80}, {11, LocalResourceType::Mana, 80},
                         {5, LocalResourceType::Mana, 80}}, target, 3, 2);
     auto& mage = w.casters[0]; auto& warrior = w.casters[1]; auto& warlock = w.casters[2]; auto& paladin = w.casters[3]; auto& priest = w.casters[4]; auto& druid = w.casters[5];
@@ -721,10 +935,12 @@ void threat() {
         }
         // The flat term is added with ignoreModifiers = true (Spell.cpp:5806);
         // the damage term carries the x 0.5 and, through CalculateModifiedThreat,
-        // Bear Form's own threat multiplier (the form's threatPercent).
+        // Bear Form's own threat multiplier (the form's threatPercent) and,
+        // 3.64, its linked Tank Class Passive Threat (x 1.43).
         assert(localSpellThreatPct(&real(33745), 1000) == 500);
         const auto damageTerm = localTalentThreat(druid, *w.content, &real(33745), uint64_t(effective) * 1000);
-        assert(effective && damageTerm == uint64_t(effective) * 500 * localActiveForm(druid)->threatPercent / 100 && delta == 182000 + damageTerm);
+        assert(localFormLinkedThreatPct(druid, *w.content) == 143);
+        assert(effective && damageTerm == uint64_t(effective) * 500 * localActiveForm(druid)->threatPercent / 100 * 143 / 100 && delta == 182000 + damageTerm);
         druid.formSpellId = 0; druid.resourceType = LocalResourceType::Mana;
     }
     // Heals: the priest's Lesser Heal r1 (2050) on the mage, engaged by both
@@ -776,14 +992,28 @@ void threat() {
 // ---------------------------------------------------------------------------
 void lightningOverloadCopies() {
     const auto acceptedIds = auditedAccepted();
-    std::cerr<<"census accepted="<<acceptedIds.size()<<"\n";
     assert(acceptedIds.size() >= 1004); // 1004 when written (990 + 14 form passives); later checkpoints admitted more
     const std::set<uint32_t> copies{49239, 49240, 49268, 49269};
     const std::set<uint32_t> shieldLeaves{26372, 49278, 49279};
     std::set<uint32_t> retired;
     for (const auto& d : gImported.spells) if (d.triggeredOnly && acceptedIds.count(d.id) && !d.talentId && localSpellRankFirst(d.id) &&
         localSpellRankFirst(d.id) != d.id && !localSpellRankChainOfferedByTrainer(localSpellRankFirst(d.id))) retired.insert(d.id);
+    // 3.51: Holy Nova's linked heal (3.45), ranks 2-9 of the chain rooted at
+    // 23455: accepted, cast only through Holy Nova's link, no trainer offers it.
+    const std::set<uint32_t> holyNovaHeals{23458, 23459, 25329, 27803, 27804, 27805, 48075, 48076};
     std::set<uint32_t> expected = copies; expected.insert(shieldLeaves.begin(), shieldLeaves.end());
+    expected.insert(holyNovaHeals.begin(), holyNovaHeals.end());
+    // 3.56: Vindication's rank 2 (26017), the talent's triggered child, which
+    // SpellMgr::LoadSpellInfoCorrections' MiscValue 0 admits; no trainer offers it.
+    expected.insert(26017);
+    // 3.58: Trauma's rank 2 (46857), the talent's triggered child, which the
+    // MOD_MECHANIC_DAMAGE_TAKEN_PERCENT decoding admits; no trainer offers it.
+    expected.insert(46857);
+    // 4.1899: Holy Shock's damage and heal ranks 2-7 (25902, 25903, 25911, 25913, 27175, 27176, 33073, 33074,
+    // 48820-48823), which spell_pal_holy_shock casts triggered at an enemy or a friend (the talent's 20473 chain is
+    // what is learnt), and Misery's debuff ranks 2-3 (33197, 33198), the talent proc's triggered aura: accepted,
+    // triggeredOnly, in chains no trainer offers. Holy Shock x14 leaves the stand-ins below with them.
+    for (auto id : {25902u, 25903u, 25911u, 25913u, 27175u, 27176u, 33073u, 33074u, 48820u, 48821u, 48822u, 48823u, 33197u, 33198u}) expected.insert(id);
     // 7 untrained-chain ranks and 2 proc children when written; later
     // admissions retire more of both, but the Lightning Overload / Lightning
     // Shield set stays exact.
@@ -803,14 +1033,21 @@ void lightningOverloadCopies() {
     for (size_t i = 1; i < trainerRows; ++i) assert(kLocalTrainerSpells[i - 1] < kLocalTrainerSpells[i]);
     // The stand-ins the rule leaves alone (their own rank 1 is class-masked):
     // Holy Shock x14, Immolation Trap x8, Pounce Bleed x5, Blessed Recovery x3.
+    // 3.71: a consumable's spell (the scrolls' ranks) is cast through its
+    // item, never learnt, and the rule leaves it alone: not a stand-in.
     std::map<std::string, unsigned> standIns;
     for (const auto& d : gImported.spells) {
-        if (!castable(d) || d.talentId || !localSpellRankFirst(d.id)) continue;
+        if (!castable(d) || d.talentId || d.itemSpell || !localSpellRankFirst(d.id)) continue;
         if (!localSpellRankChainOfferedByTrainer(localSpellRankFirst(d.id))) ++standIns[d.name];
     }
     unsigned standInTotal = 0; std::string standInList;
     for (const auto& [name, count] : standIns) { standInTotal += count; standInList += (standInList.empty() ? "" : ", ") + name + " x" + std::to_string(count); }
-    const bool remainder = expect(standInTotal == 30 && standIns.size() == 4, "untrained-chain stand-ins: " + standInList);
+    // 3.51: and Hellfire Effect x5 (3.45's area spell; Hellfire, not the effect's
+    // own chain, is what the trainer teaches).
+    // 4.1899: 52 in 10 chains over the grown population - Blessed Recovery x3, Blood Gorged x10, Explosive Trap
+    // Effect x6, Fiery Payback x2, Hellfire Effect x5, Immolation Trap x8, Lightwell Renew x6, On a Pale Horse x4,
+    // Pounce Bleed x5, Will of the Necropolis x3 (Holy Shock x14 is triggeredOnly now, above).
+    const bool remainder = expect(standInTotal == 52 && standIns.size() == 10, "untrained-chain stand-ins: " + standInList);
     // The castable set loses exactly the seven; a fresh level-80 shaman
     // spellbook and the class trainer lack them.
     std::set<uint32_t> castableIds;
@@ -847,7 +1084,7 @@ void lightningOverloadCopies() {
     stale.knownSpells.push_back(49240);
     assert(!game.execute(stale, {LocalAction::CastSpell, trainer.guid, 49240}, players, result) && result == "Triggered spell cannot be cast directly");
     if (exact && remainder)
-        std::cout << "PASS Lightning Overload copies: the accepted census is 1,004 and the untrained-chain rule retires " << gImported.untrainedChainRanksRetired
+        std::cout << "PASS Lightning Overload copies: the accepted census is " << acceptedIds.size() << " and the untrained-chain rule retires " << gImported.untrainedChainRanksRetired
                   << " decoded rows to triggeredOnly - the four copies " << join(copies) << " (spell_ranks chains 45284 / 45297, ranks 13-14 and 7-8, cast by "
                      "spell_sha_lightning_overload, offered by no trainer) and Lightning Shield's own damage leaves " << join(shieldLeaves)
                   << " (chain 26364, the reactive-shield profile's children, the same stray class mask on ranks 9-11); the aura-42 rule still retires 2; "
@@ -890,6 +1127,7 @@ void repeatAndReconnect() {
     const auto manaBefore = record.mana;
     const auto command = [&](uint32_t id) {
         Writer w; w.u32(id); w.u8(uint8_t(LocalAction::CastSpell)); w.u64(npc.guid); w.u32(133); w.u32(0); w.u32(0); w.u32(0); w.u64(0);
+        w.u8(0); // LAN159: a CastSpell carries its destination flag (none here); without it receiveCommand drops the datagram
         Reader r(w.bytes.data(), w.bytes.size());
         h.receiveCommand(h.peers[0], r);
     };
@@ -921,7 +1159,8 @@ void repeatAndReconnect() {
     // creature's threat entry survives, the new peer's command counter is fresh.
     h.peers[0].lastSeen = h.now - ReconnectSilence - 1;
     {
-        Writer w; w.u64(2); w.u64(22); w.name(record.name); w.u8(record.race); w.u8(record.classId); w.u8(0); w.u32(h.gameplay.content().fingerprint);
+        // 4.1665 LAN256: the HELLO leads with the 16-bit version and carries the network content fingerprint.
+        Writer w; w.u16(Version); w.u64(2); w.u64(22); w.name(record.name); w.u8(record.race); w.u8(record.classId); w.u8(0); w.u32(h.networkContentFingerprint());
         LocalRealmPlayer appearance; writeAppearance(w, appearance); w.u64(2);
         Reader r(w.bytes.data(), w.bytes.size());
         h.helloBudget = 4;
@@ -944,7 +1183,8 @@ void repeatAndReconnect() {
     assert(h.peers[0].lastCommand == 1 && h.peers[0].lastCommandSuccess && reconnected.castingSpellId == 133 && reconnected.castSequence == 1 && reconnected.mana == manaBefore);
     // A second live HELLO from the same identity inside ReconnectSilence cannot take the session.
     {
-        Writer w; w.u64(2); w.u64(22); w.name(record.name); w.u8(record.race); w.u8(record.classId); w.u8(0); w.u32(h.gameplay.content().fingerprint);
+        // 4.1665 LAN256: the HELLO leads with the 16-bit version and carries the network content fingerprint.
+        Writer w; w.u16(Version); w.u64(2); w.u64(22); w.name(record.name); w.u8(record.race); w.u8(record.classId); w.u8(0); w.u32(h.networkContentFingerprint());
         LocalRealmPlayer appearance; writeAppearance(w, appearance); w.u64(2);
         Reader r(w.bytes.data(), w.bytes.size());
         h.handleHello(r, loopback(40002), 0x5252);
@@ -993,11 +1233,15 @@ void formats() {
     // amount, raw and scaled basis points and a status byte (local_realm.cpp,
     // writeNpc / readNpc), all of which now carry the initial and table
     // threat in their values.
-    static_assert(CastWireBytes == 222);
+    static_assert(CastWireBytes == 223); // 3.53 + the channel flag
     // 618 at LAN85; later checkpoints grew the creature row to 680 bytes, and
     // LAN107 appended the creature buff block (one count byte plus 22 bytes for
-    // each of kLocalMaxNpcBuffs buffs) for 1033.
-    static_assert(NpcWireBytes == 1033);
+    // each of kLocalMaxNpcBuffs buffs) for 1033. Later rows (local_realm.cpp's
+    // NpcWireBytes, term by term): LAN139 +1, LAN150 +1, LAN233 +5, LAN234 +21,
+    // LAN235 +9, LAN239 +13, LAN254 +4, LAN257 +8, LAN262 +12 (the channel spell and object), and the fixed block's later
+    // growth from 164 to 180 bytes - 1123, the worst case local_npc_control_test measures from writeNpc
+    // (4.1879's 1107 left out LAN254's vehicle bar entry, which writeNpc writes and the budget did not count).
+    static_assert(NpcWireBytes == 1139) /* P14 LAN264: +16, the creature buffs' u16 stack counts */;
     LocalWorldContent content; LocalNpcDefinition definition; definition.id = 50; definition.name = "Codec NPC"; definition.displayId = 100; content.npcs.push_back(definition);
     LocalRealmNpc n; n.guid = 0xf130000000000001ULL; n.entry = 50; n.level = 20; n.health = 80; n.maxHealth = 100; n.targetGuid = 2;
     n.playerThreat.viewerGuid = 1; n.playerThreat.amount = 5; n.playerThreat.present = true; n.playerThreat.rawBasisPoints = 5000; n.playerThreat.scaledBasisPoints = 4545; n.playerThreat.status = 1;

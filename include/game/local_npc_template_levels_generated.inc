@@ -1,0 +1,15 @@
+// AzerothCore 4e80596cdaa21fa31830522f6f2d7ed8750bfffd creature_classlevelstats of UPDATE_TEMPLATE entries at the levels their creatures keep; entry,level,health,damage,armor; sorted.
+{10813u,62u,31080u,903u,217u},
+{11136u,1u,42u,2u,0u},
+{18170u,70u,20259u,498u,336u},
+{18171u,67u,14674u,441u,291u},
+{18172u,67u,14674u,1434u,291u},
+{19354u,63u,30954u,337u,232u},
+{19477u,63u,4330u,110u,232u},
+{19759u,69u,6761u,98u,321u},
+{20512u,68u,7850u,240u,306u},
+{20680u,63u,4422u,307u,232u},
+{21080u,69u,6761u,61u,321u},
+{25085u,60u,1643u,104u,188u},
+{25085u,61u,1702u,106u,202u},
+{0xffffffffu,0u,0u,0u,0u},  // sentinel

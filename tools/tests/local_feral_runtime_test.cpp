@@ -60,8 +60,8 @@ int main(int argc,char** argv) {
         assert(learnLocalTalent(p,c,796,rank-1,error));
         assert(localSpellBaseResourceCost(p,c,*claw)==clawCost-rank);
         assert(localSpellBaseResourceCost(p,c,*rake)==rakeCost-rank);
-        // Maul remains excluded as a next-swing spell; its decoded source
-        // cost tests rage-unit algebra only, never spell admission/casting.
+        // Maul's decoded source cost tests rage-unit algebra only; its
+        // admission and next-swing cast are local_next_swing_test's (3.41).
         p.formSpellId=5487;p.resourceType=LocalResourceType::Rage;
         assert(localSpellBaseResourceCost(p,c,*maul)==maul->mana-rank);
         p.formSpellId=768;p.resourceType=LocalResourceType::Energy;

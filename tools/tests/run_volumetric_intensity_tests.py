@@ -4,11 +4,17 @@ from pathlib import Path
 import subprocess, tempfile
 root=Path(__file__).resolve().parents[2]
 volume=(root/'src/rendering/post_process_volumetric.inc').read_text()
-setter=volume[volume.index('void PostProcessPipeline::setVolumetricIntensity'):volume.index('void PostProcessPipeline::setVolumetricDebug')]
-assert 'data.sunColor = glm::vec4(v.lightColor * effectiveVolumetricIntensity(v.intensity), float(v.debug));' in volume
+# The fog setters now follow it (setVolumetricFogIntensity / setVolumetricFogEnvironment): the setter alone.
+start=volume.index('void PostProcessPipeline::setVolumetricIntensity')
+setter=volume[start:volume.index('\n}\n',start)+3]
+# The height fog may run with the rays off (raysActive: enabled, allowed and a positive intensity); the
+# scattering colour is then zero, otherwise the light colour times the effective intensity.
+assert 'const bool raysActive = v.raysEnabled && v.raysAllowed && v.intensity > 0.0f;' in volume
+assert 'data.sunColor = glm::vec4(v.lightColor * (raysActive ? effectiveVolumetricIntensity(v.intensity) : 0.0f), float(v.debug));' in volume
 schema=(root/'src/ui/settings_schema.cpp').read_text()
 assert '"volumetricintensity", "Light shaft intensity", SettingKind::Float, 0, 2, 0.05f' in schema
-assert '"", 1.35f, "volumetricquality"' in schema
+# The intensity row depends on the Sun / moon rays toggle (which itself needs a volumetric quality).
+assert '"", 1.35f, "volumetricraysenabled"' in schema
 lua=(root/'src/addons/lua_system_api.cpp').read_text()
 assert '{"extvolumetricintensity", "volumetricintensity"}' in lua
 assert '{"extvolumetricintensity", 0.0f, 2.0f}' in lua

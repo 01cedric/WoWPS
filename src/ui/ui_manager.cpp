@@ -1,3 +1,6 @@
+#ifdef WOWEE_PS4
+#include "ui/framexml_takeover.hpp"
+#endif
 #include "ui/ui_manager.hpp"
 #include <stdexcept>
 #include <cstring>
@@ -533,7 +536,11 @@ void UIManager::render(core::AppState appState, auth::AuthHandler* authHandler, 
 
         case core::AppState::IN_GAME:
             authScreen->stopLoginMusic();
-            if (gameHandler && !gameHandler->isLocalExploration()) {
+            if (gameHandler && !gameHandler->isLocalExploration()
+#ifdef WOWEE_PS4
+                && frameXmlActive()
+#endif
+            ) {
                 gameScreen->render(*gameHandler);
             }
             break;

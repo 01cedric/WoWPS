@@ -13,6 +13,7 @@
 #include "rendering/vk_frame_data.hpp"
 #include "rendering/camera.hpp"
 #include "rendering/frustum.hpp"
+#include "rendering/texture_cache_eviction.hpp"
 #include "pipeline/asset_manager.hpp"
 #include "pipeline/blp_loader.hpp"
 #include "core/logger.hpp"
@@ -344,7 +345,7 @@ void M2Renderer::clear() {
         // so the pools fill up across map changes without this reset.
         VkDevice device = vkCtx_->getDevice();
         if (materialDescPool_) {
-            vkResetDescriptorPool(device, materialDescPool_, 0);
+            trackedVkResetDescriptorPool(device, materialDescPool_, 0);
             // Re-allocate the glow texture descriptor set (pre-allocated during init,
             // invalidated by pool reset).
             // Cleared before the test, not inside it: the pool reset above
@@ -359,7 +360,7 @@ void M2Renderer::clear() {
                 ai.descriptorPool = materialDescPool_;
                 ai.descriptorSetCount = 1;
                 ai.pSetLayouts = &particleTexLayout_;
-                if (vkAllocateDescriptorSets(device, &ai, &glowTexDescSet_) == VK_SUCCESS) {
+                if (trackedVkAllocateDescriptorSets(device, &ai, &glowTexDescSet_) == VK_SUCCESS) {
                     VkDescriptorImageInfo imgInfo = glowTexture_->descriptorInfo();
                     VkWriteDescriptorSet write{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
                     write.dstSet = glowTexDescSet_;
@@ -373,7 +374,7 @@ void M2Renderer::clear() {
         }
         if (boneDescPool_) {
             if (boneDescPoolGeneration_) boneDescPoolGeneration_->fetch_add(1, std::memory_order_relaxed);
-            vkResetDescriptorPool(device, boneDescPool_, 0);
+            trackedVkResetDescriptorPool(device, boneDescPool_, 0);
             // Re-allocate the dummy bone set (invalidated by pool reset)
             dummyBoneSet_ = allocateBoneSet();
             if (dummyBoneSet_ && dummyBoneBuffer_) {
@@ -705,31 +706,72 @@ void M2Renderer::cleanupUnusedModels(const std::unordered_set<uint32_t>& prepari
     // Textures are non-owning pointers in every model. Keep all live models,
     // including pinned/temporarily instanceless ones, and retire only true
     // orphans. The cache otherwise grows for the entire journey.
+    // uploads are idle here, so every texture created so far has finished
+    // its upload: budget-pressure eviction may consider them from now on.
+    textureUploadedWatermark_ = textureCacheCounter_;
     std::unordered_set<VkTexture*> referenced;
+    collectReferencedTextures(referenced);
+    size_t released = 0;
+    for (auto it = textureCache.begin(); it != textureCache.end();) {
+        if (referenced.count(it->second.texture.get())) { ++it; continue; }
+        released += it->second.approxBytes;
+        it = retireTextureEntry(it);
+    }
+    if (released) LOG_INFO("[STREAM_RECLAIM] M2 orphan textures bytes=", released,
+                            " residentBytes=", textureCacheBytes_);
+
+}
+
+void M2Renderer::collectReferencedTextures(std::unordered_set<VkTexture*>& referenced) const {
     for (const auto& [id, model] : models) {
         for (const auto& batch : model.batches) referenced.insert(batch.texture);
         for (auto* texture : model.particleTextures) referenced.insert(texture);
         for (auto* texture : model.ribbonTextures) referenced.insert(texture);
     }
-    size_t released = 0;
-    for (auto it = textureCache.begin(); it != textureCache.end();) {
-        if (referenced.count(it->second.texture.get())) { ++it; continue; }
-        auto retired = std::make_shared<TextureCacheEntry>();
-        vkCtx_->deferAfterAllFrameFences([retired]() { retired->texture.reset(); });
-        texturePropsByPtr_.erase(it->second.texture.get());
-        // Particle draw groups hold raw texture keys between frames.
-        for (auto group = particleGroups_.begin(); group != particleGroups_.end();) {
-            if (group->first.texture == it->second.texture.get()) group = particleGroups_.erase(group);
-            else ++group;
-        }
-        released += it->second.approxBytes;
-        textureCacheBytes_ -= std::min(textureCacheBytes_, it->second.approxBytes);
-        *retired = std::move(it->second);
-        it = textureCache.erase(it);
-    }
-    if (released) LOG_INFO("[STREAM_RECLAIM] M2 orphan textures bytes=", released,
-                            " residentBytes=", textureCacheBytes_);
+}
 
+std::unordered_map<std::string, M2Renderer::TextureCacheEntry>::iterator
+M2Renderer::retireTextureEntry(std::unordered_map<std::string, TextureCacheEntry>::iterator it) {
+    auto retired = std::make_shared<TextureCacheEntry>();
+    vkCtx_->deferAfterAllFrameFences([retired]() { retired->texture.reset(); });
+    texturePropsByPtr_.erase(it->second.texture.get());
+    // Particle draw groups hold raw texture keys between frames.
+    for (auto group = particleGroups_.begin(); group != particleGroups_.end();) {
+        if (group->first.texture == it->second.texture.get()) group = particleGroups_.erase(group);
+        else ++group;
+    }
+    textureCacheBytes_ -= std::min(textureCacheBytes_, it->second.approxBytes);
+    *retired = std::move(it->second);
+    return textureCache.erase(it);
+}
+
+// package 2: a full cache first releases orphan textures (least recently
+// used first) instead of rejecting the new one outright. Only textures that are
+// unreferenced, not touched by the model load in progress and known to have
+// finished their upload are eligible; see texture_cache_eviction.hpp.
+bool M2Renderer::evictOrphanTexturesFor(size_t needBytes) {
+    if (!vkCtx_) return false;
+    std::unordered_set<VkTexture*> referenced;
+    collectReferencedTextures(referenced);
+    std::vector<TextureEvictionCandidate> candidates;
+    std::vector<std::unordered_map<std::string, TextureCacheEntry>::iterator> slots;
+    candidates.reserve(textureCache.size());
+    slots.reserve(textureCache.size());
+    for (auto it = textureCache.begin(); it != textureCache.end(); ++it) {
+        if (it->second.createdSerial > textureUploadedWatermark_) continue;
+        candidates.push_back({slots.size(), it->second.lastUse, it->second.approxBytes,
+                              referenced.count(it->second.texture.get()) != 0});
+        slots.push_back(it);
+    }
+    const TextureEvictionPlan plan = selectTextureEvictions(
+        std::move(candidates), textureCacheBytes_, textureCacheBudgetBytes_, needBytes,
+        textureProtectAbove_);
+    for (size_t slot : plan.slots) retireTextureEntry(slots[slot]);
+    if (!plan.slots.empty())
+        LOG_INFO("[STREAM_RECLAIM] M2 budget eviction textures=", plan.slots.size(),
+                 " bytes=", plan.freedBytes, " residentBytes=", textureCacheBytes_,
+                 plan.fits ? "" : " (still full)");
+    return plan.fits;
 }
 
 std::vector<uint32_t> M2Renderer::drainReapedModelIds() {
@@ -806,7 +848,8 @@ VkTexture* M2Renderer::loadTexture(const std::string& path, uint32_t texFlags) {
     }
 
     const size_t approxBytes = pipeline::textureUploadBudgetBytes(blp);
-    if (textureCacheBytes_ + approxBytes > textureCacheBudgetBytes_) {
+    if (textureCacheBytes_ + approxBytes > textureCacheBudgetBytes_ &&
+        !evictOrphanTexturesFor(approxBytes)) {
         static constexpr size_t kMaxFailedTextureCache = 200000;
         if (failedTextureCache_.size() < kMaxFailedTextureCache) {
             // Cache budget-rejected keys too; without this we repeatedly decode/load
@@ -867,6 +910,7 @@ VkTexture* M2Renderer::loadTexture(const std::string& path, uint32_t texFlags) {
     e.hasAlpha = hasAlpha;
     e.colorKeyBlack = colorKeyBlackHint;
     e.lastUse = ++textureCacheCounter_;
+    e.createdSerial = e.lastUse;
     textureCacheBytes_ += e.approxBytes;
     textureCache[key] = std::move(e);
     failedTextureCache_.erase(key);

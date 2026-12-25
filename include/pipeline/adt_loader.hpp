@@ -65,6 +65,15 @@ struct MapChunk {
     // Normals (compressed)
     std::array<int8_t, 145 * 3> normals;  // X, Y, Z per vertex
 
+    // MCCV vertex shading (MCNK flag 0x40): one colour per vertex in MCVT
+    // order, stored as the file's B, G, R, A bytes; 0x7F is neutral (1.0).
+    bool hasVertexColors = false;
+    std::array<uint8_t, 145 * 4> vertexColors{};
+
+    // MCSH baked shadow map (MCNK flag 0x1): 64x64, row-major, 255 where the
+    // map is in shadow, 0 where lit. Empty when the chunk has none.
+    std::vector<uint8_t> shadowMap;
+
     [[nodiscard]] bool hasHeightMap() const { return heightMap.isLoaded(); }
     [[nodiscard]] bool hasLayers() const { return !layers.empty(); }
 
@@ -154,6 +163,12 @@ struct ADTTerrain {
         uint8_t height;           // Height in vertices (1-9)
         std::vector<float> heights;  // Height values (width * height)
         std::vector<uint8_t> mask;   // Render mask (which tiles to render)
+        // the chunk's dark water (map_extractor: an MCLQ tile flag 0x80, or MH2O
+        // attributes' Deep mask non-zero; no attributes block reads as all set).
+        bool deep = false;
+        // P20 the MH2O instance's vertex heights were read (LVF 0 / 1 with vertex data): map_extractor's
+        // adt_MH2O::GetLiquidHeight answers 0 otherwise, where `heights` holds minHeight for drawing.
+        bool heightData = true;
     };
 
     struct ChunkWater {
@@ -208,6 +223,7 @@ private:
     static constexpr uint32_t MCSH = 0x4D435348;  // Shadow map (ASCII "MCSH")
     static constexpr uint32_t MCAL = 0x4D43414C;  // Alpha maps (ASCII "MCAL")
     static constexpr uint32_t MCLQ = 0x4D434C51;  // Liquid (deprecated) (ASCII "MCLQ")
+    static constexpr uint32_t MCCV = 0x4D434356;  // Vertex shading (ASCII "MCCV")
 
     struct ChunkHeader {
         uint32_t magic;
@@ -231,6 +247,7 @@ private:
     static void parseMCNR(std::span<const uint8_t> data, MapChunk& chunk);
     static void parseMCLY(std::span<const uint8_t> data, MapChunk& chunk);
     static void parseMCAL(std::span<const uint8_t> data, MapChunk& chunk);
+    static void parseMCSH(std::span<const uint8_t> data, MapChunk& chunk);
     static void parseMH2O(std::span<const uint8_t> data, ADTTerrain& terrain);
     static void parseMCLQ(std::span<const uint8_t> data, int chunkIndex,
                           uint32_t mcnkFlags, ADTTerrain& terrain);

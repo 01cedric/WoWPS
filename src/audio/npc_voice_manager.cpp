@@ -67,6 +67,7 @@ void NpcVoiceManager::shutdown() {
     creatureAttackSoundByDisplay_.clear();
     creatureWoundSoundByDisplay_.clear();
     creatureDeathSoundByDisplay_.clear();
+    npcSoundsByDisplay_.clear();
     resetWorldState();
     assetManager_ = nullptr;
 }
@@ -337,6 +338,24 @@ void NpcVoiceManager::loadCreatureAggroSounds() {
     auto displayDbc = assetManager_->loadDBC("CreatureDisplayInfo.dbc");
     auto modelDbc = assetManager_->loadDBC("CreatureModelData.dbc");
     auto soundDbc = assetManager_->loadDBC("CreatureSoundData.dbc");
+    // the display's own conversation voice: CreatureDisplayInfo.NPCSoundID
+    // (field 12 in 3.3.5a) -> NPCSounds.dbc SoundID[0..2] = greeting, farewell, pissed.
+    if (auto npcSounds = assetManager_->loadDBCOptional("NPCSounds.dbc");
+        npcSounds && npcSounds->isLoaded() && npcSounds->getFieldCount() >= 4 &&
+        displayDbc && displayDbc->isLoaded() && displayDbc->getFieldCount() > 12) {
+        for (uint32_t row = 0; row < displayDbc->getRecordCount(); ++row) {
+            const uint32_t npcSoundId = displayDbc->getUInt32(row, 12);
+            if (npcSoundId == 0) continue;
+            const int32_t set = npcSounds->findRecordById(npcSoundId);
+            if (set < 0) continue;
+            NpcSoundSet entry;
+            entry.greeting = npcSounds->getUInt32(static_cast<uint32_t>(set), 1);
+            entry.farewell = npcSounds->getUInt32(static_cast<uint32_t>(set), 2);
+            entry.pissed = npcSounds->getUInt32(static_cast<uint32_t>(set), 3);
+            npcSoundsByDisplay_[displayDbc->getUInt32(row, 0)] = entry;
+        }
+        LOG_INFO("NPC voice: ", npcSoundsByDisplay_.size(), " displays with an NPCSounds voice");
+    }
     if (!displayDbc || !displayDbc->isLoaded() ||
         !modelDbc || !modelDbc->isLoaded() ||
         !soundDbc || !soundDbc->isLoaded() || displayDbc->getFieldCount() < 3 ||
@@ -355,6 +374,12 @@ void NpcVoiceManager::loadCreatureAggroSounds() {
         const uint32_t creatureSoundId = modelDbc->getUInt32(row, 13);
         if (modelId != 0 && creatureSoundId != 0)
             soundSetByModel[modelId] = creatureSoundId;
+    }
+    // the pet dismiss sound by model (Unit::SendPetDismissSound sends the display's ModelId).
+    for (const auto& [modelId, creatureSoundId] : soundSetByModel) {
+        const int32_t soundRow = soundDbc->findRecordById(creatureSoundId);
+        if (soundRow < 0 || soundDbc->getFieldCount() <= 30) continue;
+        if (const uint32_t dismiss = soundDbc->getUInt32(static_cast<uint32_t>(soundRow), 30)) petDismissSoundByModel_[modelId] = dismiss;
     }
 
     for (uint32_t row = 0; row < displayDbc->getRecordCount(); ++row) {
@@ -382,6 +407,10 @@ void NpcVoiceManager::loadCreatureAggroSounds() {
             creatureAttackSoundByDisplay_[displayId] = attackSoundId;
         if (aggroSoundId != 0)
             creatureAggroSoundByDisplay_[displayId] = aggroSoundId;
+        if (soundDbc->getFieldCount() > 30) {   // 4.1922 SoundPetAttackID 28, SoundPetOrderID 29
+            if (const uint32_t a = soundDbc->getUInt32(soundDataRow, 28)) petAttackSoundByDisplay_[displayId] = a;
+            if (const uint32_t o = soundDbc->getUInt32(soundDataRow, 29)) petOrderSoundByDisplay_[displayId] = o;
+        }
     }
 
     LOG_INFO("NPC voice: loaded ", creatureAggroSoundByDisplay_.size(),
@@ -391,7 +420,7 @@ void NpcVoiceManager::loadCreatureAggroSounds() {
              creatureDeathSoundByDisplay_.size(), " death vocal banks");
 }
 
-bool NpcVoiceManager::playSoundEntry(uint32_t soundId, const glm::vec3& position) {
+bool NpcVoiceManager::playSoundEntry(uint32_t soundId, const glm::vec3& position, float referenceDistance) {
     if (!assetManager_ || !AudioEngine::instance().isInitialized() || soundId == 0)
         return false;
 
@@ -414,7 +443,28 @@ bool NpcVoiceManager::playSoundEntry(uint32_t soundId, const glm::vec3& position
     std::uniform_int_distribution<size_t> choice(0, paths.size() - 1);
     std::uniform_real_distribution<float> pitch(0.98f, 1.02f);
     return AudioEngine::instance().playSound3D(
-        paths[choice(rng_)], position, volumeScale_, pitch(rng_), 60.0f);
+        paths[choice(rng_)], position, volumeScale_, pitch(rng_), 60.0f, referenceDistance);
+}
+
+bool NpcVoiceManager::playCreatureTextSound(uint32_t soundId) {
+    if (!assetManager_ || !AudioEngine::instance().isInitialized() || soundId == 0)
+        return false;
+    auto dbc = assetManager_->loadDBC("SoundEntries.dbc");
+    if (!dbc || !dbc->isLoaded()) return false;
+    const int32_t rowIndex = dbc->findRecordById(soundId);
+    if (rowIndex < 0) return false;
+    const uint32_t row = static_cast<uint32_t>(rowIndex);
+    const std::string directory = dbc->getString(row, 23);
+    std::vector<std::string> paths;
+    for (uint32_t field = 3; field <= 12; ++field) {
+        const std::string filename = dbc->getString(row, field);
+        if (filename.empty()) continue;
+        std::string path = directory.empty() ? filename : directory + "\\" + filename;
+        if (assetManager_->fileExists(path)) paths.push_back(std::move(path));
+    }
+    if (paths.empty()) return false;
+    std::uniform_int_distribution<size_t> choice(0, paths.size() - 1);
+    return AudioEngine::instance().playSound2D(paths[choice(rng_)], volumeScale_, 1.0f);
 }
 
 bool NpcVoiceManager::loadSound(const std::string& path, VoiceSample& sample) {
@@ -439,7 +489,8 @@ bool NpcVoiceManager::loadSound(const std::string& path, VoiceSample& sample) {
     return true;
 }
 
-void NpcVoiceManager::playSound(uint64_t npcGuid, VoiceType voiceType, SoundCategory category, const glm::vec3& position) {
+void NpcVoiceManager::playSound(uint64_t npcGuid, VoiceType voiceType, SoundCategory category, const glm::vec3& position,
+                                uint32_t displayId) {
     if (!AudioEngine::instance().isInitialized()) {
         return;
     }
@@ -451,6 +502,21 @@ void NpcVoiceManager::playSound(uint64_t npcGuid, VoiceType voiceType, SoundCate
         if (it != lastPlayTime_.end()) {
             float elapsed = std::chrono::duration<float>(now - it->second).count();
             if (elapsed < GREETING_COOLDOWN) {
+                return;
+            }
+        }
+    }
+
+    // the display's NPCSounds set first. Deviation: NPCSounds has no
+    // vendor slot, so a vendor window keeps the race bank's vendor lines.
+    if (displayId != 0 && (category == SoundCategory::GREETING || category == SoundCategory::FAREWELL ||
+                           category == SoundCategory::PISSED)) {
+        auto own = npcSoundsByDisplay_.find(displayId);
+        if (own != npcSoundsByDisplay_.end()) {
+            const uint32_t id = category == SoundCategory::GREETING ? own->second.greeting
+                : category == SoundCategory::FAREWELL ? own->second.farewell : own->second.pissed;
+            if (id != 0 && playSoundEntry(id, position, 8.0f)) {
+                lastPlayTime_[npcGuid] = now;
                 return;
             }
         }
@@ -499,7 +565,7 @@ void NpcVoiceManager::playSound(uint64_t npcGuid, VoiceType voiceType, SoundCate
     }
 }
 
-void NpcVoiceManager::playGreeting(uint64_t npcGuid, VoiceType voiceType, const glm::vec3& position) {
+void NpcVoiceManager::playGreeting(uint64_t npcGuid, VoiceType voiceType, const glm::vec3& position, uint32_t displayId) {
     // Check if on cooldown - if so, increment pissed counter instead
     auto now = std::chrono::steady_clock::now();
     auto it = lastPlayTime_.find(npcGuid);
@@ -507,31 +573,31 @@ void NpcVoiceManager::playGreeting(uint64_t npcGuid, VoiceType voiceType, const 
         float elapsed = std::chrono::duration<float>(now - it->second).count();
         if (elapsed < GREETING_COOLDOWN) {
             // On cooldown - increment click count and maybe play pissed sound
-            playPissed(npcGuid, voiceType, position);
+            playPissed(npcGuid, voiceType, position, displayId);
             return;
         }
     }
 
     // Reset click count on successful greeting
     clickCount_[npcGuid] = 0;
-    playSound(npcGuid, voiceType, SoundCategory::GREETING, position);
+    playSound(npcGuid, voiceType, SoundCategory::GREETING, position, displayId);
 }
 
-void NpcVoiceManager::playFarewell(uint64_t npcGuid, VoiceType voiceType, const glm::vec3& position) {
-    playSound(npcGuid, voiceType, SoundCategory::FAREWELL, position);
+void NpcVoiceManager::playFarewell(uint64_t npcGuid, VoiceType voiceType, const glm::vec3& position, uint32_t displayId) {
+    playSound(npcGuid, voiceType, SoundCategory::FAREWELL, position, displayId);
 }
 
-void NpcVoiceManager::playVendor(uint64_t npcGuid, VoiceType voiceType, const glm::vec3& position) {
-    playSound(npcGuid, voiceType, SoundCategory::VENDOR, position);
+void NpcVoiceManager::playVendor(uint64_t npcGuid, VoiceType voiceType, const glm::vec3& position, uint32_t displayId) {
+    playSound(npcGuid, voiceType, SoundCategory::VENDOR, position, displayId);
 }
 
-void NpcVoiceManager::playPissed(uint64_t npcGuid, VoiceType voiceType, const glm::vec3& position) {
+void NpcVoiceManager::playPissed(uint64_t npcGuid, VoiceType voiceType, const glm::vec3& position, uint32_t displayId) {
     // Increment click count
     clickCount_[npcGuid]++;
 
     // Only play pissed sound after threshold
     if (clickCount_[npcGuid] >= PISSED_CLICK_THRESHOLD) {
-        playSound(npcGuid, voiceType, SoundCategory::PISSED, position);
+        playSound(npcGuid, voiceType, SoundCategory::PISSED, position, displayId);
         clickCount_[npcGuid] = 0;  // Reset after playing
     }
 }
@@ -573,6 +639,17 @@ void NpcVoiceManager::playCombatDeath(uint64_t npcGuid, uint32_t displayId,
                                      const glm::vec3& position) {
     playCombatEvent(npcGuid, displayId, position, creatureDeathSoundByDisplay_,
                     lastDeathTime_, 2.0f, 6, "death");
+}
+
+bool NpcVoiceManager::playPetAction(uint32_t displayId, int32_t action, const glm::vec3& position) {
+    const auto& table = action == 1 ? petAttackSoundByDisplay_ : petOrderSoundByDisplay_;
+    const auto it = table.find(displayId);
+    return it != table.end() && volumeScale_ > 0.0f && playSoundEntry(it->second, position);
+}
+
+bool NpcVoiceManager::playPetDismiss(uint32_t modelId, const glm::vec3& position) {
+    const auto it = petDismissSoundByModel_.find(modelId);
+    return it != petDismissSoundByModel_.end() && volumeScale_ > 0.0f && playSoundEntry(it->second, position);
 }
 
 void NpcVoiceManager::playCombatEvent(uint64_t npcGuid, uint32_t displayId,

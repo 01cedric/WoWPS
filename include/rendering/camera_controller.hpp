@@ -71,6 +71,20 @@ public:
     void setSteering(bool steering) { steering_ = steering && !scriptedView_ && !scriptedInputReleasePending_; }
 
     void processMouseWheel(float delta);
+    /// CameraZoomIn/CameraZoomOut: move the camera `yards` toward the player
+    /// (negative: away), within the same limits as the wheel.
+    void zoomBy(float yards);
+    /// FlipCameraYaw: turn the camera about the player by `degrees`.
+    void turnYawBy(float degrees);
+    /// P19 The five stored camera views of SetView / SaveView / ResetView / NextView / PrevView
+    /// (index 1..5): how far back the camera is, its pitch, and its yaw measured from the
+    /// character's facing. View 1 is first person; 2..5 start as this camera's own opening view.
+    /// Out of range indices are ignored. The stored views last for the session.
+    void setView(int index);
+    void saveView(int index);
+    void resetView(int index);
+    /// NextView (+1) / PrevView (-1): the view after or before the one set last, wrapping.
+    void stepView(int direction);
     void setFollowTarget(glm::vec3* target);
     void setDefaultSpawn(const glm::vec3& position, float yawDeg, float pitchDeg) {
         defaultPosition = position;
@@ -288,6 +302,8 @@ public:
     // hspeed: horizontal speed magnitude (units/s)
     // vspeed: raw packet vspeed field (server sends negative for upward launch)
     void applyKnockBack(float vcos, float vsin, float hspeed, float vspeed);
+    // MotionMaster::MoveCharge of the character: run to the point at the speed.
+    void startCharge(const glm::vec3& destRender, float speed);
 
     // Trigger a camera shake effect (e.g. from SMSG_CAMERA_SHAKE).
     // magnitude: peak positional offset in world units
@@ -429,6 +445,13 @@ private:
     bool rotateArmed_ = false;
     float dragPixelsSincePress_ = 0.0f;
     static constexpr float kRotateDeadzonePixels = 5.0f;
+
+    struct StoredView { float distance; float pitch; float yawFromFacing; };
+    static constexpr int kStoredViews = 5;
+    static StoredView defaultStoredView(int index);
+    StoredView storedViews_[kStoredViews] = {defaultStoredView(1), defaultStoredView(2), defaultStoredView(3),
+                                             defaultStoredView(4), defaultStoredView(5)};
+    int currentView_ = 0;   ///< the view set last, 0 before any
 
     // Third-person orbit camera (WoW-style)
     bool thirdPerson = false;
@@ -677,6 +700,10 @@ private:
     // destination, its remaining time, the pause between legs and the start of
     // a confused wander.
     uint8_t forcedMode_ = 0;
+    // a charge in progress: its point, speed and the time it may take.
+    bool chargeActive_ = false;
+    glm::vec3 chargeDest_{0.0f};
+    float chargeSpeed_ = 0.0f, chargeTimer_ = 0.0f;
     bool forcedHasSource_ = false, forcedHasDest_ = false;
     glm::vec3 forcedFrom_{0.0f}, forcedDest_{0.0f}, forcedOrigin_{0.0f};
     float forcedLegTimer_ = 0.0f, forcedWaitTimer_ = 0.0f;

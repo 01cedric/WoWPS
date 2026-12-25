@@ -16,8 +16,11 @@ constexpr uint32_t kRankOne=7294,kRankTwo=10298,kOtherAura=465;
 constexpr uint32_t kAmountOne=10,kAmountTwo=18,kAmountOther=5;
 constexpr float kRadius=40.0f;
 
-LocalSpellDefinition areaAura(uint32_t id,uint32_t amount,uint32_t familyFlag2) {
+LocalSpellDefinition areaAura(uint32_t id,uint32_t amount,uint32_t familyFlag2,uint32_t firstRank) {
     LocalSpellDefinition d;d.id=id;d.name="Area aura "+std::to_string(id);d.clientSpell=true;
+    // 3.50 the rank chain (spell_ranks' first_spell_id, as the importer fills
+    // it): dominance is per chain, not per family flags.
+    d.firstRankSpell=firstRank;
     d.allowableClasses=0x5ff;d.schoolMask=2;d.range=0;d.resourceType=255;
     d.spellFamily=10;d.spellFamilyFlags={8,0,familyFlag2};
     d.areaAuraProfile=1;d.areaAuraEffectMask=0x7;d.areaAuraTypes={15,79,193};
@@ -27,10 +30,12 @@ LocalSpellDefinition areaAura(uint32_t id,uint32_t amount,uint32_t familyFlag2) 
 }
 std::shared_ptr<LocalWorldContent> areaContent() {
     auto c=rewardContent();
-    c->spells.push_back(areaAura(kRankOne,kAmountOne,0x20));
-    c->spells.push_back(areaAura(kRankTwo,kAmountTwo,0x20));
-    // A different exclusivity group: same family, different family flags.
-    c->spells.push_back(areaAura(kOtherAura,kAmountOther,0x40));
+    c->spells.push_back(areaAura(kRankOne,kAmountOne,0x20,kRankOne));
+    c->spells.push_back(areaAura(kRankTwo,kAmountTwo,0x20,kRankOne));
+    // A different exclusivity group: same family, another chain, and family
+    // flags that are not SPELL_SPECIFIC_AURA's (SpellFamilyFlags[2] & 0x20), so
+    // the one-aura-per-caster rule does not join it to the first.
+    c->spells.push_back(areaAura(kOtherAura,kAmountOther,0x40,kOtherAura));
     std::sort(c->spells.begin(),c->spells.end(),[](const auto& a,const auto& b){return a.id<b.id;});
     return c;
 }

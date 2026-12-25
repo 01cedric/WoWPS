@@ -3,9 +3,11 @@
 #include "ui/paper_ui.hpp"
 #include "ui/wotlk_glue.hpp"
 #include "ui/ui_services.hpp"
+#include "ui/text_edit.hpp"
 #include "game/game_handler.hpp"
 #include <imgui.h>
 #include <string>
+#include <vector>
 #include <functional>
 #include <memory>
 #include <utility>
@@ -52,6 +54,12 @@ public:
     [[nodiscard]] bool localRealmMode() const { return localRealmMode_; }
     void setOnBack(std::function<void()> cb) { onBack = std::move(cb); }
     void setOnDeleteCharacter(std::function<void(uint64_t)> cb) { onDeleteCharacter = std::move(cb); }
+    /// 4.1878 a character the realm flagged for a new name (CHARACTER_FLAG_RENAME) or a new look
+    /// (CHAR_CUSTOMIZE_FLAG_CUSTOMIZE) is not entered: Enter World asks for the name, and this sends it.
+    void setOnRenameCharacter(std::function<void(uint64_t, const std::string&)> cb) { onRenameCharacter = std::move(cb); }
+    /// 4.1904 a character flagged for a faction or race change (CHAR_CUSTOMIZE_FLAG_FACTION / _RACE): the sheet adds
+    /// the new race, and this sends CMSG_CHAR_FACTION_CHANGE / CMSG_CHAR_RACE_CHANGE (the last argument: faction).
+    void setOnChangeRace(std::function<void(uint64_t, const std::string&, uint8_t, bool)> cb) { onChangeRace = std::move(cb); }
 
     /// Set services (dependency injection)
     void setServices(const UIServices& services) { services_ = services; }
@@ -77,6 +85,8 @@ public:
         previewEmptyScene_ = false;
         previewError_.clear();
         deferredDeleteGuid_ = 0;
+        renameGuid_ = 0;
+        deferredRenameGuid_ = 0;
     }
 
     /**
@@ -119,6 +129,19 @@ private:
     std::function<void()> onBack;
     std::function<void(uint64_t)> onDeleteCharacter;
     int deleteConfirmStage = 0;  // 0=none, 1=first warning, 2=final warning
+    std::function<void(uint64_t, const std::string&)> onRenameCharacter;
+    uint64_t renameGuid_ = 0;          // the character the rename sheet is open for, 0: closed
+    bool renameIsCustomize_ = false;   // CHAR_CUSTOMIZE_FLAG_CUSTOMIZE rather than CHARACTER_FLAG_RENAME
+    TextEdit renameName_{12};
+    uint64_t deferredRenameGuid_ = 0;
+    std::string deferredRenameName_;
+    // the faction / race change the sheet is for: 0 none, 1 faction, 2 race; the races offered and the choice.
+    std::function<void(uint64_t, const std::string&, uint8_t, bool)> onChangeRace;
+    uint8_t renameRaceMode_ = 0;
+    std::vector<uint8_t> renameRaces_;
+    size_t renameRaceChoice_ = 0;
+    uint8_t deferredRace_ = 0;
+    void renderRenameSheet(float screenW, float screenH);
 
     /**
      * Get faction color based on race

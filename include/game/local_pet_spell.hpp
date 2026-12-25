@@ -16,6 +16,8 @@ inline constexpr LocalPetFireboltRank kLocalPetFireboltRanks[] = {
     {27267, 68, 336012954u},
     {47964, 78, 2464860886u},
 };
+// the succubus's Seduction (SkillLineAbility skill 205, level 26), pinned by its whole-row hash.
+inline constexpr uint32_t kLocalSeductionSpell=6358,kLocalSeductionSourceHash=430653124u;
 constexpr uint32_t localPetFireboltSpell(uint32_t entry,uint8_t level) {
     if(entry!=416||!level)return 0;
     uint32_t id=0;for(const auto& rank:kLocalPetFireboltRanks)if(level>=rank.level)id=rank.id;

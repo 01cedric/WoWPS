@@ -3,6 +3,7 @@
 #endif
 #include <cstring>
 #include "ui/widget_renderer.hpp"
+#include "ui/region_sizing.hpp"
 #include "ui/text_markup.hpp"
 #include "ui/link_hit.hpp"
 #include "ui/text_wrap.hpp"
@@ -263,9 +264,8 @@ void WidgetRenderer::sizeRegions(WidgetTree& tree) {
     ImFont* font = interfaceFace("frizqt__");
     if (!font) font = ImGui::GetFont();
 
-    for (const uint32_t id : tree.sizingCandidates()) {
-        Widget* w = tree.get(id);
-        if (!w) continue;
+    sizeActiveRegions(tree, diagnosticWidgetCount_ != tree.size(), [&](Widget& region) {
+        Widget* w = &region;
         switch (w->kind) {
             case WidgetKind::FontString:
                 if (font) sizeFontString(tree, *w, font);
@@ -277,7 +277,7 @@ void WidgetRenderer::sizeRegions(WidgetTree& tree) {
                 if (font) sizeTooltip(tree, *w, font);
                 break;
         }
-    }
+    });
 }
 
 void WidgetRenderer::sizeTexture(WidgetTree& tree, Widget& w) {
@@ -1884,84 +1884,25 @@ void WidgetRenderer::reportWidgetDiagnostics(WidgetTree& tree,
     }
 }
 
-void WidgetRenderer::draw(WidgetTree& tree, float screenW, float screenH) {
-    const auto drawStart = std::chrono::steady_clock::now();
-    // Recorded however this returns. There are two early exits below - nothing
-    // ordered, and no draw list - and a timing that is only written on the long
-    // path reports the last expensive frame for ever after, which reads as a
-    // cost that will not go away.
-    struct DrawTimer {
-        double& out;
-        std::chrono::steady_clock::time_point at;
-        ~DrawTimer() {
-            out = std::chrono::duration<double, std::milli>(
-                      std::chrono::steady_clock::now() - at).count();
-        }
-    } drawTimer{.out = lastDrawMs_, .at = drawStart};
-    forgetFace();   // see the note at layout()'s call to it
-
-    // Cleared here rather than in layout(), which is the half that runs before
-    // the frame's clicks are resolved. Emptying the list there and refilling it
-    // here would leave nothing to click against in between, and a chat link
-    // would never be hit at all. Clicks now test the rects this pass laid down
-    // last frame - a frame behind, where a link that stopped being drawn stays
-    // clickable for one more, which is the smaller of the two faults.
-    tree.clearLinkRects();
-
-    // The item on the cursor, drawn over everything. FrameXML never draws this
-    // - in WoW the client does - so without it picking something up looked
-    // exactly like nothing happening.
-    if (const std::string& carried = frameXmlCursorItem(); !carried.empty()
-#ifdef WOWEE_PS4
-        && !platform::ps4::inputCameraLooking()
-#endif
-    ) {
-        if (VkDescriptorSet icon = texture(carried); icon != kMissing) {
-            const float side = 32.0f * tree.uiScale();
-            // On a pad there is no pointer to ride, so the icon sits on the
-            // control the D-pad has focused - centred on it, where the mouse
-            // path hangs the icon off its top-left corner. Without this a pad
-            // player could see that a slot had emptied and not what they were
-            // now holding, because the hardware cursor never moves.
-            ImVec2 at = ImGui::GetIO().MousePos;
-            if (float px = 0.0f, py = 0.0f; frameXmlPadCursorAnchor(px, py)) {
-                at = ImVec2(px - side * 0.5f, py - side * 0.5f);
-            }
-            ImDrawList* fg = ImGui::GetForegroundDrawList();
-            fg->AddImage(reinterpret_cast<ImTextureID>(icon),
-                         ImVec2(at.x, at.y),
-                         ImVec2(at.x + side, at.y + side));
-        }
-    }
-
+size_t WidgetRenderer::preloadVisible(WidgetTree& tree, float screenW, float screenH) {
+    if (!assets_ || !vkCtx_ || !ImGui::GetCurrentContext() || !ImGui::GetFont() ||
+        screenW <= 0 || screenH <= 0) return 0;
+    layout(tree, screenW, screenH);
     const auto& order = tree.drawOrder();
-    if (order.empty()) return;
+    size_t count = 0;
+    // Keep staging memory bounded. A missing file is cached as kMissing.
+    for (unsigned batch = 0; batch < 128; ++batch) {
+        const auto before = textures_.size();
+        const size_t requested = uploadVisible(order, true);
+        count += textures_.size() - before;
+        if (!requested || textures_.size() == before) break;
+    }
+    uploadDiscoveryCooldown_ = 0;
+    return count;
+}
 
-    // Resolve textures before recording anything, and only a few per frame.
-    //
-    // Uploading one ends in vkDeviceWaitIdle. Doing that from inside the draw
-    // loop stalls the whole device in the middle of building a frame, which is
-    // the shape of problem this renderer has already been bitten by once -
-    // enough synchronous submits in a row and the main loop stalls, a fence wait
-    // fails, and the device is lost. Hoisting them out means the wait happens
-    // between frames instead of during one, and the budget means a screen full
-    // of new art costs several quiet frames rather than one very long one.
-    // Three, not eight.
-    //
-    // Each one is a BLP decode, a staging buffer, a copy and a wait - and the
-    // batch around them is synchronous, so the whole cost lands inside
-    // uiManager->render. A live log shows that stage reaching 186ms while the
-    // terrain was uploading M2 instances on the same queue, and the device was
-    // lost shortly after with images reported as never having left
-    // VK_IMAGE_LAYOUT_UNDEFINED.
-    //
-    // FrameXML wants far more distinct art than this client's own interface
-    // did - icons per spellbook tab, per tracking type, per dropdown entry -
-    // so the budget that was comfortable before is now reached every frame
-    // during a load. Spreading the same work over more frames costs a texture
-    // appearing a frame or two later, which is invisible, and shortens each
-    // stall to something that cannot sit across a driver's patience.
-    constexpr int kUploadsPerFrame = 3;
+size_t WidgetRenderer::uploadVisible(const std::vector<const Widget*>& order, bool preload) {
+    const int kUploadsPerFrame = preload ? 8 : 3;
     auto& wanted = uploadWantedScratch_;
     wanted.clear();
 
@@ -1972,7 +1913,7 @@ void WidgetRenderer::draw(WidgetTree& tree, float screenW, float screenH) {
     // worst-case latency is one rendered frame while steady-state scan traffic
     // is cut in half. During an actual upload burst cooldown stays zero and the
     // scanner continues every frame until the burst is drained.
-    const bool discoverUploads = uploadDiscoveryCooldown_ == 0;
+    const bool discoverUploads = preload || uploadDiscoveryCooldown_ == 0;
     if (!discoverUploads) --uploadDiscoveryCooldown_;
 
     auto want = [&](const std::string& path, bool add = false) {
@@ -2026,13 +1967,75 @@ void WidgetRenderer::draw(WidgetTree& tree, float screenW, float screenH) {
     // frame, so retain the synchronous fallback there for correctness.
     if (!wanted.empty() && vkCtx_) {
         vkCtx_->beginUploadBatch();
-        for (const auto& p : wanted) texture(p.first, p.second);
+        try {
+            for (const auto& p : wanted) texture(p.first, p.second);
+        } catch (...) {
+            vkCtx_->endUploadBatchSync();
+            throw;
+        }
         const char* asyncQueueEnv = std::getenv("WOWEE_VK_ASYNC_UPLOAD_QUEUE");
         const bool separateTransfer = vkCtx_->hasDedicatedTransferQueue() &&
             asyncQueueEnv && *asyncQueueEnv && *asyncQueueEnv != '0';
-        if (separateTransfer) vkCtx_->endUploadBatchSync();
+        if (preload || separateTransfer) vkCtx_->endUploadBatchSync();
         else vkCtx_->endUploadBatch();
     }
+
+    return wanted.size();
+}
+
+void WidgetRenderer::draw(WidgetTree& tree, float screenW, float screenH) {
+    const auto drawStart = std::chrono::steady_clock::now();
+    // Recorded however this returns. There are two early exits below - nothing
+    // ordered, and no draw list - and a timing that is only written on the long
+    // path reports the last expensive frame for ever after, which reads as a
+    // cost that will not go away.
+    struct DrawTimer {
+        double& out;
+        std::chrono::steady_clock::time_point at;
+        ~DrawTimer() {
+            out = std::chrono::duration<double, std::milli>(
+                      std::chrono::steady_clock::now() - at).count();
+        }
+    } drawTimer{.out = lastDrawMs_, .at = drawStart};
+    forgetFace();   // see the note at layout()'s call to it
+
+    // Cleared here rather than in layout(), which is the half that runs before
+    // the frame's clicks are resolved. Emptying the list there and refilling it
+    // here would leave nothing to click against in between, and a chat link
+    // would never be hit at all. Clicks now test the rects this pass laid down
+    // last frame - a frame behind, where a link that stopped being drawn stays
+    // clickable for one more, which is the smaller of the two faults.
+    tree.clearLinkRects();
+
+    // The item on the cursor, drawn over everything. FrameXML never draws this
+    // - in WoW the client does - so without it picking something up looked
+    // exactly like nothing happening.
+    if (const std::string& carried = frameXmlCursorItem(); !carried.empty()
+#ifdef WOWEE_PS4
+        && !platform::ps4::inputCameraLooking()
+#endif
+    ) {
+        if (VkDescriptorSet icon = texture(carried); icon != kMissing) {
+            const float side = 32.0f * tree.uiScale();
+            // On a pad there is no pointer to ride, so the icon sits on the
+            // control the D-pad has focused - centred on it, where the mouse
+            // path hangs the icon off its top-left corner. Without this a pad
+            // player could see that a slot had emptied and not what they were
+            // now holding, because the hardware cursor never moves.
+            ImVec2 at = ImGui::GetIO().MousePos;
+            if (float px = 0.0f, py = 0.0f; frameXmlPadCursorAnchor(px, py)) {
+                at = ImVec2(px - side * 0.5f, py - side * 0.5f);
+            }
+            ImDrawList* fg = ImGui::GetForegroundDrawList();
+            fg->AddImage(reinterpret_cast<ImTextureID>(icon),
+                         ImVec2(at.x, at.y),
+                         ImVec2(at.x + side, at.y + side));
+        }
+    }
+
+    const auto& order = tree.drawOrder();
+    if (order.empty()) return;
+    uploadVisible(order, false);
 
     // Interface units to pixels. The tree is laid out against a virtual screen
     // 768 units tall so a frame is the same apparent size on every display;

@@ -52,6 +52,9 @@ void vmaDestroyBuffer(VmaAllocator, VkBuffer buffer, VmaAllocation allocation) {
     assert(allocation == buffer + 1000); ++releasedBuffers[buffer];
 }
 void vkFreeDescriptorSets(VkDevice, VkDescriptorPool, int, const VkDescriptorSet* set) { ++releasedSets[*set]; }
+// 4.1504 production code calls the tracked/counted wrappers (vk_utils.hpp, render_frame_counters.hpp)
+#define trackedVkFreeDescriptorSets vkFreeDescriptorSets
+#define trackedVmaDestroyBuffer vmaDestroyBuffer
 void destroy(VmaAllocator a, VkBuffer& b, VmaAllocation& alloc) {
     if (b) vmaDestroyBuffer(a, b, alloc); b = alloc = 0;
 }
@@ -74,6 +77,8 @@ struct Logger {
 }
 #define LOG_WARNING(...) ((void)0)
 #define LOG_INFO(...) ((void)0)
+#include "rendering/texture_cache_eviction.hpp"
+using wowee::rendering::TextureEvictionCandidate;using wowee::rendering::TextureEvictionPlan;using wowee::rendering::selectTextureEvictions;
 #define LOG_ERROR(...) ((void)0)
 constexpr unsigned VK_BUFFER_USAGE_VERTEX_BUFFER_BIT = 1, VK_BUFFER_USAGE_INDEX_BUFFER_BIT = 2;
 struct AllocatedBuffer { VkBuffer buffer; VmaAllocation allocation; };
@@ -92,7 +97,8 @@ bool createGroupResources(const wowee::pipeline::WMOGroup&, GroupResources&, uin
 void destroyGroupGPU(GroupResources&, bool);
 struct ModelData { bool terrainManaged=false,retiring=false; std::vector<GroupResources> groups; std::vector<VkTexture*> textures; };
 struct Instance { uint32_t modelId; };
-struct TextureCacheEntry { std::unique_ptr<VkTexture> texture,normalHeightMap; size_t approxBytes=0; };
+struct TextureCacheEntry { std::unique_ptr<VkTexture> texture,normalHeightMap; size_t approxBytes=0; uint64_t lastUse=0,createdSerial=0; };
+uint64_t textureCacheCounter_=0,textureUploadedWatermark_=0,textureProtectAbove_=UINT64_MAX;size_t textureCacheBudgetBytes_=SIZE_MAX;
 std::unordered_map<uint32_t,ModelData> loadedModels,loadingModels_;
 std::vector<Instance> instances;
 std::unordered_map<std::string,TextureCacheEntry> textureCache;
@@ -100,6 +106,8 @@ size_t textureCacheBytes_=0;
 bool isModelLoaded(uint32_t) const;
 void unloadModel(uint32_t);
 void cleanupUnusedModels(const std::unordered_set<uint32_t>&);
+void collectReferencedTextures(std::unordered_set<VkTexture*>& out) const;
+bool evictOrphanTexturesFor(size_t needBytes);
 };
 '''
 cases = r'''

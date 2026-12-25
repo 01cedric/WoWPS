@@ -56,10 +56,13 @@ public:
     void resetWorldState();
 
     // Play NPC interaction sounds
-    void playGreeting(uint64_t npcGuid, VoiceType voiceType, const glm::vec3& position);
-    void playFarewell(uint64_t npcGuid, VoiceType voiceType, const glm::vec3& position);
-    void playVendor(uint64_t npcGuid, VoiceType voiceType, const glm::vec3& position);
-    void playPissed(uint64_t npcGuid, VoiceType voiceType, const glm::vec3& position);
+    // displayId: CreatureDisplayInfo.NPCSoundID -> NPCSounds.dbc names
+    // the display's own greeting / farewell / pissed SoundEntries (guards,
+    // officials, warriors, named NPCs); the race banks are the fallback.
+    void playGreeting(uint64_t npcGuid, VoiceType voiceType, const glm::vec3& position, uint32_t displayId = 0);
+    void playFarewell(uint64_t npcGuid, VoiceType voiceType, const glm::vec3& position, uint32_t displayId = 0);
+    void playVendor(uint64_t npcGuid, VoiceType voiceType, const glm::vec3& position, uint32_t displayId = 0);
+    void playPissed(uint64_t npcGuid, VoiceType voiceType, const glm::vec3& position, uint32_t displayId = 0);
 
     // Play NPC combat sounds
     void playAggro(uint64_t npcGuid, uint32_t displayId, VoiceType voiceType,
@@ -69,6 +72,11 @@ public:
 
     void playCombatWound(uint64_t npcGuid, uint32_t displayId, const glm::vec3& position);
     void playCombatDeath(uint64_t npcGuid, uint32_t displayId, const glm::vec3& position);
+    /// 4.1922 SMSG_PET_ACTION_SOUND: CreatureSoundData SoundPetAttackID (action 1, PET_ACTION_ATTACK) or
+    /// SoundPetOrderID (action 0, PET_ACTION_SPECIAL_SPELL) of the pet's display.
+    bool playPetAction(uint32_t displayId, int32_t action, const glm::vec3& position);
+    /// 4.1922 SMSG_PET_DISMISS_SOUND: SoundPetDismissID of the model's sound set (CreatureModelData.SoundID).
+    bool playPetDismiss(uint32_t modelId, const glm::vec3& position);
 
     void setVolumeScale(float scale) { volumeScale_ = scale; }
     [[nodiscard]] float getVolumeScale() const { return volumeScale_; }
@@ -83,11 +91,21 @@ private:
         FLEE
     };
 
+public:
+    // CreatureTextMgr::SendSound: SMSG_PLAY_SOUND of a creature_text line's
+    // SoundEntries.dbc id - the client plays it unpositioned.
+    bool playCreatureTextSound(uint32_t soundId);
+private:
     void loadVoiceSounds();
     void loadCreatureAggroSounds();
     bool loadSound(const std::string& path, VoiceSample& sample);
-    bool playSoundEntry(uint32_t soundId, const glm::vec3& position);
-    void playSound(uint64_t npcGuid, VoiceType voiceType, SoundCategory category, const glm::vec3& position);
+    bool playSoundEntry(uint32_t soundId, const glm::vec3& position, float referenceDistance = 1.0f);
+    void playSound(uint64_t npcGuid, VoiceType voiceType, SoundCategory category, const glm::vec3& position,
+                   uint32_t displayId = 0);
+    // CreatureDisplayInfo field 12 (NPCSoundID) -> NPCSounds.dbc
+    // {greeting, farewell, pissed} SoundEntries ids.
+    struct NpcSoundSet { uint32_t greeting = 0, farewell = 0, pissed = 0; };
+    std::unordered_map<uint32_t, NpcSoundSet> npcSoundsByDisplay_;
 
     pipeline::AssetManager* assetManager_ = nullptr;
     float volumeScale_ = 1.0f;
@@ -105,6 +123,8 @@ private:
     // barks used by hostile creatures; the race voice library above is only
     // a fallback for incomplete DBC rows.
     std::unordered_map<uint32_t, uint32_t> creatureAggroSoundByDisplay_;
+    // CreatureSoundData fields 28-30 (3.3.5a): SoundPetAttackID, SoundPetOrderID, SoundPetDismissID.
+    std::unordered_map<uint32_t, uint32_t> petAttackSoundByDisplay_, petOrderSoundByDisplay_, petDismissSoundByModel_;
     std::unordered_map<uint32_t, uint32_t> creatureAttackSoundByDisplay_;
     std::unordered_map<uint32_t, uint32_t> creatureWoundSoundByDisplay_;
     std::unordered_map<uint32_t, uint32_t> creatureDeathSoundByDisplay_;

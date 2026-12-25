@@ -168,6 +168,82 @@ struct CalendarEventDetail {
 /// Read one SMSG_CALENDAR_SEND_EVENT. False when it runs out mid-row.
 bool parseCalendarSendEvent(network::Packet& packet, CalendarEventDetail& out);
 
+// the smaller calendar packets, each read in the order AzerothCore 4e80596's CalendarMgr writes it
+// (CalendarMgr.cpp; named per function below) and tested against that order in
+// tools/tests/wotlk_server_packets_ac_test.cpp. They were read inline in the dispatch table before, where nothing
+// could check them. Every reader returns false when the packet runs out mid-field.
+
+/// SMSG_CALENDAR_EVENT_INVITE_ALERT - CalendarMgr::SendCalendarEventInviteAlert: eventId, title, packed eventTime,
+/// flags, uint32 type, int32 dungeonId, inviteId, status, rank, packed creator, packed sender.
+struct CalendarInviteAlert { CalendarEvent event; CalendarInvite invite; uint64_t senderGuid = 0; };
+bool parseCalendarEventInviteAlert(network::Packet& packet, CalendarInviteAlert& out);
+
+/// SMSG_CALENDAR_EVENT_STATUS - CalendarMgr::SendCalendarEventStatus: packed invitee, eventId, packed eventTime,
+/// flags, status, rank, packed statusTime.
+struct CalendarStatusUpdate {
+    uint64_t invitee = 0, eventId = 0;
+    uint32_t eventTimePacked = 0, flags = 0;
+    uint8_t status = 0, rank = 0;
+    WowDate statusTime;
+};
+bool parseCalendarEventStatus(network::Packet& packet, CalendarStatusUpdate& out);
+
+/// SMSG_CALENDAR_EVENT_INVITE - CalendarMgr::SendCalendarEventInvite: packed invitee, eventId, inviteId, level,
+/// status, hasStatusTime [packed statusTime], uint8 (false only for a sign-up).
+struct CalendarInviteUpdate { CalendarEventInvitee row; uint64_t eventId = 0; bool isSignUp = false; };
+bool parseCalendarEventInvite(network::Packet& packet, CalendarInviteUpdate& out);
+
+/// SMSG_CALENDAR_EVENT_INVITE_REMOVED - CalendarMgr::SendCalendarEventInviteRemove: packed invitee, eventId,
+/// uint32 flags, uint8 1.
+struct CalendarInviteRemoved { uint64_t invitee = 0, eventId = 0; uint32_t flags = 0; };
+bool parseCalendarEventInviteRemoved(network::Packet& packet, CalendarInviteRemoved& out);
+
+/// SMSG_CALENDAR_EVENT_INVITE_REMOVED_ALERT - CalendarMgr::SendCalendarEventInviteRemoveAlert: eventId,
+/// packed eventTime, flags, uint8 status.
+struct CalendarInviteRemovedAlert { uint64_t eventId = 0; uint32_t eventTimePacked = 0, flags = 0; uint8_t status = 0; };
+bool parseCalendarEventInviteRemovedAlert(network::Packet& packet, CalendarInviteRemovedAlert& out);
+
+/// SMSG_CALENDAR_EVENT_UPDATED_ALERT - CalendarMgr::SendCalendarEventUpdateAlert: uint8 1, eventId, packed old
+/// time, flags, packed time, uint8 type, int32 dungeonId, title, description, uint8 repeat, uint32 maxInvites,
+/// uint32 0.
+struct CalendarEventUpdate {
+    uint64_t eventId = 0;
+    uint32_t oldTimePacked = 0, flags = 0, eventTimePacked = 0;
+    uint8_t type = 0, repeatOption = 0;
+    int32_t dungeonId = 0;
+    std::string title, description;
+    uint32_t maxInvites = 0;
+};
+bool parseCalendarEventUpdatedAlert(network::Packet& packet, CalendarEventUpdate& out);
+
+/// SMSG_CALENDAR_EVENT_REMOVED_ALERT - CalendarMgr::SendCalendarEventRemovedAlert: uint8 1, eventId, packed time.
+struct CalendarEventRemoved { uint64_t eventId = 0; uint32_t eventTimePacked = 0; };
+bool parseCalendarEventRemovedAlert(network::Packet& packet, CalendarEventRemoved& out);
+
+/// SMSG_CALENDAR_EVENT_MODERATOR_STATUS_ALERT - CalendarMgr::SendCalendarEventModeratorStatusAlert: packed
+/// invitee, eventId, rank, uint8 1.
+struct CalendarModeratorStatus { uint64_t invitee = 0, eventId = 0; uint8_t rank = 0; };
+bool parseCalendarEventModeratorStatus(network::Packet& packet, CalendarModeratorStatus& out);
+
+/// SMSG_CALENDAR_COMMAND_RESULT - CalendarMgr::SendCalendarCommandResult: uint32 0, uint8 0, cstring param (one
+/// zero byte for errors that name no one), uint32 CalendarError.
+struct CalendarCommandResult { std::string param; uint32_t error = 0; };
+bool parseCalendarCommandResult(network::Packet& packet, CalendarCommandResult& out);
+
+/// SMSG_CALENDAR_RAID_LOCKOUT_ADDED / _REMOVED - WorldSession::SendCalendarRaidLockout: [packed now, ADDED only]
+/// mapId, difficulty, seconds to reset, uint64 instance guid.
+struct CalendarLockoutChange { uint32_t nowPacked = 0; CalendarRaidLockout lockout; };
+bool parseCalendarRaidLockout(network::Packet& packet, bool added, CalendarLockoutChange& out);
+
+/// SMSG_CALENDAR_RAID_LOCKOUT_UPDATED - WorldSession::SendCalendarRaidLockoutUpdated: packed now, mapId,
+/// difficulty, uint32 old seconds to reset, uint32 new seconds to reset.
+struct CalendarLockoutUpdate { uint32_t nowPacked = 0, mapId = 0, difficulty = 0, oldSeconds = 0, newSeconds = 0; };
+bool parseCalendarRaidLockoutUpdated(network::Packet& packet, CalendarLockoutUpdate& out);
+
+/// SMSG_CALENDAR_FILTER_GUILD / SMSG_CALENDAR_ARENA_TEAM - Guild:: and ArenaTeam::MassInviteToEvent: uint32 count, then per member a packed guid and uint8 0.
+/// At most `limit` guids are kept; false only on a truncated row.
+bool parseCalendarMassInvite(network::Packet& packet, std::vector<uint64_t>& out, size_t limit);
+
 /// An event being built up before it is sent.
 ///
 /// The interface fills this in over several calls - a title here, a date
@@ -183,6 +259,10 @@ struct CalendarEventDraft {
     int32_t dungeonId = -1;      ///< -1 for no dungeon, and signed for that reason
     WowDate eventTime;
     uint32_t flags = 0;
+    /// The invitees picked before the event exists; the creator is added as
+    /// its owner when the request is written.
+    struct Invite { uint64_t guid = 0; uint8_t status = 0, rank = 0; };
+    std::vector<Invite> invites;
 };
 
 /// What a row on a given day came from. The interface reads a day's rows

@@ -4,9 +4,11 @@
 #include "../../extern/vk_mem_alloc.h"
 #include "rendering/sun_direction.hpp"
 #include "rendering/vk_frame_data.hpp"
+#include "rendering/render_frame_counters.hpp" // 4.1504 the counted vkCmd wrappers the production code calls
 #include <glm/gtc/matrix_transform.hpp>
 #include <algorithm>
 #include <cassert>
+#include <cstring>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
@@ -58,14 +60,41 @@ struct TestChunk {
     glm::vec3 boundingSphereCenter{};
     float boundingSphereRadius = 8;
     int32_t megaBaseVertex = 0;
-    uint32_t megaFirstIndex = 0, indexCount = 0;
+    VmaAllocation vertexAlloc{}, indexAlloc{};
+    float worldX{}, worldY{}, worldZ{};
+    uint32_t megaFirstIndex = 0, indexCount = 0, vertexCount = 0;
 };
 struct TestVkCtx {
     uint32_t frame = 0;
     uint32_t getCurrentFrame() const { return frame; }
     VmaAllocator getAllocator() const { return nullptr; }
 };
+namespace pipeline {
+using TerrainVertex = uint32_t;
+using TerrainIndex = uint32_t;
+struct ChunkMesh {
+    float worldX{}, worldY{}, worldZ{};
+    std::vector<uint32_t> vertices, indices;
+};
+}
+using TerrainChunkGPU = TestChunk;
+enum class StreamLoadStage { Geometry };
+static int activeStreamLoadTiming;
+struct StreamLoadStageScope { StreamLoadStageScope(int, StreamLoadStage){} };
+static int privateUploads;
+struct AllocatedBuffer { VkBuffer buffer{}; VmaAllocation allocation{}; };
+static AllocatedBuffer uploadBuffer(TestVkCtx&, const void*, VkDeviceSize, VkBufferUsageFlags) {
+    ++privateUploads;
+    return {handle<VkBuffer>(12), handle<VmaAllocation>(21)};
+}
 struct TerrainRenderer {
+    uint32_t megaVBUsed_ = 0, megaIBUsed_ = 0;
+    static constexpr uint32_t MEGA_VB_MAX_VERTS = 64, MEGA_IB_MAX_INDICES = 64;
+    VmaAllocation megaVBAlloc_{}, megaIBAlloc_{};
+    void* megaVBMapped_ = nullptr;
+    void* megaIBMapped_ = nullptr;
+    TerrainChunkGPU uploadChunk(const pipeline::ChunkMesh&);
+
     VkPipeline shadowPipeline_ = handle<VkPipeline>(1);
     VkPipelineLayout shadowPipelineLayout_ = handle<VkPipelineLayout>(1);
     struct { VkDescriptorSet set = handle<VkDescriptorSet>(1); } shadowParams_;
@@ -192,6 +221,46 @@ int main() {
         submitted.clear();
         terrain.renderShadow(nullptr, matrix, center, renderer.shadowHalfExtent_ * 1.35f, 0);
         assert((submitted == std::vector<uint32_t>{1, 2, 6}));
+        {
+            TerrainRenderer sample;
+            uint32_t vertices[64]{}, indices[64]{};
+            sample.megaVBMapped_ = vertices;
+            sample.megaIBMapped_ = indices;
+            pipeline::ChunkMesh mesh;
+            mesh.vertices = {7, 4, 3};
+            mesh.indices = {0, 2, 1};
+            privateUploads = 0;
+            for (uint32_t i=0; i<5; ++i) {
+                auto c=sample.uploadChunk(mesh);
+                assert(c.vertexBuffer==sample.megaVB_ && c.indexBuffer==sample.megaIB_);
+                assert(!c.vertexAlloc && !c.indexAlloc && !c.megaBaseVertex);
+                assert(c.megaFirstIndex==3*i && c.vertexCount==3);
+                for(uint32_t j=0;j<3;++j) {
+                    const auto k=indices[c.megaFirstIndex+j];
+                    assert(k==3*i+mesh.indices[j] && vertices[k]==mesh.vertices[mesh.indices[j]]);
+                }
+                c.boundingSphereCenter = i==2 ? center+right*(renderer.shadowHalfExtent_+60) : center;
+                sample.chunks.push_back(c);
+            }
+            assert(!privateUploads);
+            submitted.clear();
+            sample.renderShadow(nullptr, matrix, center, renderer.shadowHalfExtent_, 0);
+            assert((submitted==std::vector<uint32_t>{6,6}));
+            assert(sample.indirectStorage[0].firstIndex==0 && sample.indirectStorage[1].firstIndex==9);
+            sample.megaIBUsed_=63;
+            assert(sample.uploadChunk(mesh).indexAlloc && privateUploads==2);
+            sample.chunks.clear();
+            for (uint32_t i=0;i<1200;++i) {
+                TestChunk c;
+                c.indexCount=768; c.megaFirstIndex=i*768; c.boundingSphereCenter=center;
+                sample.chunks.push_back(c);
+            }
+            submitted.clear();
+            sample.renderShadow(nullptr,matrix,center,renderer.shadowHalfExtent_,1);
+            uint32_t total=0;
+            for(auto n:submitted){assert(n<=65535 && !(n%3));total+=n;}
+            assert(total==1200*768 && submitted.size()==15);
+        }
         terrain.megaVB_ = VK_NULL_HANDLE; // Same geometry on fallback buffer path.
         submitted.clear();
         terrain.renderShadow(nullptr, matrix, center, renderer.shadowHalfExtent_ * 1.35f, 0);

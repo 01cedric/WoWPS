@@ -29,18 +29,21 @@ layout(set = 1, binding = 5) uniform sampler2D uLayer2Alpha;
 layout(set = 1, binding = 6) uniform sampler2D uLayer3Alpha;
 
 layout(set = 1, binding = 7) uniform TerrainParams {
-    int layerCount;
+    int packedAlpha;
     int hasLayer1;
     int hasLayer2;
     int hasLayer3;
 };
 
 layout(set = 0, binding = 1) uniform sampler2DShadow uShadowMap;
+// MCSH baked shadow of the chunk (1 = shadowed), a 1x1 zero texture without one.
+layout(set = 1, binding = 8) uniform sampler2D uBakedShadow;
 
 layout(location = 0) in vec3 FragPos;
 layout(location = 1) in vec3 Normal;
 layout(location = 2) in vec2 TexCoord;
 layout(location = 3) in vec2 LayerUV;
+layout(location = 4) in vec3 VertexShade;
 
 layout(location = 0) out vec4 outColor;
 
@@ -165,13 +168,16 @@ vec3 localLightContribution(vec3 pos, vec3 normal, vec3 albedo) {
         float attenuation = 1.0 - dist / radius;
         attenuation *= attenuation;
         float wrappedDiffuse = 0.22 + 0.78 * max(dot(normal, toLight / max(dist, 0.001)), 0.0);
-        sum += albedo * localLightColorIntensity[i].rgb *
+        sum += localLightColorIntensity[i].rgb *
                (localLightColorIntensity[i].w * attenuation * wrappedDiffuse);
     }
-    return sum;
+    return albedo * sum;
 }
 
-float sampleAlpha(sampler2D tex, vec2 uv) {
+// Alpha maps are single-level R8 textures with linear clamp-to-edge.
+// Compute the footprint once per pixel for all three blend layers.
+struct AlphaKernel { vec2 lo; vec2 hi; vec4 weight; float blur; };
+AlphaKernel alphaKernel(vec2 uv) {
     // Smooth 9-tap box near chunk edges to hide alpha-map seams;
     // blends gradually to avoid a visible ring at the transition.
     // Wider feather (8 texels) makes per-chunk alpha differences
@@ -180,8 +186,7 @@ float sampleAlpha(sampler2D tex, vec2 uv) {
     vec2 edge = min(uv, 1.0 - uv);
     float border = min(edge.x, edge.y);
     float blurWeight = 1.0 - smoothstep(1.0 / 64.0, 8.0 / 64.0, border);
-    float center = texture(tex, uv).r;
-    if (blurWeight < 0.001) return center;
+    if (blurWeight < 0.001) return AlphaKernel(uv, uv, vec4(0.0), 0.0);
     // The nine bilinear taps form a separable four-texel kernel in each
     // axis: (1-f, 1, 1, f), where f is the fractional texel coordinate.
     // Pair adjacent coefficients and let the linear sampler interpolate
@@ -195,38 +200,52 @@ float sampleAlpha(sampler2D tex, vec2 uv) {
     vec2 weightHi = 1.0 + f;
     vec2 posLo = (base - 0.5 + 1.0 / weightLo) / 64.0;
     vec2 posHi = (base + 1.5 + f / weightHi) / 64.0;
-    float avg = texture(tex, vec2(posLo.x, posLo.y)).r * weightLo.x * weightLo.y;
-    avg += texture(tex, vec2(posHi.x, posLo.y)).r * weightHi.x * weightLo.y;
-    avg += texture(tex, vec2(posLo.x, posHi.y)).r * weightLo.x * weightHi.y;
-    avg += texture(tex, vec2(posHi.x, posHi.y)).r * weightHi.x * weightHi.y;
-    avg *= 1.0 / 9.0;
-    return mix(center, avg, blurWeight);
+    vec4 weights = vec4(weightLo.x,weightHi.x,weightLo.x,weightHi.x) *
+                   vec4(weightLo.yy,weightHi.yy) * (1.0/9.0);
+    return AlphaKernel(posLo, posHi, weights, blurWeight);
+}
+
+// One filter for all three channels. The scalar fallback reads R only.
+vec3 sampleAlpha(sampler2D tex, vec2 uv, AlphaKernel k) {
+    vec3 center = textureLod(tex,uv,0.0).rgb;
+    if (k.blur == 0.0) return center;
+    mat4x3 taps = mat4x3(textureLod(tex,k.lo,0.0).rgb,
+        textureLod(tex,vec2(k.hi.x,k.lo.y),0.0).rgb,
+        textureLod(tex,vec2(k.lo.x,k.hi.y),0.0).rgb,
+        textureLod(tex,k.hi,0.0).rgb);
+    return mix(center,taps * k.weight,k.blur);
 }
 
 void main() {
-    // Evaluate derivatives before material discard/divergent lighting paths.
-    vec3 geometricNormal = cross(dFdx(FragPos), dFdy(FragPos));
-    float geometricLength2 = dot(geometricNormal, geometricNormal);
-    vec3 shadowNormal = geometricLength2 > 1e-12
-        ? geometricNormal * inversesqrt(geometricLength2) : normalize(Normal);
-    if (dot(shadowNormal, Normal) < 0.0) shadowNormal = -shadowNormal;
     vec4 baseColor = texture(uBaseTexture, TexCoord);
 
     // WoW terrain: layers are blended sequentially, each on top of the previous result.
     // Alpha=1 means the layer fully covers everything below; alpha=0 means invisible.
     vec4 finalColor = baseColor;
     if (hasLayer1 != 0) {
-        float a1 = sampleAlpha(uLayer1Alpha, LayerUV);
-        finalColor = mix(finalColor, texture(uLayer1Texture, TexCoord), a1);
+        AlphaKernel k = alphaKernel(LayerUV);
+        vec3 alpha = sampleAlpha(uLayer1Alpha, LayerUV, k);
+        finalColor = mix(finalColor, texture(uLayer1Texture, TexCoord), alpha.r);
+        if (hasLayer2 != 0) {
+            if (packedAlpha == 0) alpha.g = sampleAlpha(uLayer2Alpha, LayerUV, k).r;
+            finalColor = mix(finalColor, texture(uLayer2Texture, TexCoord), alpha.g);
+        }
+        if (hasLayer3 != 0) {
+            if (packedAlpha == 0) alpha.b = sampleAlpha(uLayer3Alpha, LayerUV, k).r;
+            finalColor = mix(finalColor, texture(uLayer3Texture, TexCoord), alpha.b);
+        }
     }
-    if (hasLayer2 != 0) {
-        float a2 = sampleAlpha(uLayer2Alpha, LayerUV);
-        finalColor = mix(finalColor, texture(uLayer2Texture, TexCoord), a2);
-    }
-    if (hasLayer3 != 0) {
-        float a3 = sampleAlpha(uLayer3Alpha, LayerUV);
-        finalColor = mix(finalColor, texture(uLayer3Texture, TexCoord), a3);
-    }
+
+    // Evaluate derivatives before material discard/divergent lighting paths.
+    vec3 dpdx = dFdx(FragPos);
+    vec3 dpdy = dFdy(FragPos);
+    vec3 geometricNormal = cross(dpdx, dpdy);
+    float geometricLength2 = dot(geometricNormal, geometricNormal);
+    vec3 shadowNormal = geometricLength2 > 1e-12
+        ? geometricNormal * inversesqrt(geometricLength2) : normalize(Normal);
+    if (dot(shadowNormal, Normal) < 0.0) shadowNormal = -shadowNormal;
+    // MCCV vertex shading tints the blended ground before lighting.
+    finalColor.rgb *= VertexShade;
 
     vec3 norm = normalize(Normal);
 
@@ -237,12 +256,12 @@ void main() {
     float bumpFade = 1.0 - smoothstep(50.0, 125.0, fragDist);
     float edgeDist = min(min(LayerUV.x, 1.0 - LayerUV.x), min(LayerUV.y, 1.0 - LayerUV.y));
     bumpFade *= smoothstep(0.0, 0.06, edgeDist);
+    // Compute gradients before the fade branch. A pixel quad crossing
+    // the threshold must never sample a derivative from an inactive lane.
+    float lum = dot(finalColor.rgb, vec3(0.299, 0.587, 0.114));
+    float dLdx = dFdx(lum);
+    float dLdy = dFdy(lum);
     if (bumpFade > 0.001) {
-        float lum = dot(finalColor.rgb, vec3(0.299, 0.587, 0.114));
-        float dLdx = dFdx(lum);
-        float dLdy = dFdy(lum);
-        vec3 dpdx = dFdx(FragPos);
-        vec3 dpdy = dFdy(FragPos);
         float bumpStrength = 9.0 * bumpFade;
         vec3 perturbation = (dLdx * cross(norm, dpdy) + dLdy * cross(dpdx, norm)) * bumpStrength;
         vec3 candidate = norm - perturbation;
@@ -257,14 +276,16 @@ void main() {
 
     float shadow = 1.0;
     if (shadowParams.x > 0.5) {
-        vec3 ldir = normalize(-lightDir.xyz);
-        shadow = outdoorShadow(FragPos, shadowNormal, ldir);
+        shadow = outdoorShadow(FragPos, shadowNormal, lightDir2);
     }
+    // MCSH: the map's own baked sun shadow, sampled on the alpha-map grid and
+    // combined with the real-time shadow (whichever is darker).
+    shadow = min(shadow, 1.0 - texture(uBakedShadow, LayerUV).r);
 
     vec3 result = ambient + shadow * diffuse;
     result += localLightContribution(FragPos, norm, finalColor.rgb);
 
-    float fogFactor = clamp((fogParams.y - fragDist) / (fogParams.y - fogParams.x), 0.0, 1.0);
+    float fogFactor = clamp((fogParams.y - fragDist) / max(fogParams.y - fogParams.x, 1e-3), 0.0, 1.0);
     result = mix(fogColor.rgb, result, fogFactor);
 
     if (shadowParams.w > 0.5) result = (shadowParams.x > 0.5)

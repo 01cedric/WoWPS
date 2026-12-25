@@ -54,7 +54,10 @@ int main(int argc,char** argv) {
             assert(f.cast(id));assert(f.p.mana==before&&f.p.castPreparedCost==quoted);
             f.advance(2500);assert(f.p.castStatus==LocalCastStatus::Finished);assert(f.p.mana==before-quoted);
             assert(localArcaneBlastStacks(f.p,*f.c)==std::min(n+1,4u));
+            // A miss or full resist (MagicSpellHitResult) carries no amount; the
+            // stack is the caster's AfterCast either way (3.45).
             bool hit=false;for(const auto& e:f.events())if(e.kind==LocalCombatEventKind::SpellDamage&&e.spell==id) {
+                if(localOutcomeNullifiesDamage(e.outcome)){hit=true;continue;}
                 const unsigned effectiveLevel=std::min<unsigned>(f.p.level,d->maxLevel);
                 const auto base=uint32_t((double(d->damage)+d->damageMax)*.5+double(effectiveLevel-d->baseLevel)*d->damagePerLevel);
                 const auto damage=uint32_t(uint64_t(base)*(100+15*stacks)/100);
@@ -86,7 +89,11 @@ int main(int argc,char** argv) {
         const auto* d=f.c->spell(1449);assert(d&&d->unsupportedReason.empty());assert(f.cast(1449,0));
         unsigned hits=0;uint32_t base=uint32_t((double(d->damage)+d->damageMax)*.5+double(std::min<unsigned>(f.p.level,d->maxLevel)-d->baseLevel)*d->damagePerLevel);
         const uint32_t amount=uint64_t(base)*160/100;
-        for(const auto& e:f.events())if(e.kind==LocalCombatEventKind::SpellDamage&&e.spell==1449){assert(e.attempted==(e.outcome==LocalMeleeOutcome::Critical?localMagicCriticalAmount(amount):amount));++hits;}
+        // 3.45 each target rolls its own MagicSpellHitResult: a miss or a full
+        // resist carries no amount.
+        for(const auto& e:f.events())if(e.kind==LocalCombatEventKind::SpellDamage&&e.spell==1449){
+            ++hits;if(localOutcomeNullifiesDamage(e.outcome))continue;
+            assert(e.attempted==(e.outcome==LocalMeleeOutcome::Critical?localMagicCriticalAmount(amount):amount));}
         assert(hits==2&&!localArcaneBlastStacks(f.p,*f.c));++casts;
     }
     {

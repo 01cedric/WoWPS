@@ -86,4 +86,39 @@ int main() {
     assert(!dk.castingSpellId && dk.runeCooldownMs[0]==10000 && dk.mana==mana+10);
     std::cout<<"PASS mount authority: source model mapping, ground/flight filter, item ownership/level/race, learning, cast/toggle/dismount, combat/liquid/travel/death gates, interrupted cast, re-entry knowledge\n";
     std::cout<<"PASS rune authority: two rune consumption, exhaustion, recharge, resource gain, failed range, interrupted cast and completion commit\n";
+    // 4.62 actual player casts consume the CURRENT type, not the slot's base.
+    dk.runeCooldownMs.fill(5000);dk.runeCooldownMs[2]=0;dk.runeTypes[2]=LocalRuneType::Death;
+    dk.globalCooldownMs=0;dk.mana=10;
+    assert(game.execute(dk,{LocalAction::CastSpell,dk.guid,900001},runePlayers,result));
+    assert(dk.runeCooldownMs[2]==10000&&dk.runeTypes[2]==LocalRuneType::Unholy&&dk.mana==20);
+    const auto savedRecharge=dk.runeCooldownMs;
+    dk.runeTypes[0]=LocalRuneType::Death;dk.runeGraceMs.fill(2500);
+    game.initializePlayer(dk,false);
+    assert(dk.runeTypes==kLocalBaseRuneTypes&&dk.runeGraceMs==LocalRuneGrace{}&&dk.runeCooldownMs==savedRecharge);
+    std::cout<<"PASS typed rune authority: foreign-base Death replacement, hit restoration and reused-player login clears type/grace without free recharge\n";
+
+    // 2.49: instance_template.allowmount and SPELL_ATTR0_ONLY_OUTDOORS replace the
+    // former blanket refusal inside every instance.
+    {
+        row[4]=0x8000;row[110]=284;assert(spells.load(table(row,std::string("\0Outdoor mount\0",15))));
+        LocalSpellDefinition outdoor;assert(detail::decodeClientGroundMount(source,0,outdoor) && outdoor.sourceOnlyOutdoors && !mount.sourceOnlyOutdoors);
+        outdoor.id=900004;content->spells.push_back(outdoor);
+        assert(localInstanceAllowsMount(209) && localInstanceAllowsMount(30) && !localInstanceAllowsMount(33) && !localInstanceAllowsMount(0));
+        LocalRealmPlayer r;r.guid=9;r.name="Rider";r.level=20;r.ridingSkill=75;r.health=r.maxHealth=100;r.knownSpells={6648,900004};
+        std::vector<LocalRealmPlayer*> riders{&r};
+        const auto cast=[&](uint32_t id){r.globalCooldownMs=0;return game.execute(r,{LocalAction::CastSpell,r.guid,id},riders,result);};
+        // Zul'Farrak (209, allowmount 1): a mount inside the instance.
+        r.mapId=209;r.instanceId=7;assert(cast(6648) && r.mountSpellId==6648);
+        game.tick(.25f,riders);assert(r.mountSpellId==6648);
+        // Shadowfang Keep (33, allowmount 0): refused, and a mount carried in comes off.
+        r.mountSpellId=0;r.mapId=33;assert(!cast(6648) && result=="You can't mount here" && !r.mountSpellId);
+        r.mountSpellId=6648;game.tick(.25f,riders);assert(!r.mountSpellId);
+        // Outdoors-only: refused indoors; taken off on going indoors; the other mount is not bound.
+        r.mapId=0;r.instanceId=0;r.movementState=kLocalMovementIndoors;
+        assert(!cast(900004) && result=="You can only use that outdoors" && !r.mountSpellId);
+        assert(cast(6648) && r.mountSpellId==6648);
+        r.mountSpellId=0;r.movementState=0;assert(cast(900004) && r.mountSpellId==900004);
+        r.movementState=kLocalMovementIndoors;game.tick(.25f,riders);assert(!r.mountSpellId);
+        std::cout<<"PASS mount places: allowmount instances (Zul'Farrak yes, Shadowfang Keep no, dismount on the tick), outdoors-only refused indoors and taken off on going indoors\n";
+    }
 }

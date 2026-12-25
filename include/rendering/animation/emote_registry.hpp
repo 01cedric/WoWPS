@@ -49,6 +49,10 @@ public:
     /// != 0, e.g. STATE_WORK_NOSHEATHE) rather than a one-shot (ONESHOT_WAVE).
     [[nodiscard]] bool isStateEmote(uint32_t emoteId) const;
 
+    /// P20 EmotesText.dbc's EmoteRef (the Emotes.dbc row) for a text emote id - what WorldSession::HandleTextEmoteOpcode
+    /// reads as em->textid before Unit::HandleEmoteCommand; 0 when unknown.
+    [[nodiscard]] uint32_t emoteRefByDbcId(uint32_t dbcId) const;
+
     /// Get the emote state variant (looping) for a one-shot emote animation.
     [[nodiscard]] uint32_t getStateVariant(uint32_t oneShotAnimId) const;
 
@@ -78,6 +82,7 @@ private:
     std::unordered_map<uint32_t, const EmoteInfo*> emoteByDbcId_;
     std::unordered_map<uint32_t, uint32_t> animByEmotesId_;
     std::unordered_set<uint32_t> stateEmoteIds_;
+    std::unordered_map<uint32_t, uint32_t> emoteRefByDbcId_; // P20 EmotesText ID -> EmoteRef
 };
 
 } // namespace rendering

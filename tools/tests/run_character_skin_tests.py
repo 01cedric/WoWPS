@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Execute production GLSL skin-matrix blocks with GLM float arithmetic."""
+import os
 import pathlib,sys,zipfile,tempfile,subprocess
 root=pathlib.Path(__file__).resolve().parents[2]
 archive=pathlib.Path(sys.argv[1])
@@ -45,5 +46,5 @@ int main(){
 """
     source=pathlib.Path(t)/'skin.cpp';source.write_text(src)
     exe=pathlib.Path(t)/'skin'
-    subprocess.run(['clang++-18','-std=c++17','-O2','-I'+str(root/'extern/glm'),str(source),'-o',str(exe)],check=True)
+    subprocess.run([os.environ.get('CXX','clang++'),'-std=c++17','-O2','-I'+str(root/'extern/glm'),str(source),'-o',str(exe)],check=True)
     subprocess.run([str(exe)],check=True)

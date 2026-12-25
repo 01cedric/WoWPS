@@ -1,4 +1,5 @@
 #include "game/warden_handler.hpp"
+#include "game/warden_packets.hpp"
 #include "game/game_handler.hpp"
 #include "game/game_utils.hpp"
 #include "game/warden_crypto.hpp"
@@ -27,6 +28,13 @@ namespace wowee {
 namespace game {
 
 namespace {
+
+/// 4.1502 the byte a PAGE_CHECK_A/B, DRIVER_CHECK or MODULE_CHECK answers when the scanned code, driver or module is
+/// absent. AzerothCore 4e80596's WardenWin::HandleData (like TrinityCore's) passes those four checks only on 0xE9 -
+/// every check its warden_checks table carries looks for a cheat, so "not there" is the clean answer - and penalises
+/// anything else; this client answered 0x00 (0x01 for PAGE_B), which AzerothCore logs or punishes as a failed check.
+/// Turtle's server keeps the old byte this client was tuned against.
+uint8_t wardenScanNotFound() { return isActiveExpansion("turtle") ? 0x00 : 0xE9; }
 
 std::string asciiLower(std::string s) {
     std::transform(s.begin(), s.end(), s.begin(),
@@ -188,10 +196,7 @@ void WardenHandler::update(float deltaTime) {
             wardenResponsePending_ = false;
             if (!plaintext.empty() && wardenCrypto_) {
                 std::vector<uint8_t> encrypted = wardenCrypto_->encrypt(plaintext);
-                network::Packet response(wireOpcode(Opcode::CMSG_WARDEN_DATA));
-                for (uint8_t byte : encrypted) {
-                    response.writeUInt8(byte);
-                }
+                network::Packet response = wardenDataPacket(encrypted);
                 if (owner_.getSocket() && owner_.getSocket()->isConnected()) {
                     owner_.getSocket()->send(response);
                     LOG_WARNING("Warden: Sent async CHEAT_CHECKS_RESULT (", plaintext.size(), " bytes plaintext)");
@@ -343,10 +348,7 @@ void WardenHandler::handleWardenData(network::Packet& packet) {
     // Helper to send an encrypted Warden response
     auto sendWardenResponse = [&](const std::vector<uint8_t>& plaintext) {
         std::vector<uint8_t> encrypted = wardenCrypto_->encrypt(plaintext);
-        network::Packet response(wireOpcode(Opcode::CMSG_WARDEN_DATA));
-        for (uint8_t byte : encrypted) {
-            response.writeUInt8(byte);
-        }
+        network::Packet response = wardenDataPacket(encrypted);   // 4.1894 warden_packets.cpp
         if (owner_.getSocket() && owner_.getSocket()->isConnected()) {
             owner_.getSocket()->send(response);
             LOG_DEBUG("Warden: Sent response (", plaintext.size(), " bytes plaintext)");
@@ -356,17 +358,16 @@ void WardenHandler::handleWardenData(network::Packet& packet) {
     switch (wardenOpcode) {
         case WARDEN_SMSG_MODULE_USE: { // MODULE_USE
             // Format: [1 opcode][16 moduleHash][16 moduleKey][4 moduleSize]
-            if (decrypted.size() < 37) {
+            // AC Warden::RequestModule's WardenModuleUse (parseWardenModuleUse).
+            WardenModuleUseData mu;
+            if (!parseWardenModuleUse(decrypted, mu)) {
                 LOG_ERROR("Warden: MODULE_USE too short (", decrypted.size(), " bytes, need 37)");
                 return;
             }
 
-            wardenModuleHash_.assign(decrypted.begin() + 1, decrypted.begin() + 17);
-            wardenModuleKey_.assign(decrypted.begin() + 17, decrypted.begin() + 33);
-            wardenModuleSize_ = static_cast<uint32_t>(decrypted[33])
-                              | (static_cast<uint32_t>(decrypted[34]) << 8)
-                              | (static_cast<uint32_t>(decrypted[35]) << 16)
-                              | (static_cast<uint32_t>(decrypted[36]) << 24);
+            wardenModuleHash_.assign(mu.moduleId.begin(), mu.moduleId.end());
+            wardenModuleKey_.assign(mu.moduleKey.begin(), mu.moduleKey.end());
+            wardenModuleSize_ = mu.size;
             wardenModuleData_.clear();
 
             {
@@ -379,7 +380,7 @@ void WardenHandler::handleWardenData(network::Packet& packet) {
             }
 
             // Respond with MODULE_MISSING to request the module data
-            std::vector<uint8_t> resp = { WARDEN_CMSG_MODULE_MISSING };
+            std::vector<uint8_t> resp = wardenModuleMissing();
             sendWardenResponse(resp);
             wardenState_ = WardenState::WAIT_MODULE_CACHE;
             LOG_DEBUG("Warden: Sent MODULE_MISSING for module size=", wardenModuleSize_, ", waiting for data chunks");
@@ -387,26 +388,14 @@ void WardenHandler::handleWardenData(network::Packet& packet) {
         }
 
         case WARDEN_SMSG_MODULE_CACHE: { // MODULE_CACHE (module data chunk)
-            // Format: [1 opcode][2 chunkSize LE][chunkSize bytes data]
-            if (decrypted.size() < 3) {
-                LOG_ERROR("Warden: MODULE_CACHE too short");
+            // AC Warden::SendModuleToClient's WardenModuleTransfer: uint8 1, uint16 DataSize, Data
+            // (parseWardenModuleCache appends the chunk).
+            if (!parseWardenModuleCache(decrypted, wardenModuleData_)) {
+                LOG_ERROR("Warden: MODULE_CACHE short or truncated (", decrypted.size(), " bytes)");
                 return;
             }
 
-            uint16_t chunkSize = static_cast<uint16_t>(decrypted[1])
-                               | (static_cast<uint16_t>(decrypted[2]) << 8);
-
-            if (decrypted.size() < 3u + chunkSize) {
-                LOG_ERROR("Warden: MODULE_CACHE chunk truncated (claimed ", chunkSize,
-                          ", have ", decrypted.size() - 3, ")");
-                return;
-            }
-
-            wardenModuleData_.insert(wardenModuleData_.end(),
-                                     decrypted.begin() + 3,
-                                     decrypted.begin() + 3 + chunkSize);
-
-            LOG_DEBUG("Warden: MODULE_CACHE chunk ", chunkSize, " bytes, total ",
+            LOG_DEBUG("Warden: MODULE_CACHE chunk ", decrypted.size() - 3, " bytes, total ",
                      wardenModuleData_.size(), "/", wardenModuleSize_);
 
             // Check if module download is complete
@@ -457,8 +446,7 @@ void WardenHandler::handleWardenData(network::Packet& packet) {
                         if (!wardenCrypto_ || !owner_.getSocket()) return;
                         std::vector<uint8_t> plaintext(data, data + len);
                         auto encrypted = wardenCrypto_->encrypt(plaintext);
-                        network::Packet pkt(wireOpcode(Opcode::CMSG_WARDEN_DATA));
-                        for (uint8_t b : encrypted) pkt.writeUInt8(b);
+                        network::Packet pkt = wardenDataPacket(encrypted);
                         owner_.getSocket()->send(pkt);
                         LOG_DEBUG("Warden: Module sendPacket callback sent ", len, " bytes");
                     });
@@ -471,7 +459,7 @@ void WardenHandler::handleWardenData(network::Packet& packet) {
                 }
 
                 // Send MODULE_OK
-                std::vector<uint8_t> resp = { WARDEN_CMSG_MODULE_OK };
+                std::vector<uint8_t> resp = wardenModuleOk();
                 sendWardenResponse(resp);
                 LOG_DEBUG("Warden: Sent MODULE_OK");
             }
@@ -481,12 +469,13 @@ void WardenHandler::handleWardenData(network::Packet& packet) {
 
         case WARDEN_SMSG_HASH_REQUEST: { // HASH_REQUEST
             // Format: [1 opcode][16 seed]
-            if (decrypted.size() < 17) {
+            std::array<uint8_t, 16> seedBytes{};   // 4.1894 AC WardenWin::RequestHash (parseWardenHashRequest)
+            if (!parseWardenHashRequest(decrypted, seedBytes)) {
                 LOG_ERROR("Warden: HASH_REQUEST too short (", decrypted.size(), " bytes, need 17)");
                 return;
             }
 
-            std::vector<uint8_t> seed(decrypted.begin() + 1, decrypted.begin() + 17);
+            std::vector<uint8_t> seed(seedBytes.begin(), seedBytes.end());
             auto applyWardenSeedRekey = [&](const std::vector<uint8_t>& rekeySeed) {
                 // Derive new RC4 keys from the seed using SHA1Randx.
                 uint8_t newEncryptKey[16], newDecryptKey[16];
@@ -514,9 +503,7 @@ void WardenHandler::handleWardenData(network::Packet& packet) {
                     LOG_DEBUG("Warden: HASH_REQUEST - CR entry MATCHED, sending pre-computed reply");
 
                     // Send HASH_RESULT
-                    std::vector<uint8_t> resp;
-                    resp.push_back(WARDEN_CMSG_HASH_RESULT);
-                    resp.insert(resp.end(), match->reply, match->reply + 20);
+                    std::vector<uint8_t> resp = wardenHashResult(match->reply);
                     sendWardenResponse(resp);
 
                     // Switch to new RC4 keys from the CR entry
@@ -586,9 +573,7 @@ void WardenHandler::handleWardenData(network::Packet& packet) {
                         fallbackReply.assign(20, 0);
                 }
 
-                std::vector<uint8_t> resp;
-                resp.push_back(0x04); // WARDEN_CMSG_HASH_RESULT
-                resp.insert(resp.end(), fallbackReply.begin(), fallbackReply.end());
+                std::vector<uint8_t> resp = wardenHashResult(fallbackReply.data());
                 sendWardenResponse(resp);
                 applyWardenSeedRekey(seed);
             }
@@ -606,23 +591,22 @@ void WardenHandler::handleWardenData(network::Packet& packet) {
             }
 
             // --- Parse string table ---
-            // Format: [1 opcode][string table: (len+data)*][0x00 end][check data][xorByte]
-            size_t pos = 1;
-            std::vector<std::string> strings;
-            while (pos < decrypted.size()) {
-                uint8_t slen = decrypted[pos++];
-                if (slen == 0) break; // end of string table
-                if (pos + slen > decrypted.size()) break;
-                strings.emplace_back(reinterpret_cast<const char*>(decrypted.data() + pos), slen);
-                pos += slen;
+            // AC WardenWin::RequestChecks: [1 opcode][string table: (len+data)*][0x00 end][check data]
+            // [xorByte], read by parseWardenCheatChecksHeader (warden_packets.cpp).
+            WardenCheatChecksRequest header;
+            if (!parseWardenCheatChecksHeader(decrypted, header)) {
+                LOG_ERROR("Warden: CHEAT_CHECKS_REQUEST string table malformed");
+                break;
             }
+            size_t pos = header.checksBegin;
+            std::vector<std::string> strings = header.strings;
             LOG_DEBUG("Warden: String table: ", strings.size(), " entries");
             for (size_t i = 0; i < strings.size(); i++) {
                 LOG_DEBUG("Warden:   [", i, "] = \"", strings[i], "\"");
             }
 
             // XOR byte is the last byte of the packet
-            uint8_t xorByte = decrypted.back();
+            uint8_t xorByte = header.xorByte;
             LOG_DEBUG("Warden: XOR byte = 0x", [&]{ char s[4]; snprintf(s,4,"%02x",xorByte); return std::string(s); }());
 
             // Quick-scan for PAGE_A/PAGE_B checks (these trigger 5-second brute-force searches)
@@ -794,7 +778,7 @@ void WardenHandler::handleWardenData(network::Packet& packet) {
                                         found = true;
                                         turtleFallback = true;
                                     }
-                                    uint8_t pageResult = found ? 0x4A : 0x00;
+                                    uint8_t pageResult = found ? 0x4A : wardenScanNotFound(); // 4.1502
                                     LOG_WARNING("Warden:   ", pageName, " offset=0x",
                                                 [&]{char s[12];snprintf(s,12,"%08x",off);return std::string(s);}(),
                                                 " patLen=", (int)patLen, " found=", found ? "yes" : "no",
@@ -838,8 +822,8 @@ void WardenHandler::handleWardenData(network::Packet& packet) {
                                     pos += 24;
                                     uint8_t strIdx = decrypted[pos++];
                                     std::string dn = resolveString(strIdx);
-                                    LOG_WARNING("Warden:   DRIVER=\"", (dn.empty() ? "?" : dn), "\" -> 0x00(not found)");
-                                    resultData.push_back(0x00); break;
+                                    LOG_WARNING("Warden:   DRIVER=\"", (dn.empty() ? "?" : dn), "\" -> not found");
+                                    resultData.push_back(wardenScanNotFound()); break; // 4.1502
                                 }
                                 case CT_MODULE: {
                                     if (pos + 24 > checkEnd) { pos = checkEnd; resultData.push_back(0x00); break; }
@@ -868,7 +852,7 @@ void WardenHandler::handleWardenData(network::Packet& packet) {
                                         else if (hmacSha1Matches(sb,"OPENGL32.DLL",rh)) { mn = "OPENGL32.DLL"; isWanted = true; }
                                         else if (hmacSha1Matches(sb,"WINMM.DLL",rh)) { mn = "WINMM.DLL"; isWanted = true; }
                                     }
-                                    uint8_t mr = isWanted ? 0x4A : 0x00;
+                                    uint8_t mr = isWanted ? 0x4A : wardenScanNotFound(); // 4.1502
                                     LOG_WARNING("Warden:   MODULE \"", mn, "\" -> 0x",
                                                 [&]{char s[4];snprintf(s,4,"%02x",mr);return std::string(s);}(),
                                                 isWanted ? "(found)" : "(not found)");
@@ -903,22 +887,9 @@ void WardenHandler::handleWardenData(network::Packet& packet) {
                                 LOG_WARNING("Warden: RESPONSE_HEX [", fullHex, "]");
                             }
 
-                            // Build plaintext response: [0x02][uint16 len][uint32 checksum][resultData]
-                            auto resultHash = auth::Crypto::sha1(resultData);
-                            uint32_t checksum = 0;
-                            for (int i = 0; i < 5; i++) {
-                                uint32_t word = resultHash[i*4] | (uint32_t(resultHash[i*4+1])<<8)
-                                              | (uint32_t(resultHash[i*4+2])<<16) | (uint32_t(resultHash[i*4+3])<<24);
-                                checksum ^= word;
-                            }
-                            uint16_t rl = static_cast<uint16_t>(resultData.size());
-                            std::vector<uint8_t> resp;
-                            resp.push_back(0x02);
-                            resp.push_back(rl & 0xFF); resp.push_back((rl >> 8) & 0xFF);
-                            resp.push_back(checksum & 0xFF); resp.push_back((checksum >> 8) & 0xFF);
-                            resp.push_back((checksum >> 16) & 0xFF); resp.push_back((checksum >> 24) & 0xFF);
-                            resp.insert(resp.end(), resultData.begin(), resultData.end());
-                            return resp; // plaintext; main thread will encrypt + send
+                            // [0x02][uint16 len][uint32 checksum][resultData] as WardenWin::HandleData reads it
+                            // (buildWardenCheatChecksResult, warden_packets.cpp).
+                            return buildWardenCheatChecksResult(resultData); // plaintext; main thread encrypts + sends
                         });
                     wardenResponsePending_ = true;
                     break; // exit case 0x02 - response will be sent from update()
@@ -1132,7 +1103,8 @@ void WardenHandler::handleWardenData(network::Packet& packet) {
                             }
                         }
 
-                        uint8_t pageResult = 0x00;
+                        const uint8_t notFound = wardenScanNotFound(); // 4.1502
+                        uint8_t pageResult = notFound;
                         if (consume >= 29) {
                             const uint8_t* p = decrypted.data() + pos;
                             uint8_t seedBytes[4] = { p[0], p[1], p[2], p[3] };
@@ -1149,7 +1121,7 @@ void WardenHandler::handleWardenData(network::Packet& packet) {
                             }
                             // Turtle PAGE_A fallback: runtime-patched offsets aren't in the
                             // on-disk PE. Server expects "found" for code integrity checks.
-                            if (pageResult == 0x00 && isActiveExpansion("turtle") && off < 0x600000) {
+                            if (pageResult == notFound && isActiveExpansion("turtle") && off < 0x600000) {
                                 pageResult = 0x4A;
                                 LOG_WARNING("Warden:   PAGE_A turtle-fallback for offset=0x",
                                             [&]{char s[12];snprintf(s,12,"%08x",off);return std::string(s);}());
@@ -1191,7 +1163,7 @@ void WardenHandler::handleWardenData(network::Packet& packet) {
                             else if (remaining >= kPageBLong) consume = kPageBLong;
                             else { pos = checkEnd; break; }
                         }
-                        uint8_t pageResult = 0x00;
+                        uint8_t pageResult = wardenScanNotFound(); // 4.1502
                         if (consume >= 29) {
                             const uint8_t* p = decrypted.data() + pos;
                             uint8_t seedBytes[4] = { p[0], p[1], p[2], p[3] };
@@ -1271,8 +1243,8 @@ void WardenHandler::handleWardenData(network::Packet& packet) {
                         pos += 24; // skip seed + sha1
                         uint8_t strIdx = decrypted[pos++];
                         std::string driverName = resolveWardenString(strIdx);
-                        LOG_WARNING("Warden:   (sync) DRIVER=\"", (driverName.empty() ? "?" : driverName), "\" -> 0x00(not found)");
-                        resultData.push_back(0x00);
+                        LOG_WARNING("Warden:   (sync) DRIVER=\"", (driverName.empty() ? "?" : driverName), "\" -> not found");
+                        resultData.push_back(wardenScanNotFound()); // 4.1502
                         break;
                     }
                     case CT_MODULE: {
@@ -1313,11 +1285,11 @@ void WardenHandler::handleWardenData(network::Packet& packet) {
                             LOG_WARNING("Warden:   (sync) MODULE \"", modName,
                                         "\" -> 0x", [&]{char s[4];snprintf(s,4,"%02x",shouldReportFound?0x4A:0x00);return std::string(s);}(),
                                         "(", shouldReportFound ? "found" : "not found", ")");
-                            resultData.push_back(shouldReportFound ? 0x4A : 0x00);
+                            resultData.push_back(shouldReportFound ? 0x4A : wardenScanNotFound()); // 4.1502
                             break;
                         }
                         // Truncated module request fallback: module NOT loaded = clean
-                        resultData.push_back(0x00);
+                        resultData.push_back(wardenScanNotFound()); // 4.1502
                         break;
                     }
                     case CT_PROC: {
@@ -1359,28 +1331,10 @@ void WardenHandler::handleWardenData(network::Packet& packet) {
                 LOG_WARNING("Warden: (sync) RESPONSE_HEX [", fullHex, "]");
             }
 
-            // --- Compute checksum: XOR of 5 uint32s from SHA1(resultData) ---
-            auto resultHash = auth::Crypto::sha1(resultData);
-            uint32_t checksum = 0;
-            for (int i = 0; i < 5; i++) {
-                uint32_t word = resultHash[i*4]
-                              | (uint32_t(resultHash[i*4+1]) << 8)
-                              | (uint32_t(resultHash[i*4+2]) << 16)
-                              | (uint32_t(resultHash[i*4+3]) << 24);
-                checksum ^= word;
-            }
-
-            // --- Build response: [0x02][uint16 length][uint32 checksum][resultData] ---
-            uint16_t resultLen = static_cast<uint16_t>(resultData.size());
-            std::vector<uint8_t> resp;
-            resp.push_back(0x02);
-            resp.push_back(resultLen & 0xFF);
-            resp.push_back((resultLen >> 8) & 0xFF);
-            resp.push_back(checksum & 0xFF);
-            resp.push_back((checksum >> 8) & 0xFF);
-            resp.push_back((checksum >> 16) & 0xFF);
-            resp.push_back((checksum >> 24) & 0xFF);
-            resp.insert(resp.end(), resultData.begin(), resultData.end());
+            // --- [0x02][uint16 length][uint32 checksum][resultData]: buildWardenCheatChecksResult, the layout
+            // WardenWin::HandleData reads with Warden::BuildChecksum's checksum ---
+            const uint32_t checksum = wardenChecksum(resultData);
+            std::vector<uint8_t> resp = buildWardenCheatChecksResult(resultData);
             sendWardenResponse(resp);
             LOG_DEBUG("Warden: Sent CHEAT_CHECKS_RESULT (", resp.size(), " bytes, ",
                      checkCount, " checks, checksum=0x",

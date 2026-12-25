@@ -40,10 +40,12 @@ inline bool reloadedStatAurasMatch(const std::vector<LocalStatAura>& restored,
                                    const std::vector<LocalStatAura>& live) {
     if (restored.size() != live.size()) return false;
     for (size_t i = 0; i < restored.size(); ++i) {
-        if (restored[i].costModGeneration || restored[i].applicationGeneration) return false;
+        if (restored[i].costModGeneration || restored[i].applicationGeneration ||
+            restored[i].runeEffectTokens!=std::array<uint64_t,3>{}) return false;
         auto expected = live[i];
         expected.costModGeneration = 0;
         expected.applicationGeneration = 0;
+        expected.runeEffectTokens={};
         if (!(restored[i] == expected)) return false;
     }
     return true;

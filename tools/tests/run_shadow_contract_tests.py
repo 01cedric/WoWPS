@@ -24,7 +24,10 @@ with tempfile.TemporaryDirectory() as temporary:
     temp = Path(temporary)
     (temp / 'shadow_production.inc').write_text(
         function('src/rendering/renderer.cpp', 'glm::mat4 Renderer::computeLightSpaceMatrix()') + '\n' +
-        function('src/rendering/terrain_renderer.cpp', 'void TerrainRenderer::renderShadow('))
+        '#define WOWEE_PS4 1\n' +
+        function('src/rendering/terrain_renderer.cpp', 'TerrainChunkGPU TerrainRenderer::uploadChunk(') + '\n' +
+        function('src/rendering/terrain_renderer.cpp', 'void TerrainRenderer::renderShadow(') +
+        '\n#undef WOWEE_PS4\n')
     (temp / 'viewport_production.inc').write_text(function(
         'ps4/third_party/ps4_vulkan/source/vulkan-ps4/src/vk_ps4_command.c',
         'VKAPI_ATTR void VKAPI_CALL\nvk_ps4_CmdSetViewport('))

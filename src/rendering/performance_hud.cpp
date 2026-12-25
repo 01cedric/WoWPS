@@ -173,6 +173,16 @@ void PerformanceHUD::render(const Renderer* renderer, const Camera* camera) {
                     renderer->getLastTerrainRenderMs(),
                     renderer->getLastWMORenderMs(),
                     renderer->getLastM2RenderMs());
+        {
+            // the last closed frame's recorded commands (counts, not GPU time).
+            const auto& fc = renderer->getLastFrameCounters();
+            ImGui::Text("Commands: %llu draws (%llu inst, %llu indirect), %llu pipeline binds",
+                        (unsigned long long)fc.draws, (unsigned long long)fc.instances,
+                        (unsigned long long)fc.indirectDraws, (unsigned long long)fc.pipelineBinds);
+            ImGui::Text("  %llu set binds, %llu dispatches, %llu uploads (%.1f KiB)",
+                        (unsigned long long)fc.descriptorBinds, (unsigned long long)fc.dispatches,
+                        (unsigned long long)fc.uploadBatches, fc.uploadBytes / 1024.0);
+        }
         auto* wmoRenderer = renderer->getWMORenderer();
         auto* m2Renderer = renderer->getM2Renderer();
         if (wmoRenderer || m2Renderer) {

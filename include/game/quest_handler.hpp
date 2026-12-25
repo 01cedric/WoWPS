@@ -91,6 +91,12 @@ public:
     using GossipPoi = game::GossipPoi;
     [[nodiscard]] const std::vector<GossipPoi>& getGossipPois() const { return gossipPois_; }
     void clearGossipPois() { gossipPois_.clear(); }
+    // the local quests' POIs replace the previous set (gossip POIs, index -2, stay).
+    void replaceQuestPois(std::vector<GossipPoi> pois) {
+        std::erase_if(gossipPois_, [](const GossipPoi& p) { return p.questObjectiveIndex != -2; });
+        for (auto& poi : pois) addGossipPoi(std::move(poi));
+    }
+    void addGossipPoi(GossipPoi poi) { if (gossipPois_.size() >= 200) gossipPois_.erase(gossipPois_.begin()); gossipPois_.push_back(std::move(poi)); } // 4.1029
 
     // Quest turn-in
     [[nodiscard]] bool isQuestRequestItemsOpen() const { return questRequestItemsOpen_; }
@@ -263,6 +269,8 @@ public:
     void tickQuestGiverStatusRequery(float deltaTime);
 
 private:
+    // the active expansion's questgiver status (the parsers' readQuestGiverStatus), for parseQuestgiverStatus*.
+    static uint8_t readExpansionQuestStatus(network::Packet& packet, void* self);
     // Request fresh quest-giver status for nearby NPCs so the !/? markers update
     // live (e.g. the moment an objective completes) instead of only when the
     // player leaves and re-enters the area.

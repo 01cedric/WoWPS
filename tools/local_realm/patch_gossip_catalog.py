@@ -14,6 +14,8 @@ writes three files beside the catalog's packs:
   gossip_owners.pack  fixed 12-byte rows sorted by creature entry:
                       entry u32, gossip_menu_id u32, npcflag u32 - the spawned
                       templates with a menu or the GOSSIP flag.
+  gossip_go_owners.pack fixed 8-byte rows sorted by GameObject entry:
+                      entry u32, GO gossip_menu_id from data3.
   gossip.pack         a WPCAT01 keyed pack (menu id -> record) of every menu a
                       spawned creature, an action menu chain or an installed
                       SmartAI row (SEND_GOSSIP_MENU / SET_GOSSIP_MENU) can reach:
@@ -51,18 +53,29 @@ from patch_reputation_catalog import refresh_manifest, MAGIC  # noqa: E402
 OWNERS_MAGIC = b'WPGOW01\0'
 # ConditionTypes the authority evaluates on the player (ConditionMgr.h).
 CONDITION_LIST = {1, 2, 3, 5, 6, 7, 8, 9, 12, 14, 15, 16, 20, 25, 27, 28, 29, 47}
+# 4.1804 CONDITION_ZONEID (4) / CONDITION_AREAID (23) of the player: the zone and area the character's client reports
+# (local_npc_gossip.inc gossipConditionHolds).
+CONDITION_LIST |= {4, 23}
 # GossipOptionType values the local dialogue can act on: gossip, quest giver,
 # vendor, taxi, trainer, innkeeper, banker, auctioneer, stable, unlearn talents.
-OPTION_TYPES = {1, 2, 3, 4, 5, 8, 9, 13, 14, 16}
+# 2.89: 18 LEARNDUALSPEC and 20 DUALSPEC_INFO join (Dual Talent Specialization).
+OPTION_TYPES = {1, 2, 3, 4, 5, 8, 9, 13, 14, 16, 18, 20}
 SOURCE_GOSSIP_MENU, SOURCE_GOSSIP_OPTION = 14, 15
 AC_SEND_GOSSIP_MENU, AC_SET_GOSSIP_MENU, EV_GOSSIP_SELECT = 98, 240, 62
 MAX_TEXT = 4096
+# 4.1633 the ported instance teleporters' menus (local_instance_teleporters.inc): the Scourge Transporters' gameobject data19
+# menus (icecrown_citadel_teleport adds their rows by option index) and the Ulduar Teleporter's 10389, whose options'
+# CONDITION_INSTANCE_INFO rows (boss states, DATA_CALL_TRAM) the port evaluates instead of the player-side conditions.
+TELEPORTER_MENUS = (10956, 11013, 11014, 11015, 11016, 11017, 11018, 10389)
+PORT_CONDITION_MENUS = frozenset({10389})
+# 4.1796 npc_innkeeper's own page (local_innkeeper_script.hpp): menu 342's "Trick or Treat!" and menu 9733's goods and inn.
+INNKEEPER_SCRIPT_MENUS = (342, 9733)
 
 
 def load_tables(world: Path, scripts: Path, gossip: Path, vendor: Path):
     tables = {}
     with tempfile.TemporaryDirectory() as directory:
-        for archive, names in ((world, ('creature_template', 'creature')), (scripts, ('smart_scripts',)),
+        for archive, names in ((world, ('creature_template', 'creature')), (scripts, ('smart_scripts', 'gameobject_template')),
                                (gossip, ('gossip_menu', 'gossip_menu_option', 'npc_text')), (vendor, ('conditions',))):
             with tarfile.open(archive) as tar:
                 for table in names:
@@ -81,7 +94,13 @@ def compile_conditions(rows):
         entry = out.setdefault(key, [])
         if entry is None:
             continue
-        if r['conditiontypeorreference'] not in CONDITION_LIST or r['conditiontarget'] != 0:
+        # 4.1705 CONDITION_INSTANCE_INFO's boss state (value3 2, INSTANCE_INFO_BOSS_STATE) on either object of the gossip: both
+        # stand in the same instance, whose InstanceScript answers (local_npc_gossip.inc gossipConditionHolds case 13).
+        # P16 and its script data (value3 0, INSTANCE_INFO_DATA: GetData(value1) == value2), answered for the types the realm tracks
+        # (local_instance_data_generated.inc; any other reads false) - Blastmaster Emi Shortfuse's menu 1080 (GetData(1) == 0).
+        if r['conditiontypeorreference'] == 13 and r['conditionvalue3'] in (0, 2):
+            pass
+        elif r['conditiontypeorreference'] not in CONDITION_LIST or r['conditiontarget'] != 0:
             out[key] = None
             continue
         entry.append((r['conditiontypeorreference'], r['elsegroup'] & 0xff, 1 if r['negativecondition'] else 0,
@@ -111,9 +130,11 @@ def patch(catalog: Path, tables, spawned_entries):
         menus_options[r['menuid']].append(r)
     texts = {r['id']: r for r in tables['npc_text']}
     templates = {r['entry']: r for r in tables['creature_template']}
+    go_templates = {r['entry']: r for r in tables['gameobject_template']}
     counts = Counter()
     # The menus to reach: spawned templates, the SmartAI rows, then the action menus.
     owners = []
+    go_owners = []
     reach = set()
     for entry in sorted(spawned_entries):
         t = templates.get(entry)
@@ -124,9 +145,18 @@ def patch(catalog: Path, tables, spawned_entries):
             owners.append((entry, menu, t['npcflag'] & 0xffffffff))
         if menu:
             reach.add(menu)
+    # GO gossip-menu owners store their menu in data3. Keep these owners
+    # separate from creature npcflag owners so a guest cannot infer a creature
+    # service flag from an object entry with the same numeric value.
+    for entry, t in sorted(go_templates.items()):
+        if t['type'] != 2 or not t.get('data3'):
+            continue
+        menu = t['data3']
+        go_owners.append((entry, menu))
+        reach.add(menu)
     script_texts = set()
     for r in tables['smart_scripts']:
-        if r['source_type'] not in (0, 9):
+        if r['source_type'] not in (0, 1, 9):
             continue
         if r['action_type'] == AC_SEND_GOSSIP_MENU:
             if r['action_param1']:
@@ -137,6 +167,15 @@ def patch(catalog: Path, tables, spawned_entries):
             reach.add(r['action_param1'])
         if r['event_type'] == EV_GOSSIP_SELECT and r['event_param1']:
             reach.add(r['event_param1'])
+    # 4.1268 the menus and npc_text pages a ported CreatureScript's OnGossipHello / OnGossipSelect sends
+    # (creature_ports.json "gossipMenus" / "gossipTexts": AddGossipItemFor's menu, SendGossipMenuFor's text).
+    ports_path = HERE / 'creature_ports.json'
+    if ports_path.exists():
+        for port in json.loads(ports_path.read_text())['ports']:
+            reach.update(port.get('gossipMenus', ()))
+            script_texts.update(port.get('gossipTexts', ()))
+    reach.update(TELEPORTER_MENUS)
+    reach.update(INNKEEPER_SCRIPT_MENUS)
     reach.add(0)  # the default per-npcflag options
     pending = list(reach)
     while pending:
@@ -163,7 +202,7 @@ def patch(catalog: Path, tables, spawned_entries):
             if o['optiontype'] not in OPTION_TYPES or o['boxcoded'] or o['optionid'] > 0xffff or o['optionicon'] > 255:
                 counts['optionTypeDropped'] += 1
                 continue
-            cond = conditions.get((SOURCE_GOSSIP_OPTION, menu, o['optionid']), [])
+            cond = [] if menu in PORT_CONDITION_MENUS else conditions.get((SOURCE_GOSSIP_OPTION, menu, o['optionid']), [])
             if cond is None:
                 counts['optionConditionDropped'] += 1
                 continue
@@ -206,8 +245,13 @@ def patch(catalog: Path, tables, spawned_entries):
         f.write(struct.pack('<8sII', OWNERS_MAGIC, len(owners), 12))
         for entry, menu, flags in owners:
             f.write(struct.pack('<III', entry, menu, flags))
+    with (catalog / 'gossip_go_owners.pack').open('wb') as f:
+        f.write(struct.pack('<8sII', b'WPGOG01\0', len(go_owners), 8))
+        for entry, menu in go_owners:
+            f.write(struct.pack('<II', entry, menu))
     fingerprint = refresh_manifest(catalog)
     return {'owners': len(owners), 'ownersWithMenu': sum(1 for o in owners if o[1]), 'ownersWithGossipFlag': sum(1 for o in owners if o[2] & 1),
+            'gameObjectOwners': len(go_owners),
             'menusReached': len(reach), **counts, 'scriptTexts': len(script_texts), 'fingerprint': fingerprint}
 
 
@@ -272,7 +316,7 @@ def main():
     parser.add_argument('--gossip-archive', type=Path, default=HERE / 'gossip_source_sql.tar.gz')
     parser.add_argument('--vendor-archive', type=Path, default=HERE / 'vendor_source_sql.tar.gz')
     parser.add_argument('--catalog', type=Path, default=HERE.parent.parent / 'assets/local_realm/catalog')
-    parser.add_argument('--output-report', type=Path, default=HERE.parent.parent / 'docs/GOSSIP_CATALOG_REPORT.json')
+    parser.add_argument('--output-report', type=Path, default=HERE.parent.parent / 'tools/tests/fixtures/GOSSIP_CATALOG_REPORT.json')
     args = parser.parse_args()
     tables = load_tables(args.world_archive, args.script_archive, args.gossip_archive, args.vendor_archive)
     result = patch(args.catalog, tables, spawned_entries_of(args.catalog))

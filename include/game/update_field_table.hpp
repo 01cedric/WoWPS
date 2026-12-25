@@ -60,6 +60,13 @@ enum class UF : uint16_t {
     UNIT_FIELD_RANGED_ATTACK_POWER,  // Ranged attack power (int32)
     UNIT_FIELD_POWER_REGEN_FLAT_MODIFIER,             // Power regen while not casting (float[7], mana=0); PRIVATE/OWNER
     UNIT_FIELD_POWER_REGEN_INTERRUPTED_FLAT_MODIFIER, // ...and the reduced rate during the five-second rule
+    // the fields behind UNIT_ATTACK_SPEED / UNIT_DAMAGE / UNIT_RANGEDDAMAGE (unit_stat_events.hpp)
+    UNIT_FIELD_BASEATTACKTIME,       // main hand, then off hand (uint32 ms)
+    UNIT_FIELD_RANGEDATTACKTIME,
+    UNIT_FIELD_MINOFFHANDDAMAGE,
+    UNIT_FIELD_MAXOFFHANDDAMAGE,
+    UNIT_FIELD_MINRANGEDDAMAGE,
+    UNIT_FIELD_MAXRANGEDDAMAGE,
 
     // Player fields
     PLAYER_FLAGS,
@@ -69,6 +76,8 @@ enum class UF : uint16_t {
     PLAYER_NEXT_LEVEL_XP,
     PLAYER_REST_STATE_EXPERIENCE,
     PLAYER_FIELD_COINAGE,
+    PLAYER_FARSIGHT, // 4.1512 the viewpoint guid (Player::SetViewpoint); low word
+    PLAYER_PET_SPELL_POWER, // 4.1929 the spell power the player's pet gets from its owner (Player::UpdateSpellDamageAndHealingBonus)
     PLAYER_QUEST_LOG_START,
     PLAYER_FIELD_INV_SLOT_HEAD,
     PLAYER_FIELD_PACK_SLOT_1,
@@ -140,6 +149,12 @@ enum class UF : uint16_t {
     // Container fields
     CONTAINER_FIELD_NUM_SLOTS,
     CONTAINER_FIELD_SLOT_1,
+
+    // Append logical IDs: existing expansion-independent IDs stay stable.
+    UNIT_FIELD_CHANNEL_OBJECT_LO,
+    UNIT_FIELD_CHANNEL_OBJECT_HI,
+    UNIT_CHANNEL_SPELL,
+    UNIT_MOD_CAST_SPEED,
 
     COUNT
 };

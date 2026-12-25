@@ -30,18 +30,20 @@ struct BgScoreDef {
 
 inline constexpr BgScoreDef kBgScoreDefs[] = {
     // Warsong Gulch: 3 flag captures wins
-    { .mapId = 489, .name = "Warsong Gulch",          .allianceKey = 1581, .hordeKey = 1582, .maxKey = 0,    .hardcodedMax = 3, .unit = "flags" },
+    { .mapId = 489, .name = "Warsong Gulch",          .allianceKey = 1581, .hordeKey = 1582, .maxKey = 1601, .hardcodedMax = 3, .unit = "flags" },
     // Arathi Basin: 1600 resources wins
-    { .mapId = 529, .name = "Arathi Basin",           .allianceKey = 1218, .hordeKey = 1219, .maxKey = 0, .hardcodedMax = 1600, .unit = "resources" },
+    { .mapId = 529, .name = "Arathi Basin",           .allianceKey = 1776, .hordeKey = 1777, .maxKey = 0, .hardcodedMax = 1600, .unit = "resources" },
     // Alterac Valley: reinforcements count down from 600 / 800 etc.
     {  .mapId = 30, .name = "Alterac Valley",         .allianceKey = 1322, .hordeKey = 1323, .maxKey = 0,  .hardcodedMax = 600, .unit = "reinforcements" },
     // Eye of the Storm: 1600 resources wins
-    { .mapId = 566, .name = "Eye of the Storm",       .allianceKey = 2757, .hordeKey = 2758, .maxKey = 0, .hardcodedMax = 1600, .unit = "resources" },
+    { .mapId = 566, .name = "Eye of the Storm",       .allianceKey = 2749, .hordeKey = 2750, .maxKey = 0, .hardcodedMax = 1600, .unit = "resources" },
     // Strand of the Ancients (WotLK)
     { .mapId = 607, .name = "Strand of the Ancients", .allianceKey = 3476, .hordeKey = 3477, .maxKey = 0,    .hardcodedMax = 4, .unit = "" },
     // Isle of Conquest (WotLK): reinforcements (300 default)
-    { .mapId = 628, .name = "Isle of Conquest",       .allianceKey = 4221, .hordeKey = 4222, .maxKey = 0,  .hardcodedMax = 300, .unit = "reinforcements" },
+    { .mapId = 628, .name = "Isle of Conquest",       .allianceKey = 4226, .hordeKey = 4227, .maxKey = 0,  .hardcodedMax = 300, .unit = "reinforcements" },
 };
+static_assert(kBgScoreDefs[1].mapId == 529 && kBgScoreDefs[1].allianceKey == 1776 &&
+              kBgScoreDefs[1].hordeKey == 1777);
 
 /// What each battleground's per-player objective columns are called.
 ///

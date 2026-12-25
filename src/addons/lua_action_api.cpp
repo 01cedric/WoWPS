@@ -1,16 +1,22 @@
 // lua_action_api.cpp - Action bar, cursor/pickup, keyboard input, key bindings, and pet actions Lua API bindings.
 // Extracted from lua_engine.cpp as part of §5.1 (Tame LuaEngine).
+#include "audio/ui_sound_manager.hpp"
+#include "audio/audio_coordinator.hpp"
 #include "game/item_text.hpp"
 #include "game/local_realm.hpp"
 #include "game/local_action_spell_ranks.hpp"
 #include "addons/lua_api_helpers.hpp"
+#include "addons/lua_api_registrations.hpp"
 // For fireEvent: paging has to reach the frames as well as the addons.
 #include "addons/lua_engine.hpp"
 #include "game/inventory_slots.hpp"
 #include "ui/framexml_takeover.hpp"
 #include "ui/keybinding_manager.hpp"
 #include "core/config_paths.hpp"
+#include "game/account_data_cache.hpp"
+#include <algorithm>
 #include <array>
+#include <cstring>
 #include <cctype>
 #include <filesystem>
 #include <fstream>
@@ -38,7 +44,7 @@ namespace wowee::addons {
 // window puts one there on every left-click - PickupMerchantItem - and buying
 // is what happens when it is dropped into a bag, so without it a left-click at
 // a vendor did nothing at all and only right-click bought.
-enum class CursorType { NONE, SPELL, ITEM, ACTION, MACRO, MERCHANT, MONEY, GUILDBANK };
+enum class CursorType { NONE, SPELL, ITEM, ACTION, MACRO, MERCHANT, MONEY, GUILDBANK, PETACTION, EQUIPMENTSET };
 static CursorType s_cursorType = CursorType::NONE;
 static uint32_t   s_cursorId   = 0;    // spellId, itemId, or action slot
 static int        s_cursorSlot = 0;    // source slot for placement
@@ -105,19 +111,35 @@ bool cursorItemCameFromInventory() {
            game::slots::cursorSourceIsInventory(s_cursorBag);
 }
 
-/// PickupPetAction(slot) - pick a pet ability up off the pet bar.
+/// PickupPetAction(slot) - pick a pet ability up off the pet bar, or put the
+/// one the cursor holds down on another pet button.
 ///
-/// Defined and does nothing. The cursor here holds spells, items, actions and
-/// macros; a pet action is a fifth kind in its own slot space, and moving one
-/// is a server operation this client does not send. Inventing a cursor state
-/// that cannot be put down anywhere would be worse than not picking up.
-///
-/// Defined because it is reachable three ways - shift-clicking a pet button,
-/// dragging one, and dropping on one - and the pet bar is drawn. Undefined,
-/// the first shift-click on a pet ability takes the bar down. Clicking a pet
-/// ability to use it goes through a different path and works; only rearranging
-/// the bar is lost.
-static int lua_PickupPetAction(lua_State* L) { (void)L; return 0; }
+/// 4.1878 the pet bar is the server's (CharmInfo's action bar), so the move is
+/// a request: CMSG_PET_SET_ACTION with both positions, the swap AzerothCore
+/// PetHandler.cpp HandlePetSetAction applies for a 24-byte packet. Only a swap
+/// between two pet buttons is sent; dropping a pet action anywhere else just
+/// ends the drag (a removal is refused for command and reaction buttons, and
+/// the spell ones are put back by the next SMSG_PET_SPELLS anyway). The local
+/// realm keeps its own pet bar, so there it still does nothing.
+static int lua_PickupPetAction(lua_State* L) {
+    auto* gh = getGameHandler(L);
+    const int slot = static_cast<int>(luaL_checknumber(L, 1));
+    if (!gh || !gh->hasPet() || gh->localServiceRealm() || slot < 1 || slot > game::GameHandler::PET_ACTION_BAR_SLOTS)
+        return 0;
+    if (s_cursorType == CursorType::PETACTION) {
+        const int from = s_cursorSlot;
+        setCursorType(L, CursorType::NONE);
+        s_cursorSlot = 0;
+        if (from != slot) gh->swapPetActionSlots(from - 1, slot - 1);
+        return 0;
+    }
+    if (s_cursorType != CursorType::NONE || gh->getPetActionSlot(slot - 1) == 0) return 0;
+    s_cursorId = gh->getPetActionSlot(slot - 1);
+    s_cursorSlot = slot;
+    s_cursorBag = -1;
+    setCursorType(L, CursorType::PETACTION);
+    return 0;
+}
 
 /// Change what the cursor is holding, and say so.
 ///
@@ -143,6 +165,7 @@ static void setCursorType(lua_State* L, CursorType type) {
     // cursor between the pickup and the drop, and a leftover would be applied
     // to the next withdrawal - a stack the player never asked to divide.
     if (type != CursorType::GUILDBANK) s_cursorSplit = 0;
+    const CursorType previous = s_cursorType;
     const bool wasCarrying = (s_cursorType != CursorType::NONE);
     const bool nowCarrying = (type != CursorType::NONE);
     s_cursorType = type;
@@ -159,17 +182,48 @@ static void setCursorType(lua_State* L, CursorType type) {
     //
     // Fired on the change rather than on every set: this function is called
     // with the same type repeatedly and the grid would flicker.
+    // putting a guild bank item down (or anything else up) releases its slot's lock.
+    if (previous == CursorType::GUILDBANK && type != CursorType::GUILDBANK && guildBankLockedSlot().first) {
+        guildBankLockedSlot() = {0, 0};
+        engine->fireEvent("GUILDBANK_ITEM_LOCK_CHANGED", {});
+    }
+    // a pet action shows the pet bar's empty slots instead (PetActionBarFrame's PET_BAR_SHOWGRID / _HIDEGRID).
     if (nowCarrying && !wasCarrying) {
-        engine->fireEvent("ACTIONBAR_SHOWGRID", {});
+        engine->fireEvent(type == CursorType::PETACTION ? "PET_BAR_SHOWGRID" : "ACTIONBAR_SHOWGRID", {});
     } else if (wasCarrying && !nowCarrying) {
-        engine->fireEvent("ACTIONBAR_HIDEGRID", {});
+        engine->fireEvent(previous == CursorType::PETACTION ? "PET_BAR_HIDEGRID" : "ACTIONBAR_HIDEGRID", {});
     }
 }
 
 enum class VehicleActionRead { Has,Texture,Info,Usable,Range,Cooldown,Use,Count,Text,HasRange };
+/// P16 4.1900 the override action bar (SPELL_AURA_OVERRIDE_SPELLS, OverrideSpellData): actions 121-130 are the row's spells,
+/// cast as the character's own spells at its target (the authority's script answers them: playerOverrideCast).
+static bool overrideAction(lua_State* L,game::GameHandler* gh,int index,VehicleActionRead kind,int& returns) {
+    if(!gh||index<0||!gh->localOverrideBarActive())return false;
+    const auto spells=gh->localOverrideSpells();
+    const uint32_t spell=index<10?spells[size_t(index)]:0;returns=1;
+    switch(kind) {
+    case VehicleActionRead::Has:lua_pushboolean(L,spell!=0);break;
+    case VehicleActionRead::Texture: {
+        const auto path=spell?gh->getSpellIconPath(spell):std::string{};
+        if(path.empty())lua_pushnil(L);else lua_pushstring(L,path.c_str());break;
+    }
+    case VehicleActionRead::Info:
+        returns=0;if(spell){lua_pushstring(L,"spell");lua_pushnumber(L,spell);lua_pushstring(L,"spell");lua_pushnumber(L,spell);returns=4;}break;
+    case VehicleActionRead::Usable:lua_pushboolean(L,spell!=0);lua_pushboolean(L,0);returns=2;break;
+    case VehicleActionRead::Range:lua_pushnil(L);break;
+    case VehicleActionRead::Cooldown:lua_pushnumber(L,0);lua_pushnumber(L,0);lua_pushnumber(L,1);returns=3;break;
+    case VehicleActionRead::Use:if(spell)gh->castSpell(spell,gh->getTargetGuid());returns=0;break;
+    case VehicleActionRead::Count:lua_pushnumber(L,0);break;
+    case VehicleActionRead::Text:lua_pushnil(L);break;
+    case VehicleActionRead::HasRange:lua_pushboolean(L,0);break;
+    }
+    return true;
+}
 static bool vehicleAction(lua_State* L,VehicleActionRead kind,int& returns) {
     auto* gh=getGameHandler(L);const auto v=localVehicleView(gh?gh->localServiceRealm():nullptr);
     const int index=localVehicleActionIndex(int(luaL_optnumber(L,1,0)));
+    if(!v.active() && index>=0)return overrideAction(L,gh,index,kind,returns);
     if(!v.active() || index<0)return false;
     const auto* a=v.ability(index);returns=1;
     switch(kind) {
@@ -199,6 +253,10 @@ static bool vehicleAction(lua_State* L,VehicleActionRead kind,int& returns) {
         lua_pushnumber(L,remaining?total*.001:0);lua_pushnumber(L,1);returns=3;break;
     }
     case VehicleActionRead::Use:
+#ifndef WOWEE_PS4
+        // a destination ability waits for the ground point the cursor picks (the targeting circle).
+        if(a && game::localVehicleAbilityGroundTargeted(a->hitEntry,a->creditEntry)){gh->beginVehicleGroundTargeting(uint8_t(index),a->spellId);returns=0;break;}
+#endif
         if(a && (!a->projectileSpeed || gh->localVehicleAimSettled()))
             v.realm->useVehicleAbility(uint8_t(index),v.target(index,gh->getTargetGuid()));
         returns=0;break;
@@ -221,6 +279,16 @@ static int lua_HasAction(lua_State* L) {
     }
     lua_pushboolean(L, !bar[slot].isEmpty());
     return 1;
+}
+
+// an equipment set on the action bar or the cursor, by its id.
+static const game::EquipmentSetInfo* equipmentSetById(game::GameHandler* gh, uint32_t setId) {
+    if (!gh) return nullptr;
+    for (const auto& set : gh->getEquipmentSets()) if (set.setId == setId) return &set;
+    return nullptr;
+}
+static std::string equipmentSetIcon(const game::EquipmentSetInfo* set) {
+    return set && !set->iconName.empty() ? "Interface\\Icons\\" + set->iconName : std::string();
 }
 
 // GetActionTexture(slot) → texturePath or nil
@@ -250,16 +318,28 @@ static int lua_GetActionTexture(lua_State* L) {
                 return 1;
             }
         }
+    } else if (action.type == game::ActionBarSlot::EQUIPMENT_SET) {   // 4.1948 the set's own icon
+        const std::string icon = equipmentSetIcon(equipmentSetById(gh, action.id));
+        if (!icon.empty()) { lua_pushstring(L, icon.c_str()); return 1; }
     }
     lua_pushnil(L);
     return 1;
 }
 
 // IsCurrentAction(slot) → boolean
+// a spell action is current while it is being cast or queued as the
+// next-swing attack (CURRENT_MELEE_SPELL); other actions are not tracked.
 static int lua_IsCurrentAction(lua_State* L) {
-    // Currently no "active action" tracking; return false
-    (void)L;
-    lua_pushboolean(L, 0);
+    auto* gh = getGameHandler(L);
+    const int slot = static_cast<int>(luaL_checknumber(L, 1)) - 1;
+    bool current = false;
+    if (gh) {
+        const auto& bar = gh->getActionBar();
+        if (slot >= 0 && slot < static_cast<int>(bar.size()) && !bar[slot].isEmpty() &&
+            bar[slot].type == game::ActionBarSlot::SPELL && bar[slot].id)
+            current = gh->getCurrentCastSpellId() == bar[slot].id || gh->getQueuedMeleeSpellId() == bar[slot].id;
+    }
+    lua_pushboolean(L, current ? 1 : 0);
     return 1;
 }
 
@@ -385,6 +465,13 @@ static int lua_GetActionInfo(lua_State* L) {
             lua_pushnumber(L, action.id);
             lua_pushstring(L, "macro");
             return 3;
+        case game::ActionBarSlot::EQUIPMENT_SET: {   // 4.1948 "equipmentset" and the set's name
+            const auto* set = equipmentSetById(gh, action.id);
+            if (!set) return 0;
+            lua_pushstring(L, "equipmentset");
+            lua_pushstring(L, set->name.c_str());
+            return 2;
+        }
         default:
             return 0;
     }
@@ -506,6 +593,11 @@ static int lua_UseAction(lua_State* L) {
         }
     } else if (action.type == game::ActionBarSlot::ITEM && action.id != 0) {
         gh->useItemById(action.id);
+    } else if (action.type == game::ActionBarSlot::EQUIPMENT_SET) {
+        // the stock client does not equip a set button itself: it raises WEAR_EQUIPMENT_SET(name), and
+        // EquipmentManager.lua:44 runs EquipmentManager_EquipSet - the locked-item and casting checks, then
+        // UseEquipmentSet (CMSG_EQUIPMENT_SET_USE).
+        if (const auto* set = equipmentSetById(gh, action.id)) gh->fireAddonEvent("WEAR_EQUIPMENT_SET", {set->name});
     }
     // Macro execution requires GameScreen context; not available from pure Lua API
     return 0;
@@ -573,6 +665,17 @@ static int lua_GetCursorInfo(lua_State* L) {
             lua_pushstring(L, "money");
             lua_pushnumber(L, static_cast<lua_Number>(s_cursorMoney));
             return 2;
+        case CursorType::PETACTION:
+            lua_pushstring(L, "petaction");
+            lua_pushnumber(L, s_cursorSlot);
+            return 2;
+        case CursorType::EQUIPMENTSET:   // 4.1948 "equipmentset" and the set's name
+            if (const auto* set = equipmentSetById(getGameHandler(L), s_cursorId)) {
+                lua_pushstring(L, "equipmentset");
+                lua_pushstring(L, set->name.c_str());
+                return 2;
+            }
+            return 0;
         case CursorType::MERCHANT:
             // containerframe.lua branches on this exact string to decide
             // whether a click in a bag is a purchase.
@@ -618,7 +721,7 @@ static int lua_PickupAction(lua_State* L) {
     if (!gh) return 0;
     reconcileLocalSpellCursor(L,gh);
     int slot = static_cast<int>(luaL_checknumber(L, 1));
-    if(localVehicleView(gh->localServiceRealm()).active() && localVehicleActionIndex(slot)>=0)return 0;
+    if(gh->localBonusPageActive() && localVehicleActionIndex(slot)>=0)return 0;
     const auto& bar = gh->getActionBar();
     if (slot < 1 || slot > static_cast<int>(bar.size())) return 0;
 
@@ -632,11 +735,13 @@ static int lua_PickupAction(lua_State* L) {
     const auto typeForCursor = [](CursorType c) {
         return c == CursorType::SPELL ? game::ActionBarSlot::SPELL
              : c == CursorType::ITEM  ? game::ActionBarSlot::ITEM
+             : c == CursorType::EQUIPMENTSET ? game::ActionBarSlot::EQUIPMENT_SET
                                       : game::ActionBarSlot::MACRO;
     };
-    const bool holding = heldId != 0 &&
-                         (held == CursorType::SPELL || held == CursorType::ITEM ||
-                          held == CursorType::MACRO);
+    // A set's id may be 0 (AzerothCore numbers them from 0), so it is held whatever the id.
+    const bool holding = (heldId != 0 &&
+                          (held == CursorType::SPELL || held == CursorType::ITEM ||
+                           held == CursorType::MACRO)) || held == CursorType::EQUIPMENTSET;
 
     if (holding) {
         gh->setActionBarSlot(slot - 1, typeForCursor(held), heldId);
@@ -651,6 +756,7 @@ static int lua_PickupAction(lua_State* L) {
         // plain pick-up.
         setCursorType(L, (existing.type == game::ActionBarSlot::SPELL) ? CursorType::SPELL :
                        (existing.type == game::ActionBarSlot::ITEM)  ? CursorType::ITEM :
+                       (existing.type == game::ActionBarSlot::EQUIPMENT_SET) ? CursorType::EQUIPMENTSET :
                        CursorType::MACRO);
         s_cursorId = existing.id;
         s_cursorSlot = slot;
@@ -680,11 +786,30 @@ static int lua_PickupAction(lua_State* L) {
             const auto* info = gh->getItemInfo(existing.id);
             wowee::ui::frameXmlSetCursorItem(
                 info ? gh->getItemIconPath(info->displayInfoId) : std::string());
+        } else if (existing.type == game::ActionBarSlot::EQUIPMENT_SET) {
+            wowee::ui::frameXmlSetCursorItem(equipmentSetIcon(equipmentSetById(gh, existing.id)));
         } else {
             wowee::ui::frameXmlSetCursorItem(std::string());
         }
     } else {
         clearCursorItem(L);
+    }
+    return 0;
+}
+
+// PickupEquipmentSetByName(name) - a gear set's button dragged (PaperDollFrame.xml:137): the set rides the cursor to
+// an action bar, where PlaceAction makes it a set button (4.1948).
+static int lua_PickupEquipmentSetByName(lua_State* L) {
+    auto* gh = getGameHandler(L);
+    const char* name = luaL_optstring(L, 1, "");
+    if (!gh) return 0;
+    for (const auto& set : gh->getEquipmentSets()) {
+        if (set.name != name) continue;
+        clearCursorItem(L);
+        s_cursorId = set.setId;
+        setCursorType(L, CursorType::EQUIPMENTSET);
+        wowee::ui::frameXmlSetCursorItem(equipmentSetIcon(&set));
+        return 0;
     }
     return 0;
 }
@@ -695,7 +820,7 @@ static int lua_PlaceAction(lua_State* L) {
     if (!gh) return 0;
     reconcileLocalSpellCursor(L,gh);
     int slot = static_cast<int>(luaL_checknumber(L, 1));
-    if(localVehicleView(gh->localServiceRealm()).active() && localVehicleActionIndex(slot)>=0)return 0;
+    if(gh->localBonusPageActive() && localVehicleActionIndex(slot)>=0)return 0;
     if (slot < 1 || slot > static_cast<int>(gh->getActionBar().size())) return 0;
     if (s_cursorType == CursorType::SPELL && s_cursorId != 0) {
         gh->setActionBarSlot(slot - 1, game::ActionBarSlot::SPELL, s_cursorId);
@@ -703,6 +828,8 @@ static int lua_PlaceAction(lua_State* L) {
         gh->setActionBarSlot(slot - 1, game::ActionBarSlot::ITEM, s_cursorId);
     } else if (s_cursorType == CursorType::MACRO && s_cursorId != 0) {
         gh->setActionBarSlot(slot - 1, game::ActionBarSlot::MACRO, s_cursorId);
+    } else if (s_cursorType == CursorType::EQUIPMENTSET) {   // 4.1948
+        gh->setActionBarSlot(slot - 1, game::ActionBarSlot::EQUIPMENT_SET, s_cursorId);
     }
     clearCursorItem(L);
     return 0;
@@ -799,7 +926,11 @@ static int lua_PlaceGlyphInSocket(lua_State* L) {
     const int socket = static_cast<int>(luaL_optnumber(L, 1, 0));
     if (!gh || socket < 1 || socket > game::GameHandler::MAX_GLYPH_SLOTS) return 0;
     uint8_t bag = 0, slot = 0;
-    if (!cursorWireSlot(bag, slot)) return 0;   // nothing held: nothing to place
+    if (!cursorWireSlot(bag, slot)) {
+        // 2.89: a glyph armed by using it from the bags rather than held.
+        if (gh->pendingGlyphItem()) gh->placePendingGlyph(static_cast<uint32_t>(socket - 1));
+        return 0;
+    }
     gh->placeGlyphFromBag(bag, slot, static_cast<uint32_t>(socket - 1));
     setCursorType(L, CursorType::NONE);
     return 0;
@@ -848,6 +979,9 @@ static int lua_PickupGuildBankItem(lua_State* L) {
         s_cursorId = it.itemEntry;
         s_cursorBag = tab;
         s_cursorSlot = slot;
+        // the slot is locked while its item rides the cursor (GetGuildBankItemInfo's third answer).
+        guildBankLockedSlot() = {tab, slot};
+        gh->fireAddonEvent("GUILDBANK_ITEM_LOCK_CHANGED", {});
         s_cursorSplit = 0;   // the whole stack, unless SplitGuildBankItem says otherwise
         const auto* info = gh->getItemInfo(it.itemEntry);
         wowee::ui::frameXmlSetCursorItem(
@@ -941,6 +1075,12 @@ static bool cursorWireSlot(uint8_t& bag, uint8_t& slot) {
 
 /// Put the cursor down.
 static void clearCursorItem(lua_State* L) {
+    // an item leaving the cursor releases the slot it was lifted from: ITEM_UNLOCKED(invSlot) for a worn one,
+    // (bag, slot) for a bag's - the slot ITEM_LOCK_CHANGED announced locked. EquipmentManager.lua:47 clears the
+    // SLOT_LOCKED marks its swaps leave on those slots on it; without it the next swap through the same slot waits
+    // forever. The stock client raises it when the server's move lands; here the lock is the cursor's.
+    const CursorItemSlot held = cursorItemSlot();
+    const bool releasesSlot = s_cursorType == CursorType::ITEM && (held.equipped ? held.slot > 0 : held.bag >= 0);
     s_cursorMoney = 0;
     s_cursorSplit = 0;
     s_cursorId = 0;
@@ -949,6 +1089,12 @@ static void clearCursorItem(lua_State* L) {
     wowee::ui::frameXmlSetCursorItem(std::string());
     cursorItemSlot() = {};
     setCursorType(L, CursorType::NONE);
+    if (releasesSlot) {
+        if (auto* gh = getGameHandler(L))
+            gh->fireAddonEvent("ITEM_UNLOCKED", held.equipped
+                ? std::vector<std::string>{std::to_string(held.slot)}
+                : std::vector<std::string>{std::to_string(held.bag), std::to_string(held.slot)});
+    }
 }
 
 static bool droppedItemFromNowhere(lua_State* L) {
@@ -1035,6 +1181,15 @@ bool boughtHeldMerchantItem(lua_State* L) {
 ///
 /// Split out of lua_PickupContainerItem so PickupItem can reach it. Writing the
 /// cursor twice is how one of them would come to set the icon and the other not.
+// the display of the item on the cursor, for its put-down sound.
+static uint32_t s_cursorDisplayId = 0;
+static void playItemCursorSound(lua_State* L, uint32_t displayId, bool putDown) {
+    if (!displayId) return;
+    auto* svc = getLuaServices(L);
+    auto* ac = svc ? svc->audioCoordinator : nullptr;
+    if (auto* sfx = ac ? ac->getUiSoundManager() : nullptr) sfx->playItemGroupSound(displayId, putDown);
+}
+
 static void pickupFromContainerSlot(lua_State* L, game::GameHandler* gh,
                                     int bag, int slot) {
     const auto& inv = gh->getInventory();
@@ -1044,8 +1199,9 @@ static void pickupFromContainerSlot(lua_State* L, game::GameHandler* gh,
     // PickupContainerItem(BANK_CONTAINER, self:GetID()). Missing them, the bank
     // answered "nothing there to pick up" for every square that had something
     // in it.
-    const game::ItemSlot* itemSlot = gh->isLocalExploration() && bag==0
-        ? gh->localBagSlot(slot-1) : containerItemSlot(inv, bag, slot);
+    const int localCell = gh->isLocalExploration() ? gh->localContainerCell(bag, slot) : -1; // 4.1004 the bags too
+    const game::ItemSlot* itemSlot = gh->isLocalExploration() && ((bag>=0 && bag<=4) || bag==-2)
+        ? (localCell>=0 ? gh->localBagSlot(localCell) : nullptr) : containerItemSlot(inv, bag, slot);
     if (itemSlot && !itemSlot->empty()) {
         setCursorType(L, CursorType::ITEM);
         s_cursorId = itemSlot->item.itemId;
@@ -1060,6 +1216,9 @@ static void pickupFromContainerSlot(lua_State* L, game::GameHandler* gh,
         wowee::ui::frameXmlSetCursorItem(
             displayId ? gh->getItemIconPath(displayId) : std::string());
         cursorItemSlot() = {bag, slot, false};
+        // the item's own pick-up sound (ItemDisplayInfo GroupSoundIndex -> ItemGroupSounds).
+        s_cursorDisplayId = displayId;
+        playItemCursorSound(L, displayId, false);
         // The slot draws greyed while its item is on the cursor, which is how a
         // bag shows that something has been picked up out of it.
         gh->fireAddonEvent("ITEM_LOCK_CHANGED",
@@ -1217,6 +1376,7 @@ static int lua_PickupContainerItem(lua_State* L) {
         }
 
         const int wasBag = s_cursorBag, wasSlot = s_cursorSlot;
+        playItemCursorSound(L, s_cursorDisplayId, true);   // 4.1894 the held item's put-down sound
         // Part of a stack moves as a split rather than a swap: a swap would
         // send the whole thing, which is not what was picked up.
         if (s_cursorSplit > 0) {
@@ -1388,6 +1548,18 @@ static int lua_PickupInventoryItem(lua_State* L) {
     // Carrying something: equip it here, which is the other half of the drag.
     uint8_t srcBag = 0, srcSlot = 0;
     if (cursorWireSlot(srcBag, srcSlot)) {
+        // an item that binds when worn asks first: UIParent's EQUIP_BIND_CONFIRM (slot) shows the EQUIP_BIND
+        // popup, whose accept is EquipPendingItem - the move held back until then (AUTOEQUIP_BIND_CONFIRM is the
+        // right-click form).
+        const bool fromBags = !cursorItemSlot().equipped && s_cursorSlot >= 1;
+        const bool binds = fromBags && ((s_cursorBag == 0 && gh->equipWouldBindFromBackpack(s_cursorSlot - 1)) ||
+                                        (s_cursorBag >= 1 && s_cursorBag <= 4 && gh->equipWouldBindFromBag(s_cursorBag - 1, s_cursorSlot - 1)));
+        if (binds && slot <= 19) {
+            gh->setPendingEquipSwap(srcBag, srcSlot, static_cast<uint8_t>(slot - 1));
+            clearCursorItem(L);
+            gh->fireAddonEvent("EQUIP_BIND_CONFIRM", {std::to_string(slot)});
+            return 0;
+        }
         gh->swapContainerItems(srcBag, srcSlot, 0xFF,
                                static_cast<uint8_t>(slot - 1));
         clearCursorItem(L);
@@ -1611,31 +1783,41 @@ static int lua_SetModifiedClick(lua_State* L) {
 // live here. The peer's side is read-only: a trade slot of theirs can be looked
 // at and not touched, so clicking one does nothing rather than pretending.
 
+// GetTradePlayerItemInfo(i) -> name, texture, numItems, isUsable, enchantment
+// GetTradeTargetItemInfo(i) -> name, texture, numItems, quality, isUsable, enchantment (TradeFrame.lua:68/96)
+//
+// the enchantment is slot 7's: the name of the spell set to be cast on that "will not be traded" item when the
+// trade completes - the partner's on this player's item, this player's on the partner's - which TradeFrame writes in
+// green under it. The target form also answers its quality, which it left out, so isUsable read the quality's place.
 static int pushTradeSlot(lua_State* L, game::GameHandler* gh,
-                         const game::GameHandler::TradeSlot& slot) {
+                         const game::GameHandler::TradeSlot& slot, bool target, int index) {
     if (!slot.occupied || slot.itemId == 0) { return luaReturnNil(L); }
     const auto* info = gh->getItemInfo(slot.itemId);
     lua_pushstring(L, info ? info->name.c_str() : "");
     lua_pushstring(L, gh->getItemIconPath(
         info && info->displayInfoId ? info->displayInfoId : slot.displayId).c_str());
     lua_pushnumber(L, slot.stackCount);
+    if (target) lua_pushnumber(L, info ? info->quality : 1);
     lua_pushboolean(L, 1);       // isUsable
-    lua_pushnil(L);              // enchantment: not carried by the trade packet
-    return 5;
+    const uint32_t spell = index == game::GameHandler::TRADE_SLOT_COUNT
+        ? (target ? gh->getTradeSpellOnPeerItem() : gh->getTradeSpellOnMyItem()) : 0;
+    const std::string& spellName = spell ? gh->getSpellName(spell) : std::string();
+    if (!spellName.empty()) lua_pushstring(L, spellName.c_str()); else lua_pushnil(L);
+    return target ? 6 : 5;
 }
 
 static int lua_GetTradePlayerItemInfo(lua_State* L) {
     auto* gh = getGameHandler(L);
     const int i = static_cast<int>(luaL_optnumber(L, 1, 0));
     if (!gh || i < 1 || i > game::GameHandler::TRADE_SLOT_COUNT) { return luaReturnNil(L); }
-    return pushTradeSlot(L, gh, gh->getMyTradeSlots()[i - 1]);
+    return pushTradeSlot(L, gh, gh->getMyTradeSlots()[i - 1], false, i);
 }
 
 static int lua_GetTradeTargetItemInfo(lua_State* L) {
     auto* gh = getGameHandler(L);
     const int i = static_cast<int>(luaL_optnumber(L, 1, 0));
     if (!gh || i < 1 || i > game::GameHandler::TRADE_SLOT_COUNT) { return luaReturnNil(L); }
-    return pushTradeSlot(L, gh, gh->getPeerTradeSlots()[i - 1]);
+    return pushTradeSlot(L, gh, gh->getPeerTradeSlots()[i - 1], true, i);
 }
 
 static int pushTradeLink(lua_State* L, game::GameHandler* gh,
@@ -1684,8 +1866,32 @@ static int lua_ClickTradeButton(lua_State* L) {
     return 0;
 }
 
-// The other side's slots belong to the other player.
-static int lua_ClickTargetTradeButton(lua_State* L) { (void)L; return 0; }
+// The other side's slots belong to the other player - all but what an enchanter does to the seventh, the item they
+// keep: 4.1945 a spell waiting for its item (an enchant formula's cursor) is cast at it there.
+static int lua_ClickTargetTradeButton(lua_State* L) {
+    auto* gh = getGameHandler(L);
+    const int i = static_cast<int>(luaL_optnumber(L, 1, 0));
+    if (gh && i == game::GameHandler::TRADE_SLOT_COUNT && gh->isAwaitingItemTarget()) gh->castOnTradeTargetItem();
+    return 0;
+}
+
+// 4.1954 __WoweeShowCompareTooltip(slot, index) - the SHOW_COMPARE_TOOLTIP(inventorySlot, shoppingTooltipIndex) the
+// client's SetHyperlinkCompareItem raises for the worn item it compared against. This interface implements that
+// method in Lua (lua_engine.cpp), which calls here at the end of a successful comparison.
+static int lua_WoweeShowCompareTooltip(lua_State* L) {
+    auto* gh = getGameHandler(L);
+    const int slot = static_cast<int>(luaL_optnumber(L, 1, 0));
+    const int index = static_cast<int>(luaL_optnumber(L, 2, 1));
+    if (gh && slot >= 1 && slot <= 19)
+        gh->fireAddonEvent("SHOW_COMPARE_TOOLTIP", {std::to_string(slot), std::to_string(index)});
+    return 0;
+}
+
+// TRADE_REPLACE_ENCHANT's Yes (StaticPopup.lua:2359).
+static int lua_ReplaceTradeEnchant(lua_State* L) {
+    if (auto* gh = getGameHandler(L)) gh->replaceTradeEnchant();
+    return 0;
+}
 
 static int lua_SetTradeMoney(lua_State* L) {
     auto* gh = getGameHandler(L);
@@ -1818,25 +2024,32 @@ std::optional<std::string> liveKeyFor(const std::string& command) {
 /// listens rather than restated here - a second copy would be wrong the moment
 /// either side moved. Commands the client has no action for keep their retail
 /// default, so the list reads correctly even where nothing acts on it yet.
+/// The keys the client's own code polls for the commands it performs itself
+/// (clientActsOnBinding): movement and the action bar, Tab targeting, Enter and
+/// slash for chat, Z to sheathe. `listed` rows seed the bindings list too.
+struct ClientDefaultKey { const char* command; const char* key; bool listed; };
+constexpr ClientDefaultKey kClientDefaultKeys[] = {
+    {"MOVEFORWARD", "W", true},   {"MOVEBACKWARD", "S", true},
+    {"TURNLEFT", "A", true},      {"TURNRIGHT", "D", true},
+    {"STRAFELEFT", "Q", true},    {"STRAFERIGHT", "E", true},
+    {"JUMP", "SPACE", true},      {"TOGGLEAUTORUN", "NUMLOCK", true},
+    {"TOGGLEGAMEMENU", "ESCAPE", true},
+    {"SCREENSHOT", "PRINTSCREEN", true},
+    {"ACTIONBUTTON1", "1", true}, {"ACTIONBUTTON2", "2", true},
+    {"ACTIONBUTTON3", "3", true}, {"ACTIONBUTTON4", "4", true},
+    {"ACTIONBUTTON5", "5", true}, {"ACTIONBUTTON6", "6", true},
+    {"ACTIONBUTTON7", "7", true}, {"ACTIONBUTTON8", "8", true},
+    {"ACTIONBUTTON9", "9", true}, {"ACTIONBUTTON10", "0", true},
+    {"ACTIONBUTTON11", "-", true},{"ACTIONBUTTON12", "=", true},
+    {"TARGETNEARESTENEMY", "TAB", false}, {"OPENCHAT", "ENTER", false},
+    {"OPENCHATSLASH", "/", false},        {"TOGGLESHEATH", "Z", false},
+};
+
 void seedBindingDefaults() {
     auto& keys = bindingKeys();
     if (!keys.empty()) return;
 
-    static const struct { const char* command; const char* key; } kDefaults[] = {
-        {"MOVEFORWARD", "W"},   {"MOVEBACKWARD", "S"},
-        {"TURNLEFT", "A"},      {"TURNRIGHT", "D"},
-        {"STRAFELEFT", "Q"},    {"STRAFERIGHT", "E"},
-        {"JUMP", "SPACE"},      {"TOGGLEAUTORUN", "NUMLOCK"},
-        {"TOGGLEGAMEMENU", "ESCAPE"},
-        {"SCREENSHOT", "PRINTSCREEN"},
-        {"ACTIONBUTTON1", "1"}, {"ACTIONBUTTON2", "2"},
-        {"ACTIONBUTTON3", "3"}, {"ACTIONBUTTON4", "4"},
-        {"ACTIONBUTTON5", "5"}, {"ACTIONBUTTON6", "6"},
-        {"ACTIONBUTTON7", "7"}, {"ACTIONBUTTON8", "8"},
-        {"ACTIONBUTTON9", "9"}, {"ACTIONBUTTON10", "0"},
-        {"ACTIONBUTTON11", "-"},{"ACTIONBUTTON12", "="},
-    };
-    for (const auto& d : kDefaults) keys[d.command] = {d.key, ""};
+    for (const auto& d : kClientDefaultKeys) if (d.listed) keys[d.command] = {d.key, ""};
 
     // Where a command corresponds to something the client really does, the key
     // shown is the one it really answers to.
@@ -1901,9 +2114,46 @@ bool clientActsOnBinding(const std::string& command) {
     return false;
 }
 
+// the realm's account data for the key bindings (bindings-cache.wtf: the account's slot 2, then the
+// character's slot 3 over it, as the reference client layers CHARACTER_BINDINGS over ACCOUNT_BINDINGS). Applied once
+// per copy the server sends; a key moves off whatever held it first, as SetBinding does.
+static uint32_t s_appliedBindingRevision[2] = {0, 0};
+static void applyAccountBindings(lua_State* L) {
+    auto* gh = getGameHandler(L);
+    if (!gh) return;
+    namespace ad = wowee::game::account_data;
+    bool changed = false;
+    for (uint32_t slot : {uint32_t(ad::GlobalBindings), uint32_t(ad::CharacterBindings)}) {
+        const uint32_t revision = gh->getAccountDataRevision(slot);
+        uint32_t& applied = s_appliedBindingRevision[slot - ad::GlobalBindings];
+        if (revision == applied) continue;
+        applied = revision;
+        const auto& data = gh->getAccountDataSlot(slot);
+        if (!data.loaded) continue;
+        const auto rows = ad::parseBindings(data.data);
+        if (rows.empty()) continue;
+        std::map<std::string, std::array<std::string, 2>> fresh;
+        for (const auto& [key, command] : rows) {
+            auto& keys = fresh[command];
+            if (keys[0].empty()) keys[0] = key; else if (keys[1].empty() && keys[0] != key) keys[1] = key;
+        }
+        for (auto& [command, keys] : fresh) {
+            for (auto& [existing, held] : bindingKeys())
+                for (std::string& k : held) if (existing != command && !k.empty() && (k == keys[0] || k == keys[1])) {
+                    k.clear(); pushBindingToClient(existing, held[0].empty() ? held[1] : held[0]);
+                }
+            bindingKeys()[command] = keys;
+            pushBindingToClient(command, keys[0]);
+        }
+        changed = true;
+    }
+    if (changed) gh->fireAddonEvent("UPDATE_BINDINGS", {});
+}
+
 // GetBindingKey(command) → key1, key2 (or nil)
 static int lua_GetBindingKey(lua_State* L) {
     seedBindingDefaults();
+    applyAccountBindings(L);
     const std::string command = luaL_checkstring(L, 1);
     if (auto live = liveKeyFor(command)) {
         lua_pushstring(L, live->c_str());
@@ -1918,17 +2168,12 @@ static int lua_GetBindingKey(lua_State* L) {
     return 2;
 }
 
-// GetBindingAction(key) → command (or nil)
+// GetBindingAction(key[, checkOverride]) → command (or nil). With checkOverride
+// the override layer answers first, as it does for a keypress.
 static int lua_GetBindingAction(lua_State* L) {
-    seedBindingDefaults();
-    const std::string key = luaL_checkstring(L, 1);
-    for (const auto& [command, keys] : bindingKeys()) {
-        if (keys[0] == key || keys[1] == key) {
-            lua_pushstring(L, command.c_str());
-            return 1;
-        }
-    }
-    lua_pushnil(L);
+    const std::string command =
+        bindingCommandForKey(L, luaL_checkstring(L, 1), lua_toboolean(L, 2) != 0, nullptr);
+    if (command.empty()) lua_pushnil(L); else lua_pushstring(L, command.c_str());
     return 1;
 }
 
@@ -1942,6 +2187,7 @@ static int lua_GetNumBindings(lua_State* L) {
 // "HEADER_MOVEMENT" with no keys, which is how the UI tells the two apart.
 static int lua_GetBinding(lua_State* L) {
     seedBindingDefaults();
+    applyAccountBindings(L);
     const int index = static_cast<int>(luaL_checkinteger(L, 1));
     const std::string command = bindingAt(L, index);
     if (command.empty()) { lua_pushnil(L); return 1; }
@@ -1963,8 +2209,20 @@ static int lua_GetBinding(lua_State* L) {
 // which is how the UI unbinds.
 static int lua_SetBinding(lua_State* L) {
     seedBindingDefaults();
+    applyAccountBindings(L);
     const std::string key = luaL_checkstring(L, 1);
     const char* command = lua_isnoneornil(L, 2) ? nullptr : luaL_checkstring(L, 2);
+    // Binding a key to the command that already holds it changes nothing and
+    // is not announced: ConsolePort re-applies its calibration (one SetBinding
+    // per pad button) from its own UPDATE_BINDINGS handler, and announcing that
+    // would have it do so again every frame.
+    if (command) {
+        const auto held = bindingKeys().find(command);
+        if (held != bindingKeys().end() && (held->second[0] == key || held->second[1] == key)) {
+            lua_pushboolean(L, 1);
+            return 1;
+        }
+    }
 
     // A key belongs to one command at a time, so it leaves the one that had it
     // before it joins another - otherwise both claim it and which one answers
@@ -1995,7 +2253,6 @@ static int lua_SetBinding(lua_State* L) {
 
 // SaveBindings(which) → writes what is bound where, for the next run
 static int lua_SaveBindings(lua_State* L) {
-    (void)L;
     const std::string path = bindingsFilePath();
     std::error_code ec;
     std::filesystem::create_directories(
@@ -2010,6 +2267,14 @@ static int lua_SaveBindings(lua_State* L) {
         // so a command that lost one is recorded as having lost it.
         out << command << "=" << keys[0] << "," << keys[1] << "\n";
     }
+    // and to the realm's account data, the set SaveBindings was asked for: ACCOUNT_BINDINGS (1) is the
+    // account's bindings-cache.wtf (slot 2), CHARACTER_BINDINGS (2) the character's (slot 3).
+    if (auto* gh = getGameHandler(L)) {
+        namespace ad = wowee::game::account_data;
+        const int which = static_cast<int>(luaL_optinteger(L, 1, 1));
+        gh->queueAccountDataUpload(which == 2 ? uint32_t(ad::CharacterBindings) : uint32_t(ad::GlobalBindings),
+                                   ad::writeBindings(bindingKeys()));
+    }
     return 0;
 }
 
@@ -2017,6 +2282,7 @@ static int lua_SaveBindings(lua_State* L) {
 static int lua_LoadBindings(lua_State* L) {
     (void)L;
     seedBindingDefaults();
+    applyAccountBindings(L);
     std::ifstream in(bindingsFilePath());
     if (!in) return 0;   // Nothing saved yet is not a failure.
     std::string line;
@@ -2035,39 +2301,347 @@ static int lua_LoadBindings(lua_State* L) {
         // else, and only until the next save overwrites it.
         pushBindingToClient(command, bindingKeys()[command][0]);
     }
+    // a copy the realm sent this session is newer than the file (only newer copies are fetched): it goes
+    // back over what the file restored.
+    s_appliedBindingRevision[0] = s_appliedBindingRevision[1] = 0;
+    applyAccountBindings(L);
     if (auto* gh = getGameHandler(L)) gh->fireAddonEvent("UPDATE_BINDINGS", {});
     return 0;
 }
 
-// RunBinding(command, keystate) → runs what bindings.xml says the command does
+// ---- Override bindings, and what running a binding means ---------------------
+//
+// 3.3.5a keeps a layer above the saved bindings: override bindings, owned by a
+// frame (SetOverrideBinding*, gone with ClearOverrideBindings(owner) and with
+// the UI), the priority ones ahead of the rest. A key answers the newest
+// override that holds it, and only without one its ordinary binding.
+// restrictedframes.lua builds the secure SetBinding*/ClearBindings frame methods
+// on these, and ConsolePort applies its whole controller layout through them
+// (ConsolePort/Config/Binds.lua LoadBindingSet: SetOverrideBinding(handler,
+// false, modifier..key, command)). They used to be accepted and dropped, so no
+// override ever answered a key.
+namespace {
+struct OverrideBinding {
+    const void* owner;
+    bool priority;
+    std::string command;
+    uint64_t order;
+};
+std::map<std::string, std::vector<OverrideBinding>>& overrideBindings() {
+    static std::map<std::string, std::vector<OverrideBinding>> overrides;
+    return overrides;
+}
+uint64_t s_overrideOrder = 0;
+bool s_overridesDirty = false;
+std::string s_overridesAnnounced;
+
+/// The override a key answers to: priority before ordinary, newest first.
+const OverrideBinding* overrideFor(const std::string& key) {
+    auto it = overrideBindings().find(key);
+    if (it == overrideBindings().end()) return nullptr;
+    const OverrideBinding* best = nullptr;
+    for (const auto& o : it->second) {
+        if (!best || o.priority > best->priority ||
+            (o.priority == best->priority && o.order > best->order)) best = &o;
+    }
+    return best;
+}
+
+/// The command for a key as an override would bind it: the key, its owner and
+/// priority are the first three arguments of every SetOverrideBinding* call.
+int setOverride(lua_State* L, const std::string& command) {
+    luaL_checkany(L, 1);
+    const void* owner = lua_topointer(L, 1);
+    const bool priority = lua_toboolean(L, 2) != 0;
+    const std::string key = canonicalBindingKey(luaL_checkstring(L, 3));
+    auto& list = overrideBindings()[key];
+    list.erase(std::remove_if(list.begin(), list.end(),
+                              [owner](const OverrideBinding& o) { return o.owner == owner; }),
+               list.end());
+    if (!command.empty()) list.push_back({owner, priority, command, ++s_overrideOrder});
+    if (list.empty()) overrideBindings().erase(key);
+    s_overridesDirty = true;
+    return 0;
+}
+
+/// The key the client itself polls for a command it performs natively: the
+/// live manager's key for the panels, otherwise the fixed key of the client's
+/// own movement / action bar / targeting code (see kClientAnswers).
+std::string clientKeyForCommand(const std::string& command) {
+    if (auto live = liveKeyFor(command)) return *live;
+    for (const auto& d : kClientDefaultKeys) if (command == d.command) return d.key;
+    return {};
+}
+}  // namespace
+
+std::string canonicalBindingKey(std::string key) {
+    for (char& c : key) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    bool alt = false, ctrl = false, shift = false;
+    for (;;) {
+        if (key.size() > 4 && key.compare(0, 4, "ALT-") == 0) { alt = true; key.erase(0, 4); }
+        else if (key.size() > 5 && key.compare(0, 5, "CTRL-") == 0) { ctrl = true; key.erase(0, 5); }
+        else if (key.size() > 6 && key.compare(0, 6, "SHIFT-") == 0) { shift = true; key.erase(0, 6); }
+        else break;
+    }
+    return std::string(alt ? "ALT-" : "") + (ctrl ? "CTRL-" : "") + (shift ? "SHIFT-" : "") + key;
+}
+
+ClientInputHooks& clientInputHooks() {
+    static ClientInputHooks hooks;
+    return hooks;
+}
+
+std::string bindingCommandForKey(lua_State* L, const std::string& rawKey, bool checkOverride,
+                                 bool* viaOverride) {
+    seedBindingDefaults();
+    applyAccountBindings(L);
+    const std::string key = canonicalBindingKey(rawKey);
+    if (viaOverride) *viaOverride = false;
+    if (checkOverride) {
+        if (const auto* o = overrideFor(key)) {
+            if (viaOverride) *viaOverride = true;
+            return o->command;
+        }
+    }
+    for (const auto& [command, keys] : bindingKeys()) {
+        if ((!keys[0].empty() && canonicalBindingKey(keys[0]) == key) ||
+            (!keys[1].empty() && canonicalBindingKey(keys[1]) == key)) return command;
+    }
+    return {};
+}
+
+void resetOverrideBindings() {
+    overrideBindings().clear();
+    s_overridesDirty = false;
+    s_overridesAnnounced.clear();
+}
+
+void flushOverrideBindingEvents(lua_State* L) {
+    if (!s_overridesDirty) return;
+    s_overridesDirty = false;
+    // UPDATE_BINDINGS once per frame and only for a real change: a binding
+    // set rebuilt to what it already was (ConsolePort clears and re-applies its
+    // whole layout on every UPDATE_BINDINGS) is no change, and announcing it
+    // would have the addon rebuild it again on the next frame, forever.
+    std::string signature;
+    for (const auto& [key, list] : overrideBindings()) {
+        if (const auto* o = overrideFor(key)) signature += key + "=" + o->command + "\n";
+    }
+    if (signature == s_overridesAnnounced) return;
+    s_overridesAnnounced = signature;
+    lua_getfield(L, LUA_REGISTRYINDEX, "wowee_lua_engine");
+    auto* engine = static_cast<LuaEngine*>(lua_touserdata(L, -1));
+    lua_pop(L, 1);
+    if (engine) engine->fireEvent("UPDATE_BINDINGS", {});
+}
+
+bool holdClientBinding(const std::string& command, bool down) {
+    auto& hooks = clientInputHooks();
+    if (!hooks.holdKey) return false;
+    const std::string key = clientKeyForCommand(command);
+    if (key.empty()) return false;
+    hooks.holdKey(key, down);
+    return true;
+}
+
+bool runBindingCommand(lua_State* L, const std::string& command, bool down, bool clientKey) {
+    if (command.empty()) return false;
+    const int top = lua_gettop(L);
+    auto callGlobal = [&](const char* fn, const std::string& a, const char* b, int nb) {
+        lua_getglobal(L, fn);
+        if (!lua_isfunction(L, -1)) { lua_settop(L, top); return false; }
+        lua_pushstring(L, a.c_str());
+        if (nb > 1) lua_pushstring(L, b);
+        if (nb > 2) lua_pushboolean(L, down ? 1 : 0);
+        if (lua_pcall(L, nb, 1, 0) != 0) {
+            LOG_WARNING("Binding ", command, " failed: ", luaL_optstring(L, -1, "?"));
+            lua_settop(L, top);
+            return false;
+        }
+        const bool ran = lua_isnil(L, -1) || lua_toboolean(L, -1) != 0;
+        lua_settop(L, top);
+        return ran;
+    };
+    // The four command shapes the Set*Binding* families write.
+    if (command.compare(0, 6, "CLICK ") == 0) {
+        std::string target = command.substr(6), button = "LeftButton";
+        if (const size_t colon = target.find(':'); colon != std::string::npos) {
+            button = target.substr(colon + 1);
+            target.resize(colon);
+        }
+        return callGlobal("__WoweeClickBinding", target, button.c_str(), 3);
+    }
+    for (const auto& [prefix, fn] : {std::pair<const char*, const char*>{"SPELL ", "CastSpellByName"},
+                                    {"ITEM ", "UseItemByName"}, {"MACRO ", "RunMacro"}}) {
+        const size_t n = std::strlen(prefix);
+        if (command.compare(0, n, prefix) != 0) continue;
+        // Cast, use and run on the press, as the real client does.
+        return down ? callGlobal(fn, command.substr(n), nullptr, 1) : true;
+    }
+    // A command the client performs itself. Through its own key the client's
+    // poll already acts, and running it here too would do it twice; through
+    // any other key - an override, ConsolePort's F11 for JUMP - the client's
+    // key is held for exactly as long as this one, which is what the command
+    // means to the client.
+    if (clientActsOnBinding(command)) {
+        if (clientKey) return false;
+        if (holdClientBinding(command, down)) return true;
+    }
+    lua_getglobal(L, "__WoweeBindingScripts");
+    if (!lua_istable(L, -1)) { lua_settop(L, top); return false; }
+    lua_getfield(L, -1, command.c_str());
+    if (!lua_isfunction(L, -1)) { lua_settop(L, top); return false; }
+    if (!down) {
+        // Only bindings declared runOnUp hear the release (Bindings.xml).
+        lua_getglobal(L, "__WoweeBindingRunOnUp");
+        const bool runOnUp = lua_istable(L, -1) &&
+            (lua_getfield(L, -1, command.c_str()), lua_toboolean(L, -1) != 0);
+        if (!runOnUp) { lua_settop(L, top); return true; }
+        lua_settop(L, top + 2);
+    }
+    lua_pushstring(L, down ? "down" : "up");
+    if (lua_pcall(L, 1, 0, 0) != 0) {
+        LOG_WARNING("Binding ", command, " failed: ", luaL_optstring(L, -1, "?"));
+        lua_settop(L, top);
+        return false;
+    }
+    lua_settop(L, top);
+    return true;
+}
+
+// RunBinding(command, keystate) → runs the command as its key would
 static int lua_RunBinding(lua_State* L) {
     const std::string command = luaL_checkstring(L, 1);
     const char* keystate = lua_isnoneornil(L, 2) ? "down" : luaL_checkstring(L, 2);
-
-    lua_getglobal(L, "__WoweeBindingScripts");
-    if (!lua_istable(L, -1)) { lua_pop(L, 1); return 0; }
-    lua_getfield(L, -1, command.c_str());
-    if (!lua_isfunction(L, -1)) { lua_pop(L, 2); return 0; }
-    lua_pushstring(L, keystate);
-    if (lua_pcall(L, 1, 0, 0) != 0) {
-        LOG_WARNING("Binding ", command, " failed: ",
-                    lua_tostring(L, -1) ? lua_tostring(L, -1) : "?");
-        lua_pop(L, 1);
-    }
-    lua_pop(L, 1);
+    runBindingCommand(L, command, std::strcmp(keystate, "up") != 0, false);
     return 0;
 }
-// The override-binding family, none of which this client implements - only
-// the Click variant was ever *bound*, and the other four raised. They are
-// reached from restrictedframes.lua, the secure-frame machinery behind action
-// buttons and unit frames, so a raise there breaks the frame rather than the
-// binding. Bound alongside it, doing the same nothing.
-static int lua_SetOverrideBindingClick(lua_State* L) { (void)L; return 0; }
-static int lua_SetOverrideBinding(lua_State* L) { (void)L; return 0; }
-static int lua_SetOverrideBindingSpell(lua_State* L) { (void)L; return 0; }
-static int lua_SetOverrideBindingMacro(lua_State* L) { (void)L; return 0; }
-static int lua_SetOverrideBindingItem(lua_State* L) { (void)L; return 0; }
-static int lua_ClearOverrideBindings(lua_State* L) { (void)L; return 0; }
+
+// SetOverrideBinding(owner, isPriority, key, command) - nil command clears it.
+static int lua_SetOverrideBinding(lua_State* L) {
+    return setOverride(L, lua_isnoneornil(L, 4) ? std::string() : std::string(luaL_checkstring(L, 4)));
+}
+// SetOverrideBindingClick(owner, isPriority, key, buttonName[, mouseButton])
+static int lua_SetOverrideBindingClick(lua_State* L) {
+    if (lua_isnoneornil(L, 4)) return setOverride(L, {});
+    return setOverride(L, std::string("CLICK ") + luaL_checkstring(L, 4) + ":" +
+                              luaL_optstring(L, 5, "LeftButton"));
+}
+static int lua_SetOverrideBindingSpell(lua_State* L) {
+    return setOverride(L, lua_isnoneornil(L, 4) ? std::string() : "SPELL " + std::string(luaL_checkstring(L, 4)));
+}
+static int lua_SetOverrideBindingMacro(lua_State* L) {
+    return setOverride(L, lua_isnoneornil(L, 4) ? std::string() : "MACRO " + std::string(luaL_checkstring(L, 4)));
+}
+static int lua_SetOverrideBindingItem(lua_State* L) {
+    return setOverride(L, lua_isnoneornil(L, 4) ? std::string() : "ITEM " + std::string(luaL_checkstring(L, 4)));
+}
+// ClearOverrideBindings(owner) - every override this owner holds.
+static int lua_ClearOverrideBindings(lua_State* L) {
+    luaL_checkany(L, 1);
+    const void* owner = lua_topointer(L, 1);
+    for (auto it = overrideBindings().begin(); it != overrideBindings().end();) {
+        auto& list = it->second;
+        const size_t before = list.size();
+        list.erase(std::remove_if(list.begin(), list.end(),
+                                  [owner](const OverrideBinding& o) { return o.owner == owner; }),
+                   list.end());
+        if (list.size() != before) s_overridesDirty = true;
+        it = list.empty() ? overrideBindings().erase(it) : std::next(it);
+    }
+    return 0;
+}
+// SetBindingClick/Spell/Item/Macro(key, target[, mouseButton]) - the saved
+// binding layer's own forms of the same four command shapes.
+static int setBindingTo(lua_State* L, const std::string& command) {
+    const std::string key = luaL_checkstring(L, 1);
+    lua_settop(L, 0);
+    lua_pushstring(L, key.c_str());
+    lua_pushstring(L, command.c_str());
+    return lua_SetBinding(L);
+}
+static int lua_SetBindingClick(lua_State* L) {
+    return setBindingTo(L, std::string("CLICK ") + luaL_checkstring(L, 2) + ":" + luaL_optstring(L, 3, "LeftButton"));
+}
+static int lua_SetBindingSpell(lua_State* L) { return setBindingTo(L, "SPELL " + std::string(luaL_checkstring(L, 2))); }
+static int lua_SetBindingItem(lua_State* L) { return setBindingTo(L, "ITEM " + std::string(luaL_checkstring(L, 2))); }
+static int lua_SetBindingMacro(lua_State* L) { return setBindingTo(L, "MACRO " + std::string(luaL_checkstring(L, 2))); }
+
+// The movement, camera and mouse-look calls behind Bindings.xml's own scripts
+// (MOVEFORWARD runs MoveForwardStart, JUMP runs JumpOrAscendStart, ...). This
+// client polls those keys itself, so each call holds the client's key for the
+// command until its Stop - the same thing the key does. They were no-ops, so a
+// binding, a macro or an addon (ConsolePort hooks them for its camera) reached
+// nothing.
+static int holdFromLua(lua_State* L, const char* command, bool down) {
+    (void)L;
+    holdClientBinding(command, down);
+    return 0;
+}
+#define WOWEE_HOLD(name, command, down) \
+    static int lua_##name(lua_State* L) { return holdFromLua(L, command, down); }
+WOWEE_HOLD(MoveForwardStart, "MOVEFORWARD", true)   WOWEE_HOLD(MoveForwardStop, "MOVEFORWARD", false)
+WOWEE_HOLD(MoveBackwardStart, "MOVEBACKWARD", true) WOWEE_HOLD(MoveBackwardStop, "MOVEBACKWARD", false)
+WOWEE_HOLD(TurnLeftStart, "TURNLEFT", true)         WOWEE_HOLD(TurnLeftStop, "TURNLEFT", false)
+WOWEE_HOLD(TurnRightStart, "TURNRIGHT", true)       WOWEE_HOLD(TurnRightStop, "TURNRIGHT", false)
+WOWEE_HOLD(StrafeLeftStart, "STRAFELEFT", true)     WOWEE_HOLD(StrafeLeftStop, "STRAFELEFT", false)
+WOWEE_HOLD(StrafeRightStart, "STRAFERIGHT", true)   WOWEE_HOLD(StrafeRightStop, "STRAFERIGHT", false)
+WOWEE_HOLD(JumpOrAscendStart, "JUMP", true)         WOWEE_HOLD(AscendStop, "JUMP", false)
+#undef WOWEE_HOLD
+// ToggleAutoRun() is one press of the autorun key.
+static int lua_ToggleAutoRun(lua_State* L) {
+    holdClientBinding("TOGGLEAUTORUN", true);
+    holdClientBinding("TOGGLEAUTORUN", false);
+    (void)L;
+    return 0;
+}
+// MouselookStart/MouselookStop/IsMouselooking - the camera follows the mouse
+// (on the pad: the right stick turns the camera rather than moving a cursor).
+static bool s_mouselook = false;
+static int lua_MouselookStart(lua_State* L) {
+    (void)L;
+    s_mouselook = true;
+    if (clientInputHooks().setMouselook) clientInputHooks().setMouselook(true);
+    return 0;
+}
+static int lua_MouselookStop(lua_State* L) {
+    (void)L;
+    s_mouselook = false;
+    if (clientInputHooks().setMouselook) clientInputHooks().setMouselook(false);
+    return 0;
+}
+static int lua_IsMouselooking(lua_State* L) {
+    const bool on = clientInputHooks().mouselooking ? clientInputHooks().mouselooking() : s_mouselook;
+    lua_pushboolean(L, on ? 1 : 0);
+    return 1;
+}
+// CameraZoomIn(increment) / CameraZoomOut(increment) - yards, toward or away
+// from the player, within the camera's own limits.
+static int zoomCamera(lua_State* L, float sign) {
+    const float yards = static_cast<float>(luaL_optnumber(L, 1, 1.0));
+    if (auto* svc = getLuaServices(L); svc && svc->zoomCamera) svc->zoomCamera(sign * yards);
+    return 0;
+}
+static int lua_CameraZoomIn(lua_State* L) { return zoomCamera(L, 1.0f); }
+static int lua_CameraZoomOut(lua_State* L) { return zoomCamera(L, -1.0f); }
+// FlipCameraYaw(degrees) - turns the camera about the player.
+static int lua_FlipCameraYaw(lua_State* L) {
+    const float degrees = static_cast<float>(luaL_checknumber(L, 1));
+    if (auto* svc = getLuaServices(L); svc && svc->turnCamera) svc->turnCamera(degrees);
+    return 0;
+}
+
+// P19 SetView(n) / SaveView(n) / ResetView(n), n 1..5, and NextView() / PrevView(): the stored
+// camera views the SETVIEW / SAVEVIEW / RESETVIEW / NEXTVIEW / PREVVIEW bindings call.
+static int cameraView(lua_State* L, char op, int index) {
+    if (auto* svc = getLuaServices(L); svc && svc->cameraView) svc->cameraView(op, index);
+    return 0;
+}
+static int lua_SetView(lua_State* L) { return cameraView(L, 's', static_cast<int>(luaL_checknumber(L, 1))); }
+static int lua_SaveView(lua_State* L) { return cameraView(L, 'v', static_cast<int>(luaL_checknumber(L, 1))); }
+static int lua_ResetView(lua_State* L) { return cameraView(L, 'r', static_cast<int>(luaL_checknumber(L, 1))); }
+static int lua_NextView(lua_State* L) { return cameraView(L, 'n', 1); }
+static int lua_PrevView(lua_State* L) { return cameraView(L, 'n', -1); }
 
 // Frame methods: SetPoint, SetSize, SetWidth, SetHeight, GetWidth, GetHeight, GetCenter, SetAlpha, GetAlpha
 
@@ -2092,6 +2666,11 @@ void registerActionLuaAPI(lua_State* L) {
             const auto& bar = gh->getActionBar();
             if (slot >= static_cast<int>(bar.size())) { lua_pushnil(L); return 1; }
             const auto& action = bar[static_cast<size_t>(slot)];
+            if (action.type == game::ActionBarSlot::EQUIPMENT_SET) {   // 4.1948 a set button is named for its set
+                const auto* set = equipmentSetById(gh, action.id);
+                if (set) lua_pushstring(L, set->name.c_str()); else lua_pushnil(L);
+                return 1;
+            }
             if (action.type != game::ActionBarSlot::MACRO) { lua_pushnil(L); return 1; }
             const std::string name = gh->getMacroName(action.id);
             if (name.empty()) { lua_pushnil(L); return 1; }
@@ -2292,6 +2871,9 @@ void registerActionLuaAPI(lua_State* L) {
                 {"GetTradeTargetItemLink", lua_GetTradeTargetItemLink},
                 {"ClickTradeButton",    lua_ClickTradeButton},
                 {"ClickTargetTradeButton", lua_ClickTargetTradeButton},
+                {"PickupEquipmentSetByName", lua_PickupEquipmentSetByName},
+                {"ReplaceTradeEnchant",  lua_ReplaceTradeEnchant},
+                {"__WoweeShowCompareTooltip", lua_WoweeShowCompareTooltip},
                 {"SetTradeMoney",       lua_SetTradeMoney},
                 // CancelTradeAccept() - take an acceptance back without
                 // closing the trade. The cancel button does this instead of
@@ -2659,8 +3241,11 @@ void registerActionLuaAPI(lua_State* L) {
             }
             const uint32_t packed = gh->getPetActionSlot(index - 1);
             // A command or a stance has no cooldown of its own.
-            const float remaining = game::pet::isPetSpellAction(packed)
+            float remaining = game::pet::isPetSpellAction(packed)
                 ? gh->getSpellCooldown(game::pet::petActionId(packed)) : 0.0f;
+            // a local pet's cooldown comes from the realm's projection, not from a packet.
+            if (remaining <= 0.01f && game::pet::isPetSpellAction(packed))
+                remaining = gh->getLocalPetCooldown(game::pet::petActionId(packed));
             if (remaining <= 0.01f) {
                 lua_pushnumber(L, 0); lua_pushnumber(L, 0); lua_pushnumber(L, 1);
                 return 3;
@@ -2676,6 +3261,19 @@ void registerActionLuaAPI(lua_State* L) {
                 gh->sendPetAction(
                     game::pet::packPetAction(game::pet::ActionType::Command, game::pet::kAttack),
                     gh->getTargetGuid());
+            return 0;
+        }},
+                // PetStopAttack: CMSG_PET_STOP_ATTACK (the pet's guid; HandlePetStopAttack ends its attack
+                // without the Follow/Stay command). The local realm has no stop-attack request of its own, so there it
+                // does nothing (deviation: no pet command state is invented for it).
+                {"PetStopAttack", [](lua_State* L) -> int {
+            auto* gh = getGameHandler(L);
+            if (gh && gh->hasPet()) gh->sendPetStopAttack();
+            return 0;
+        }},
+                // ToggleSheath (the Z key): CMSG_SET_SHEATHED between unarmed and melee on the external realm.
+                {"ToggleSheath", [](lua_State* L) -> int {
+            if (auto* gh = getGameHandler(L)) gh->toggleSheath();
             return 0;
         }},
                 {"PetFollow", [](lua_State* L) -> int {
@@ -2722,6 +3320,14 @@ void registerActionLuaAPI(lua_State* L) {
                 }
                 if (target == 0)
                     target = gh->hasTarget() ? gh->getTargetGuid() : gh->getPetGuid();
+                // a pet spell aimed at the ground (Spell.dbc Targets has TARGET_FLAG_DEST_LOCATION 0x40)
+                // waits for the click on the terrain, then goes out as CMSG_PET_CAST_SPELL (external realm).
+                const uint32_t petSpell = packed & 0x00FFFFFFu;
+                if (game::pet::isPetSpellAction(packed) && !gh->localServiceRealm() &&
+                    (gh->getSpellTargetFlags(petSpell) & 0x40u) != 0) {
+                    gh->beginPetGroundTargeting(petSpell);
+                    return 0;
+                }
                 gh->sendPetAction(packed, target);
             }
             return 0;
@@ -2818,6 +3424,48 @@ void registerActionLuaAPI(lua_State* L) {
     for (const auto& [name, func] : api) {
         lua_pushcfunction(L, func);
         lua_setglobal(L, name);
+    }
+    // The override layer and the input it drives belong to the UI being built.
+    resetOverrideBindings();
+    s_mouselook = false;
+    static const struct { const char* name; lua_CFunction func; } bindingApi[] = {
+        {"SetBindingClick", lua_SetBindingClick}, {"SetBindingSpell", lua_SetBindingSpell},
+        {"SetBindingItem", lua_SetBindingItem},   {"SetBindingMacro", lua_SetBindingMacro},
+        {"MoveForwardStart", lua_MoveForwardStart},   {"MoveForwardStop", lua_MoveForwardStop},
+        {"MoveBackwardStart", lua_MoveBackwardStart}, {"MoveBackwardStop", lua_MoveBackwardStop},
+        {"TurnLeftStart", lua_TurnLeftStart},         {"TurnLeftStop", lua_TurnLeftStop},
+        {"TurnRightStart", lua_TurnRightStart},       {"TurnRightStop", lua_TurnRightStop},
+        {"StrafeLeftStart", lua_StrafeLeftStart},     {"StrafeLeftStop", lua_StrafeLeftStop},
+        {"StrafeRightStart", lua_StrafeRightStart},   {"StrafeRightStop", lua_StrafeRightStop},
+        {"JumpOrAscendStart", lua_JumpOrAscendStart}, {"AscendStop", lua_AscendStop},
+        {"ToggleAutoRun", lua_ToggleAutoRun},
+        {"MouselookStart", lua_MouselookStart}, {"MouselookStop", lua_MouselookStop},
+        {"IsMouselooking", lua_IsMouselooking},
+        {"CameraZoomIn", lua_CameraZoomIn}, {"CameraZoomOut", lua_CameraZoomOut},
+        {"FlipCameraYaw", lua_FlipCameraYaw},
+        {"SetView", lua_SetView}, {"SaveView", lua_SaveView}, {"ResetView", lua_ResetView},
+        {"NextView", lua_NextView}, {"PrevView", lua_PrevView},
+    };
+    for (const auto& [name, func] : bindingApi) {
+        lua_pushcfunction(L, func);
+        lua_setglobal(L, name);
+    }
+    // A CLICK binding presses the named button the way a mouse would: down on
+    // the key's press for a button registered for ...Down clicks, up on its
+    // release for ...Up ones (LeftButtonUp when it registered nothing), which
+    // is what lets ConsolePort's secure buttons tell a press from a hold.
+    if (luaL_dostring(L,
+            "function __WoweeClickBinding(name, button, down)\n"
+            "  local f = _G[name]\n"
+            "  if type(f) ~= 'table' or type(f.Click) ~= 'function' then return false end\n"
+            "  local edge = down and 'Down' or 'Up'\n"
+            "  local clicks = f.__clicks or {LeftButtonUp = true}\n"
+            "  if f.IsEnabled and not f:IsEnabled() then return true end\n"
+            "  if clicks[button .. edge] or clicks['Any' .. edge] then f:Click(button, down) end\n"
+            "  return true\n"
+            "end\n") != 0) {
+        LOG_WARNING("CLICK binding helper failed: ", luaL_optstring(L, -1, "?"));
+        lua_pop(L, 1);
     }
 
     // The cursor, for this client's own windows to read. They keep a separate

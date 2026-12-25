@@ -560,8 +560,11 @@ void importerGate(const std::filesystem::path& dbc) {
         assert(afterReason.at(id) == "Affected spells are not implemented for this modifier");
     }
     // Every rank whose reason changed is exactly a rank that now carries a
-    // decoded op-18/26 record, and no other.
-    assert(changed == decoded && changed == 13 && reachable == 26);
+    // decoded op-18/26 record, and no other. 13 before 3.48; 18 since, when
+    // SPELLMOD_ALL_EFFECTS joined the flat "increases" set and the five
+    // Improved Aspect of the Hawk ranks (19552-19556), whose other effect is a
+    // flat op-8 modifier, began to decode as far as their op-18 record.
+    assert(changed == decoded && changed == 18 && reachable == 26);
 
     // No imported proc carries a PPM, so operation 26 has no reachable target in
     // the supplied data at all - it can only ever be rejected here.

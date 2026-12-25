@@ -21,6 +21,8 @@ struct LuaServices {
     /// Run a macro body, as RunMacroText() does - one command per line,
     /// through the same path the action bar uses for a macro button.
     std::function<void(const std::string&)> runMacroText;
+    /// 4.1947 StopMacro(): end the macro being run (FrameXML's /stopmacro, SlashCmdList.STOPMACRO).
+    std::function<void()> stopMacro;
 
     /// This client's own slash commands, and a way to run one.
     ///
@@ -40,6 +42,14 @@ struct LuaServices {
     /// services rather than the application: the one thing it needs here is
     /// this number reaching the camera.
     std::function<void(float)> setCameraMaxDistanceFactor;
+    /// CameraZoomIn/CameraZoomOut: move the camera this many yards toward the
+    /// player (negative: away), within its own limits.
+    std::function<void(float)> zoomCamera;
+    /// FlipCameraYaw: turn the camera about the player by this many degrees.
+    std::function<void(float)> turnCamera;
+    /// P19 SetView / SaveView / ResetView (index 1..5) and NextView / PrevView (index +1 / -1):
+    /// op is 's'et, 'v' save, 'r'eset or 'n' step.
+    std::function<void(char, int)> cameraView;
 
     /// How far the ground cover is drawn - the game's Ground Clutter Radius.
     std::function<void(float)> setGroundDetailDistance;
@@ -202,6 +212,9 @@ struct LuaServices {
     /// server announced rather than the one being walked through. The real
     /// client works this out locally for exactly that reason.
     std::function<uint32_t()> getLiveZoneId;
+    /// 4.1489 the AreaTable area under the player (a subzone when it is not the zone itself), for
+    /// GetSubZoneText and GetMinimapZoneText.
+    std::function<uint32_t()> getLiveAreaId;
 
     /// Whether the player is standing on a world PvP objective.
     ///

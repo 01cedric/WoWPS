@@ -45,7 +45,9 @@ inline constexpr uint32_t localEquipmentSlotMask(uint8_t inventoryType, uint8_t 
         case 14: case 22: case 23: return localEquipmentSlotBit(16);
         case 15: case 25: case 26: case 28: return localEquipmentSlotBit(17);
         case 16: return localEquipmentSlotBit(14);
-        case 17: case 21: return localEquipmentSlotBit(15);
+        // a two-hander may take the off hand (Player::FindEquipSlot with Titan's Grip); CanEquipItem gates it.
+        case 17: return localEquipmentSlotBit(15) | localEquipmentSlotBit(16);
+        case 21: return localEquipmentSlotBit(15);
         case 19: return localEquipmentSlotBit(18);
         case 0: return legacySlot >= 1 && legacySlot <= kLegacyLocalEquipmentSlots.size()
             ? localEquipmentSlotBit(kLegacyLocalEquipmentSlots[legacySlot - 1]) : 0;

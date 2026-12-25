@@ -8,7 +8,8 @@
             return candidate&&candidate->unsupportedReason.empty()&&candidate->clientSpell&&candidate->npcOnly&&
                 candidate->sourceDamageClass>=1&&candidate->sourceDamageClass<=3&&
                 (candidate->damage||candidate->periodicDamage||candidate->npcSlowPercent||candidate->npcArmorAmount||
-                 candidate->npcArmorPercent||candidate->npcWeaponEffect||candidate->npcWeaponPercent||candidate->npcPlayerControl);
+                 candidate->npcArmorPercent||candidate->npcWeaponEffect||candidate->npcWeaponPercent||candidate->npcPlayerControl||
+                 candidate->npcSelfDamage.set); // P14 a cast at the victim whose hit is the caster's own (Shadow Bolt 52257)
         };
         // Spell::GetMinMaxRange / CheckRange for the creature: a SPELL_RANGE_MELEE
         // entry uses the creature's own melee range, as its white swings do. Any
@@ -38,7 +39,7 @@
             };
             if(!n.npcSpellTimerInitialized) {
                 n.npcSpellTimerInitialized=true;n.npcSpellTimerMs=initialTimer(0);
-                n.npcSpellExtraTimers.clear();n.npcSpellDoneMask=0;
+                n.npcSpellExtraTimers.clear();n.npcSpellDoneMask.clear();
             }
             if(!n.npcRangeInit) {
                 // SmartAI::InitializeAI: without a MAIN_SPELL row, the first
@@ -54,19 +55,26 @@
             const auto setRangeMode=[&](bool on,float distance){n.npcRangeMode=on;n.npcAttackDistance=std::max(0.f,distance);changed=true;};
             while(n.npcSpellExtraTimers.size()+1<npcProfileCount)n.npcSpellExtraTimers.push_back(initialTimer(n.npcSpellExtraTimers.size()+1));
             const auto timerOf=[&](size_t i)->uint32_t&{return i?n.npcSpellExtraTimers[i-1]:n.npcSpellTimerMs;};
-            for(size_t i=0;i<npcProfileCount;++i)if(!((n.npcSpellDoneMask>>i)&1u)){auto& timer=timerOf(i);timer-=std::min(timer,elapsedMs);}
+            for(size_t i=0;i<npcProfileCount;++i)if(!n.npcSpellDoneMask.test(i)){auto& timer=timerOf(i);timer-=std::min(timer,elapsedMs);}
             const LocalSpellDefinition* spell=n.npcCastingSpellId?content().spell(n.npcCastingSpellId):nullptr;
             const auto impactNpcSpell=[&](LocalRealmPlayer* recipient) {
                 const bool reflected=n.npcSpellReflected,missed=n.npcSpellMissed;
                 const uint8_t launchedMelee=n.npcSpellMeleeOutcome;
                 const auto originalTarget=n.npcCastTargetGuid;
+                g.npcMissOutcome=n.npcSpellResisted?LocalMeleeOutcome::Resist:n.npcSpellDeflected?LocalMeleeOutcome::Deflect:LocalMeleeOutcome::Miss; // 3.51, 4.54
                 localCancelNpcSpellCast(n);
                 LocalMeleeOutcome outcome;
                 // Spell::DoAllEffectOnTarget: one hit roll for every effect. The
                 // direct part is dealt first; the aura part then lands on a
                 // survivor. A reflected spell deals only its direct part to the
                 // creature (its aura part on the caster is not modelled).
-                if(spell->sourceDamageClass==2||spell->sourceDamageClass==3)outcome=g.npcMeleeSpellImpact(n,*recipient,*spell,players,launchedMelee);
+                // P14 a spell whose only hit is the caster's own (NEARBY_ENTRY_SELF_DAMAGE alone, Shadow Bolt 52257): the victim
+                // is only the cast's target - the school damage lands on the creature (npcTakeOwnSpellDamage), never missed.
+                if(!spell->damage&&spell->npcSelfDamage.set&&localNpcNearbyEntrySelfDamage(spell->id)&&!g.npcSpellHasAura(*spell)) {
+                    outcome=LocalMeleeOutcome::Hit;
+                    if(!n.dead)g.npcTakeOwnSpellDamage(n,*spell,players);
+                }
+                else if(spell->sourceDamageClass==2||spell->sourceDamageClass==3)outcome=g.npcMeleeSpellImpact(n,*recipient,*spell,players,launchedMelee);
                 else if(!reflected&&!spell->damage&&g.npcSpellHasAura(*spell))outcome=g.npcAuraApply(n,*recipient,*spell,players,missed);
                 else {
                     outcome=reflected?g.npcSpellReflectedHit(n,*spell,players,originalTarget):
@@ -86,7 +94,7 @@
             const auto launchNpcSpell=[&](LocalRealmPlayer& recipient) {
                 // Spell::cast -> TakePower: the cost is paid when the cast completes.
                 if(n.npcCastManaCost) {
-                    if(n.npcMana<n.npcCastManaCost){LOG_INFO("[LOCAL_NPC_SPELL] cancel npc=",n.guid," spell=",spell->id," reason=no-power");localCancelNpcSpellCast(n);return;}
+                    if(n.npcMana<n.npcCastManaCost){LOG_INFO("[LOCAL_NPC_SPELL] cancel npc=",n.guid," spell=",spell->id," reason=no-power");g.npcCastInterrupted(n);localCancelNpcSpellCast(n);return;}
                     n.npcMana-=n.npcCastManaCost;n.npcSinceManaUseMs=0;n.npcCastManaCost=0;
                 }
                 // A melee special rolls Unit::MeleeSpellHitResult here instead,
@@ -94,6 +102,8 @@
                 const bool magic=spell->sourceDamageClass==1;
                 n.npcSpellReflected=magic&&g.npcSpellReflects(n,recipient,*spell);
                 n.npcSpellMissed=magic&&!n.npcSpellReflected&&g.npcSpellMisses(n,recipient,*spell);
+                n.npcSpellResisted=n.npcSpellMissed&&g.npcMissOutcome==LocalMeleeOutcome::Resist; // 3.51
+                n.npcSpellDeflected=n.npcSpellMissed&&g.npcMissOutcome==LocalMeleeOutcome::Deflect; // 4.54
                 n.npcSpellMeleeOutcome=magic?0:uint8_t(uint8_t(g.npcRollMeleeSpell(n,recipient,*spell))+1);
                 g.emitCombatEvent(localNpcSpellPhase(n,*spell,LocalCombatEventKind::SpellCast,recipient.guid),players);
                 if(spell->sourceProjectileSpeed>0&&std::isfinite(spell->sourceProjectileSpeed)) {
@@ -113,7 +123,7 @@
             // already in flight is not a cast any more.
             if(n.npcCastingSpellId&&!n.npcSpellLaunched&&silenced&&spell&&spell->preventionType==kLocalPreventionSilence) {
                 LOG_INFO("[LOCAL_NPC_SPELL] cancel npc=",n.guid," spell=",n.npcCastingSpellId," reason=silenced");
-                localCancelNpcSpellCast(n);spell=nullptr;changed=true;
+                g.npcCastInterrupted(n);localCancelNpcSpellCast(n);spell=nullptr;changed=true;
             }
             if(n.npcCastingSpellId) {
                 auto* recipient=g.player(n.npcCastTargetGuid,players);
@@ -121,13 +131,13 @@
                    (!n.npcSpellLaunched&&!npcSpellInRange(*recipient,*spell))))) {
                     LOG_INFO("[LOCAL_NPC_SPELL] cancel npc=",n.guid," spell=",n.npcCastingSpellId,
                              " target=",n.npcCastTargetGuid," reason=target-invalid");
-                    localCancelNpcSpellCast(n);changed=true;
+                    g.npcCastInterrupted(n);localCancelNpcSpellCast(n);changed=true;
                 } else {
                     const auto overdueMs=elapsedMs>n.npcCastRemainingMs?elapsedMs-n.npcCastRemainingMs:0;
                     n.npcCastRemainingMs-=std::min(n.npcCastRemainingMs,elapsedMs);changed=true;
                     // UpdateTimer: a row due while the cast bar runs is RaisePriority'd.
                     if(!n.npcSpellLaunched)for(size_t i=0;i<npcProfileCount;++i)
-                        if(!((n.npcSpellDoneMask>>i)&1u)&&!timerOf(i))timerOf(i)=1200;
+                        if(!n.npcSpellDoneMask.test(i)&&!timerOf(i))timerOf(i)=1200;
                     if(n.npcCastRemainingMs) {
                         if(!n.npcSpellLaunched)continue; // Cast bars stop movement and melee; missiles do not.
                     } else {
@@ -143,7 +153,7 @@
                 }
             }
             if(!n.npcCastingSpellId) for(size_t i=0;i<npcProfileCount;++i) {
-                if(((n.npcSpellDoneMask>>i)&1u)||timerOf(i))continue;
+                if(n.npcSpellDoneMask.test(i)||timerOf(i))continue;
                 const auto& row=npcProfiles.first[i];
                 // ProcessTimedAction rearms after ProcessAction, including failed
                 // casts: its repeat overwrites RetryLater.
@@ -152,7 +162,7 @@
                 if(!npcSpellUsable(candidate))continue;
                 // ProcessAction: event chance, then runOnce, then the cast flags.
                 if(row.chance<100&&g.meleeRoll(99)>=row.chance)continue;
-                if(row.once)n.npcSpellDoneMask|=uint8_t(1u<<i);
+                if(row.once)n.npcSpellDoneMask.set(i); // 2.75: was truncated to 8 bits
                 if((row.castFlags&kLocalSmartCastAuraNotPresent)&&g.npcDebuffPresent(target->guid,row.spellId))continue;
                 const bool combatMove=(row.castFlags&kLocalSmartCastCombatMove)!=0;
                 if(!canAttack(*target,n))continue;
@@ -167,7 +177,7 @@
                 // Any other failure (SPELL_FAILED_SILENCED, _NO_POWER) ends range
                 // mode for a COMBAT_MOVE row: chase into melee and swing.
                 const auto cost=npcSpellCost(*candidate);
-                if((silenced&&candidate->preventionType==kLocalPreventionSilence)||n.npcMana<cost) {
+                if((silenced&&candidate->preventionType==kLocalPreventionSilence)||n.npcMana<cost||localNpcSchoolLocked(n,candidate->schoolMask)) { // 3.55 IsSpellProhibited
                     if(combatMove)setRangeMode(false,0.f);
                     continue;
                 }

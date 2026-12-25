@@ -11,6 +11,7 @@
 
 #include "core/logger.hpp"
 #include "pipeline/asset_manager.hpp"
+#include "audio/audio_engine.hpp"
 
 namespace wowee::audio {
 
@@ -41,6 +42,8 @@ bool loadSampleFile(const std::string& path, Sample& sample,
         sample.data = assets->readFile(path);
         if (!sample.data.empty()) {
             sample.loaded = true;
+            // the byte overloads find the clip's SoundEntries row (EAXDef, SoundEntriesAdvanced) by it.
+            AudioEngine::instance().noteSamplePath(sample.data, path);
             return true;
         }
 #endif

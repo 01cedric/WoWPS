@@ -1,3 +1,4 @@
+#include "rendering/world_visibility.hpp"
 #include "rendering/stream_load_timing.hpp"
 #include "rendering/shadow_caster_bounds.hpp"
 #include "rendering/wmo_lighting.hpp"
@@ -23,6 +24,7 @@
 #include "rendering/vk_frame_data.hpp"
 #include "rendering/camera.hpp"
 #include "rendering/frustum.hpp"
+#include "rendering/texture_cache_eviction.hpp"
 #include "pipeline/wmo_loader.hpp"
 #include "pipeline/asset_manager.hpp"
 #include "core/logger.hpp"
@@ -250,7 +252,7 @@ bool WMORenderer::initialize(VkContext* ctx, VkDescriptorSetLayout perFrameLayou
     poolInfo.poolSizeCount = 2;
     poolInfo.pPoolSizes = poolSizes;
 
-    if (vkCreateDescriptorPool(device, &poolInfo, nullptr, &materialDescPool_) != VK_SUCCESS) {
+    if (trackedVkCreateDescriptorPool(device, &poolInfo, nullptr, &materialDescPool_) != VK_SUCCESS) {
         core::Logger::getInstance().error("WMORenderer: failed to create descriptor pool");
         return false;
     }
@@ -475,6 +477,9 @@ WMORenderer::ModelLoadResult WMORenderer::loadModelIncremental(
     // textures, materials and the groups already uploaded.
     ModelData& modelData = loadingModels_[id];
     modelData.id = id;
+    // textures this slice fetches may not be stored in modelData yet
+    // when a later fetch hits the budget: protect them from eviction.
+    textureProtectAbove_ = textureCacheCounter_;
     modelData.terrainManaged = terrainManaged;
     if (!modelData.countedGeometryGroups) {
         for (const auto& group : model.groups)
@@ -484,6 +489,8 @@ WMORenderer::ModelLoadResult WMORenderer::loadModelIncremental(
     modelData.boundingBoxMin = model.boundingBoxMin;
     modelData.boundingBoxMax = model.boundingBoxMax;
     modelData.wmoAmbientColor = model.ambientColor;
+    modelData.dbcWmoId = model.wmoId; // 4.1507
+    modelData.fogs = model.fogs;
     std::string lowerSourcePath = model.sourcePath;
     std::replace(lowerSourcePath.begin(), lowerSourcePath.end(), '/', '\\');
     std::transform(lowerSourcePath.begin(), lowerSourcePath.end(), lowerSourcePath.begin(),
@@ -928,7 +935,7 @@ WMORenderer::ModelLoadResult WMORenderer::loadModelIncremental(
             VkTexture* texToUse = pick(mb.texture, whiteTexture_.get());
             VkTexture* nhMap = pick(mb.normalHeightMap, flatNormalTexture_.get());
             if ((!texToUse || !nhMap) && mb.materialSet) {
-                vkFreeDescriptorSets(vkCtx_->getDevice(), materialDescPool_, 1,
+                trackedVkFreeDescriptorSets(vkCtx_->getDevice(), materialDescPool_, 1,
                                      &mb.materialSet);
                 mb.materialSet = VK_NULL_HANDLE;
             }
@@ -1279,18 +1286,11 @@ void WMORenderer::cleanupUnusedModels(const std::unordered_set<uint32_t>& pendin
     if (!toRemove.empty()) {
         core::Logger::getInstance().info("WMO cleanup: removed ", toRemove.size(), " unused models, ", loadedModels.size(), " remaining");
     }
+    // uploads are idle here: every texture created so far finished its
+    // upload, so budget-pressure eviction may consider it from now on.
+    textureUploadedWatermark_ = textureCacheCounter_;
     std::unordered_set<VkTexture*> referenced;
-    const auto collect = [&](const auto& collection) {
-        for (const auto& [id, model] : collection) {
-            for (auto* texture : model.textures) referenced.insert(texture);
-            for (const auto& group : model.groups) for (const auto& batch : group.mergedBatches) {
-                referenced.insert(batch.texture);
-                referenced.insert(batch.normalHeightMap);
-            }
-        }
-    };
-    collect(loadedModels);
-    collect(loadingModels_); // Incremental uploads still own their textures.
+    collectReferencedTextures(referenced);
     size_t released = 0;
     for (auto it = textureCache.begin(); it != textureCache.end();) {
         if (referenced.count(it->second.texture.get()) ||
@@ -1309,6 +1309,59 @@ void WMORenderer::cleanupUnusedModels(const std::unordered_set<uint32_t>& pendin
     if (released) LOG_INFO("[STREAM_RECLAIM] WMO orphan textures bytes=", released,
                             " residentBytes=", textureCacheBytes_);
 
+}
+
+void WMORenderer::collectReferencedTextures(std::unordered_set<VkTexture*>& referenced) const {
+    const auto collect = [&](const auto& collection) {
+        for (const auto& [id, model] : collection) {
+            for (auto* texture : model.textures) referenced.insert(texture);
+            for (const auto& group : model.groups) for (const auto& batch : group.mergedBatches) {
+                referenced.insert(batch.texture);
+                referenced.insert(batch.normalHeightMap);
+            }
+        }
+    };
+    collect(loadedModels);
+    collect(loadingModels_); // Incremental uploads still own their textures.
+}
+
+// package 2: a full cache first releases orphan textures (least recently
+// used first) instead of rejecting the new one outright. Eligible are only
+// textures that no loaded or loading model references, that the load in
+// progress has not touched, and whose upload was observed complete.
+bool WMORenderer::evictOrphanTexturesFor(size_t needBytes) {
+    if (!vkCtx_) return false;
+    std::unordered_set<VkTexture*> referenced;
+    collectReferencedTextures(referenced);
+    std::vector<TextureEvictionCandidate> candidates;
+    std::vector<std::unordered_map<std::string, TextureCacheEntry>::iterator> slots;
+    candidates.reserve(textureCache.size());
+    slots.reserve(textureCache.size());
+    for (auto it = textureCache.begin(); it != textureCache.end(); ++it) {
+        if (it->second.createdSerial > textureUploadedWatermark_) continue;
+        const bool held = referenced.count(it->second.texture.get()) ||
+            (it->second.normalHeightMap && referenced.count(it->second.normalHeightMap.get()));
+        candidates.push_back({slots.size(), it->second.lastUse, it->second.approxBytes, held});
+        slots.push_back(it);
+    }
+    const TextureEvictionPlan plan = selectTextureEvictions(
+        std::move(candidates), textureCacheBytes_, textureCacheBudgetBytes_, needBytes,
+        textureProtectAbove_);
+    for (size_t slot : plan.slots) {
+        auto it = slots[slot];
+        auto retired = std::make_shared<TextureCacheEntry>();
+        vkCtx_->deferAfterAllFrameFences([retired]() {
+            retired->texture.reset(); retired->normalHeightMap.reset();
+        });
+        textureCacheBytes_ -= std::min(textureCacheBytes_, it->second.approxBytes);
+        *retired = std::move(it->second);
+        textureCache.erase(it);
+    }
+    if (!plan.slots.empty())
+        core::Logger::getInstance().info("[STREAM_RECLAIM] WMO budget eviction textures=",
+            plan.slots.size(), " bytes=", plan.freedBytes, " residentBytes=", textureCacheBytes_,
+            plan.fits ? "" : " (still full)");
+    return plan.fits;
 }
 
 uint32_t WMORenderer::createInstance(uint32_t modelId, const glm::vec3& position,
@@ -1339,21 +1392,22 @@ uint32_t WMORenderer::createInstance(uint32_t modelId, const glm::vec3& position
         gMax += glm::vec3(0.5f);
         instance.worldGroupBounds.emplace_back(gMin, gMax);
     }
-
-    const uint32_t id = instance.id;
-    const auto boundsMin = instance.worldBoundsMin;
-    const auto boundsMax = instance.worldBoundsMax;
-    instances.push_back(std::move(instance));
-    try {
-        instanceIndexById.emplace(id, instances.size() - 1);
-        insertBounds(spatialGrid, boundsMin, boundsMax, id);
-    } catch (...) {
-        eraseBounds(spatialGrid, boundsMin, boundsMax, id);
-        instanceIndexById.erase(id);
-        instances.pop_back();
-        throw;
+    instance.groupUnionValid = !instance.worldGroupBounds.empty();
+    if (instance.groupUnionValid) {
+        instance.groupUnionMin = instance.worldGroupBounds.front().first;
+        instance.groupUnionMax = instance.worldGroupBounds.front().second;
+        for (const auto& [gMin, gMax] : instance.worldGroupBounds) {
+            instance.groupUnionMin = glm::min(instance.groupUnionMin, gMin);
+            instance.groupUnionMax = glm::max(instance.groupUnionMax, gMax);
+        }
     }
-    return id;
+
+    instances.push_back(instance);
+    size_t idx = instances.size() - 1;
+    instanceIndexById[instance.id] = idx;
+    insertBounds(spatialGrid, instance.worldBoundsMin, instance.worldBoundsMax, instance.id);
+    core::Logger::getInstance().debug("Created WMO instance ", instance.id, " (model ", modelId, ")");
+    return instance.id;
 }
 
 /// Recomputes an instance's world bounds from its model matrix.
@@ -1381,6 +1435,15 @@ void WMORenderer::refreshInstanceBounds(WMOInstance& inst) {
         gMin -= glm::vec3(0.5f);
         gMax += glm::vec3(0.5f);
         inst.worldGroupBounds.emplace_back(gMin, gMax);
+    }
+    inst.groupUnionValid = !inst.worldGroupBounds.empty();
+    if (inst.groupUnionValid) {
+        inst.groupUnionMin = inst.worldGroupBounds.front().first;
+        inst.groupUnionMax = inst.worldGroupBounds.front().second;
+        for (const auto& [gMin, gMax] : inst.worldGroupBounds) {
+            inst.groupUnionMin = glm::min(inst.groupUnionMin, gMin);
+            inst.groupUnionMax = glm::max(inst.groupUnionMax, gMax);
+        }
     }
 }
 
@@ -1572,7 +1635,7 @@ void WMORenderer::clearAll() {
 
         // Reset descriptor pool so new allocations succeed after reload
         if (materialDescPool_) {
-            vkResetDescriptorPool(device, materialDescPool_, 0);
+            trackedVkResetDescriptorPool(device, materialDescPool_, 0);
         }
     }
 
@@ -1814,6 +1877,14 @@ void WMORenderer::prepareRender() {
 
 void WMORenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const Camera& camera,
                          const glm::vec3* viewerPos) {
+    if (worldVisibility.owner != this) prepareVisibility(camera,viewerPos,false);
+    if (!opaquePipeline_ || instances.empty()) return;
+    blendedPassPending_ = deferBlendedPass_;
+    recordPasses(cmd, perFrameSet, 0, deferBlendedPass_ ? 0 : 1);
+}
+
+void WMORenderer::prepareVisibility(const Camera& camera, const glm::vec3* viewerPos, bool buildMask) {
+    blendedPassPending_ = false;
     if (!opaquePipeline_ || instances.empty()) {
         lastDrawCalls = 0;
         return;
@@ -1870,6 +1941,27 @@ void WMORenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const
         // the hot visibility pass allocation-free after streaming warm-up.
         if (result.visibleGroups.capacity() < model.groups.size())
             result.visibleGroups.reserve(model.groups.size());
+
+        // the whole instance first: when every group has a bound and
+        // their union is outside the frustum (or, where the per-group distance
+        // test applies, beyond the view distance), no group can pass either
+        // test below - count them as culled and skip the portal walk.
+        if (instance.groupUnionValid && instance.worldGroupBounds.size() == model.groups.size()) {
+            if (frustumCulling && !frustum.intersectsAABB(instance.groupUnionMin, instance.groupUnionMax)) {
+                result.frustumCulled = static_cast<uint32_t>(model.groups.size());
+                return;
+            }
+#ifndef WOWEE_PS4
+            if (cullingEnabled_)
+#endif
+            {
+                const glm::vec3 closestPoint = glm::clamp(camPos, instance.groupUnionMin, instance.groupUnionMax);
+                if (glm::dot(closestPoint - camPos, closestPoint - camPos) > groupViewDistanceSq) {
+                    result.distanceCulled = static_cast<uint32_t>(model.groups.size());
+                    return;
+                }
+            }
+        }
 
         // Portal-based visibility - reuse member scratch buffer (avoid per-frame alloc)
         bool usePortalCulling = doPortalCull && !model.portals.empty() && !model.portalRefs.empty();
@@ -1948,13 +2040,68 @@ void WMORenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const
         cullInstance(j, drawLists_[j]);
     }
 
+    // the passes are recorded by recordPasses(): both here, or only the depth-writing one when
+    // the blended pass is deferred to renderBlendedPass() (frame-wide transparent order).
+    passViewProj_ = viewProj;
+    passCamPos_ = camPos;
+    if(!buildMask || wireframeMode) return;
+    auto& mask=worldVisibility;
+    mask.begin(this,viewProj);
+    // The draw lists are the same ones recordPasses consumes. No proxy boxes
+    // as blockers: a doorway/window must remain a hole in the depth mask.
+    for(size_t j=0;j<instances.size() && !mask.full();++j) {
+        const auto& dl=drawLists_[j];
+        if(!dl.model || dl.visibleGroups.empty()) continue;
+        const auto& inst=instances[dl.instanceIndex];
+        if(inst.isTransport) continue;
+        const auto localVP=viewProj*inst.modelMatrix;
+        Frustum local;
+        if(frustumCulling) local.extractFromMatrix(localVP);
+        for(uint32_t gi:dl.visibleGroups) {
+            if(mask.full()) break;
+            const auto& g=dl.model->groups[gi];
+            if((g.groupFlags&0x4000000) || g.isLOD || !g.vertexBuffer || !g.indexBuffer) continue;
+            if(gi>=inst.worldGroupBounds.size()) continue;
+            const auto& bounds=inst.worldGroupBounds[gi];
+            const auto d=camPos-glm::clamp(camPos,bounds.first,bounds.second);
+            if(glm::dot(d,d)>48.f*48.f) continue;
+            for(const auto& mb:g.mergedBatches) {
+                if(mask.full()) break;
+                if(!mb.materialSet || mb.isWindow || mb.isTransparent || mb.alphaTest || mb.isLava) continue;
+                for(const auto& dr:mb.draws) {
+                    if(mask.full()) break;
+                    if(frustumCulling && dr.bounds.valid && !local.intersectsAABB(dr.bounds.low,dr.bounds.high)) continue;
+                    const size_t end=size_t(dr.firstIndex)+dr.indexCount;
+                    if(end>g.collisionIndices.size()) continue;
+                    const auto& v=g.collisionVertices;
+                    for(size_t k=dr.firstIndex;k+2<end && !mask.full();k+=3) {
+                        const auto* tri=&g.collisionIndices[k];
+                        if(tri[0]>=v.size() || tri[1]>=v.size() || tri[2]>=v.size())continue;
+                        mask.triangle(localVP*glm::vec4(v[tri[0]],1.f),localVP*glm::vec4(v[tri[1]],1.f),
+                                      localVP*glm::vec4(v[tri[2]],1.f));
+                    }
+                }
+            }
+        }
+    }
+}
+
+void WMORenderer::renderBlendedPass(VkCommandBuffer cmd, VkDescriptorSet perFrameSet) {
+    if (!blendedPassPending_ || !opaquePipeline_) return;
+    blendedPassPending_ = false;
+    recordPasses(cmd, perFrameSet, 1, 1);
+}
+
+void WMORenderer::recordPasses(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, int firstPass, int lastPass) {
+    const glm::mat4& viewProj = passViewProj_;
+    const glm::vec3 camPos = passCamPos_;
     // ── Phase 2: Vulkan draw ────────────────────────────────
     // Select pipeline based on wireframe mode
     VkPipeline activePipeline = (wireframeMode && wireframePipeline_) ? wireframePipeline_ : opaquePipeline_;
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, activePipeline);
+    countedCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, activePipeline);
 
     // Bind per-frame descriptor set (set 0)
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_,
+    countedCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_,
                              0, 1, &perFrameSet, 0, nullptr);
 
     // Track which pipeline is currently bound: 0=opaque, 1=transparent, 2=glass
@@ -1963,25 +2110,39 @@ void WMORenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const
     uint32_t rangeCandidates = 0, rangeCulled = 0, rangesCoalesced = 0;
     uint64_t rangeIndicesCulled = 0;
 
+    // two passes over the visible WMOs: pass 0 the opaque, alpha-tested and glass batches
+    // (all depth-writing), pass 1 the alpha-blended batches (transparentPipeline_: no depth write).
+    // Blended batches used to be drawn inline, in group order: an opaque group drawn after them -
+    // the next group or the next WMO, even one standing behind the blended surface - found no
+    // depth there and painted over it, so windows, leaves and other blended surfaces vanished or
+    // showed the geometry behind them depending on draw order. Culling counters count pass 0 only.
+    for (int pass = firstPass; pass <= lastPass; ++pass)
     for (size_t drawListIndex = 0; drawListIndex < instances.size(); ++drawListIndex) {
         const auto& dl = drawLists_[drawListIndex];
-        lastFrustumCulledGroups += dl.frustumCulled;
+        if (pass == 0) lastFrustumCulledGroups += dl.frustumCulled;
         if (dl.instanceIndex >= instances.size() || dl.model == nullptr || dl.visibleGroups.empty()) continue;
         const auto& instance = instances[dl.instanceIndex];
         const ModelData& model = *dl.model;
         // City groups can span multiple streets. Group visibility alone sent
         // every material range to the GPU even when the range was behind us.
         // Transform the six planes once, not every range's eight corners.
+        const auto localVP=viewProj*instance.modelMatrix;
         Frustum localFrustum;
-        if (frustumCulling)
-            localFrustum.extractFromMatrix(viewProj * instance.modelMatrix);
+        if (frustumCulling) localFrustum.extractFromMatrix(localVP);
         const auto rangeVisible = [&](const auto& dr) {
             if (!dr.indexCount) return false;
-            ++rangeCandidates;
+            if (pass == 0) ++rangeCandidates;
             if (frustumCulling && dr.bounds.valid &&
                 !localFrustum.intersectsAABB(dr.bounds.low, dr.bounds.high)) {
-                ++rangeCulled;
-                rangeIndicesCulled += dr.indexCount;
+                if (pass == 0) {
+                    ++rangeCulled;
+                    rangeIndicesCulled += dr.indexCount;
+                }
+                return false;
+            }
+            if (dr.bounds.valid && worldVisibility.owner==this &&
+                worldVisibility.hidden(localVP,dr.bounds.low,dr.bounds.high)) {
+                ++worldVisibility.rejectedRanges;
                 return false;
             }
             return true;
@@ -2046,6 +2207,11 @@ void WMORenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const
             // Render each merged batch
             for (const auto& mb : group.mergedBatches) {
                 if (!mb.materialSet) continue;
+                // the batch's pass: blended (transparent pipeline) in pass 1, the rest in pass 0.
+                // Without a transparent pipeline a blended batch keeps its old opaque fallback (pass 0).
+                const bool blendedDraw = !(mb.isWindow && glassPipeline_) && mb.isTransparent &&
+                                         transparentPipeline_ != VK_NULL_HANDLE;
+                if (blendedDraw != (pass == 1)) continue;
                 const auto firstVisible = std::find_if(mb.draws.begin(), mb.draws.end(), rangeVisible);
                 if (firstVisible == mb.draws.end()) continue;
 
@@ -2065,7 +2231,7 @@ void WMORenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const
                     else if (neededPipeline == 2) targetPipeline = glassPipeline_;
                     if (targetPipeline == VK_NULL_HANDLE) continue;
 
-                    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, targetPipeline);
+                    countedCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, targetPipeline);
                     currentPipelineKind = neededPipeline;
                 }
 
@@ -2077,7 +2243,7 @@ void WMORenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const
                 // and buffer binds do not invalidate set 1; retain the exact
                 // descriptor identity (never merge different material values).
                 if (mb.materialSet != currentMaterialSet) {
-                    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_,
+                    countedCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_,
                                              1, 1, &mb.materialSet, 0, nullptr);
                     currentMaterialSet = mb.materialSet;
                 }
@@ -2088,7 +2254,7 @@ void WMORenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const
                 uint32_t pendingFirst = 0, pendingCount = 0;
                 const auto flushRange = [&]() {
                     if (!pendingCount) return;
-                    vkCmdDrawIndexed(cmd, pendingCount, 1, pendingFirst, 0, 0);
+                    countedCmdDrawIndexed(cmd, pendingCount, 1, pendingFirst, 0, 0);
                     ++lastDrawCalls;
                     pendingCount = 0;
                 };
@@ -2108,11 +2274,13 @@ void WMORenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const
             }
         }
 
-        lastPortalCulledGroups += dl.portalCulled;
-        lastDistanceCulledGroups += dl.distanceCulled;
+        if (pass == 0) {
+            lastPortalCulledGroups += dl.portalCulled;
+            lastDistanceCulledGroups += dl.distanceCulled;
+        }
     }
     static uint32_t rangeReportFrame = 0;
-    if ((++rangeReportFrame % 300u) == 1u)
+    if (firstPass == 0 && (++rangeReportFrame % 300u) == 1u) // 4.1500 the counters count pass 0 alone
         LOG_INFO("[WMO_RANGE_CULL] candidates=", rangeCandidates,
                  " culled=", rangeCulled, " indicesAvoided=", rangeIndicesCulled,
                  " submitted=", lastDrawCalls," rangesCoalesced=",rangesCoalesced);
@@ -2184,11 +2352,11 @@ void WMORenderer::renderShadow(VkCommandBuffer cmd, const glm::mat4& lightSpaceM
         return !receiverHull || receiverHull->intersectsBounds(low, high);
     };
     uint32_t transports = 0, transportLightCulled = 0, transportSubmitted = 0, transportDraws = 0;
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowPipeline_);
+    countedCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowPipeline_);
     VkDescriptorSet currentShadowSet = VK_NULL_HANDLE;
     const auto bindShadowMaterial = [&](VkDescriptorSet set) {
         if (set == currentShadowSet) return;
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowPipelineLayout_,
+        countedCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowPipelineLayout_,
             0, 1, &set, 0, nullptr);
         currentShadowSet = set;
     };
@@ -2270,7 +2438,7 @@ void WMORenderer::renderShadow(VkCommandBuffer cmd, const glm::mat4& lightSpaceM
                     }
                     ensureGroupBuffers();
                     bindShadowMaterial(group.opaqueShadowSet);
-                    vkCmdDrawIndexed(cmd, dr.indexCount, 1, dr.firstIndex, 0, 0);
+                    countedCmdDrawIndexed(cmd, dr.indexCount, 1, dr.firstIndex, 0, 0);
                     ++draws;
                 }
             }
@@ -2281,7 +2449,7 @@ void WMORenderer::renderShadow(VkCommandBuffer cmd, const glm::mat4& lightSpaceM
                     if (!pendingCount) return;
                     ensureGroupBuffers();
                     bindShadowMaterial(batch.materialSet);
-                    vkCmdDrawIndexed(cmd, pendingCount, 1, pendingFirst, 0, 0);
+                    countedCmdDrawIndexed(cmd, pendingCount, 1, pendingFirst, 0, 0);
                     ++draws;
                     pendingCount = 0;
                 };
@@ -2347,6 +2515,8 @@ bool WMORenderer::createGroupResources(const pipeline::WMOGroup& group, GroupRes
     }
 
     resources.groupFlags = groupFlags;
+    resources.wmoAreaGroupId = group.wmoAreaGroupId; // 4.1507
+    for (int k = 0; k < 4; ++k) resources.fogIds[k] = static_cast<uint8_t>(group.fogIndices[k]);
     resources.hasVertexColors = group.hasVertexColors;
 
     resources.vertexCount = group.vertices.size();
@@ -2545,7 +2715,7 @@ void WMORenderer::destroyGroupGPU(GroupResources& group, bool defer) {
         destroy(allocator, group.indexBuffer, group.indexAlloc);
         for (auto& mb : group.mergedBatches) {
             if (mb.materialSet) {
-                vkFreeDescriptorSets(device, materialDescPool_, 1, &mb.materialSet);
+                trackedVkFreeDescriptorSets(device, materialDescPool_, 1, &mb.materialSet);
                 mb.materialSet = VK_NULL_HANDLE;
             }
             destroy(allocator, mb.materialUBO, mb.materialUBOAlloc);
@@ -2569,14 +2739,14 @@ void WMORenderer::destroyGroupGPU(GroupResources& group, bool defer) {
         VkDescriptorPool pool = materialDescPool_;
         vkCtx_->deferAfterAllFrameFences([device, allocator, pool, vb, vbAlloc, ib, ibAlloc,
                                       mats = std::move(mats)]() {
-            if (vb) vmaDestroyBuffer(allocator, vb, vbAlloc);
-            if (ib) vmaDestroyBuffer(allocator, ib, ibAlloc);
+            if (vb) trackedVmaDestroyBuffer(allocator, vb, vbAlloc);
+            if (ib) trackedVmaDestroyBuffer(allocator, ib, ibAlloc);
             for (auto& m : mats) {
                 if (m.set) {
                     VkDescriptorSet s = m.set;
-                    vkFreeDescriptorSets(device, pool, 1, &s);
+                    trackedVkFreeDescriptorSets(device, pool, 1, &s);
                 }
-                if (m.ubo) vmaDestroyBuffer(allocator, m.ubo, m.uboAlloc);
+                if (m.ubo) trackedVmaDestroyBuffer(allocator, m.ubo, m.uboAlloc);
             }
         });
         // Snapshot/queue allocations can throw. Source ownership changes only
@@ -2607,7 +2777,7 @@ VkDescriptorSet WMORenderer::allocateMaterialSet() {
     allocInfo.pSetLayouts = &materialSetLayout_;
 
     VkDescriptorSet set = VK_NULL_HANDLE;
-    if (vkAllocateDescriptorSets(vkCtx_->getDevice(), &allocInfo, &set) != VK_SUCCESS) {
+    if (trackedVkAllocateDescriptorSets(vkCtx_->getDevice(), &allocInfo, &set) != VK_SUCCESS) {
         core::Logger::getInstance().warning("WMORenderer: failed to allocate material descriptor set");
         return VK_NULL_HANDLE;
     }
@@ -3023,7 +3193,8 @@ VkTexture* WMORenderer::loadTexture(const std::string& path) {
     core::Logger::getInstance().debug("WMO texture: ", path, " size=", blp.width, "x", blp.height);
 
     size_t approxBytes = pipeline::textureUploadBudgetBytes(blp);
-    if (textureCacheBytes_ + approxBytes > textureCacheBudgetBytes_) {
+    if (textureCacheBytes_ + approxBytes > textureCacheBudgetBytes_ &&
+        !evictOrphanTexturesFor(approxBytes)) {
         for (const auto& c : attemptedCandidates) {
             failedTextureCache_.insert(c);
             failedTextureRetryAt_[c] = lookupSerial + kFailedTextureRetryLookups;
@@ -3116,6 +3287,7 @@ VkTexture* WMORenderer::loadTexture(const std::string& path) {
     VkTexture* rawPtr = texture.get();
     e.approxBytes = approxBytes;
     e.lastUse = ++textureCacheCounter_;
+    e.createdSerial = e.lastUse;
     e.texture = std::move(texture);
     e.normalHeightMap = std::move(nhMap);
     e.heightMapVariance = nhVariance;
@@ -3605,8 +3777,8 @@ std::optional<float> WMORenderer::getFloorHeight(float glX, float glY, float glZ
         // In a filtered nearest-reference query, a lower instance can be
         // closer to the feet than an accepted floor above them. The legacy
         // highest-floor pruning is not valid for that retry.
-        if (bestFloor && !(byReference && minNormalZ > 0.0f) &&
-            instance.worldBoundsMax.z <= (*bestFloor + 0.05f)) {
+        if (bestFloor && !byReference &&
+            instance.worldBoundsMax.z <= *bestFloor) {
             continue;
         }
         const bool insideXY = glX >= instance.worldBoundsMin.x && glX <= instance.worldBoundsMax.x &&
@@ -4410,6 +4582,68 @@ bool WMORenderer::isInsideWMOGroups(float glX, float glY, float glZ,
         }
     }
     return false;
+}
+
+std::optional<WmoFogBlend> WMORenderer::fogAt(const glm::vec3& worldPos) const {
+    const glm::vec3 queryMin = worldPos - glm::vec3(0.5f);
+    const glm::vec3 queryMax = worldPos + glm::vec3(0.5f);
+    gatherCandidates(queryMin, queryMax, tl_candidateScratch);
+    std::optional<WmoFogBlend> best;
+    bool bestInterior = false;
+    for (size_t idx : tl_candidateScratch) {
+        const auto& instance = instances[idx];
+        if (outsideCollisionFocus(instance)) continue;
+        if (!withinWorldBounds(instance, worldPos.x, worldPos.y, worldPos.z)) continue;
+        auto it = loadedModels.find(instance.modelId);
+        if (it == loadedModels.end() || it->second.fogs.empty()) continue;
+        const ModelData& model = it->second;
+        const glm::vec3 localPos = glm::vec3(instance.invModelMatrix * glm::vec4(worldPos, 1.0f));
+        for (const auto& group : model.groups) {
+            if (localPos.x < group.boundingBoxMin.x || localPos.x > group.boundingBoxMax.x ||
+                localPos.y < group.boundingBoxMin.y || localPos.y > group.boundingBoxMax.y ||
+                localPos.z < group.boundingBoxMin.z || localPos.z > group.boundingBoxMax.z) continue;
+            const bool interior = (group.groupFlags & kWMOGroupIndoor) != 0;
+            if (bestInterior && !interior) continue;
+            auto fog = wmoFogAt(model.fogs, group.fogIds, localPos);
+            if (!fog) continue;
+            if (!best || (interior && !bestInterior) || fog->weight > best->weight) {
+                best = fog;
+                bestInterior = interior;
+            }
+        }
+    }
+    return best;
+}
+
+bool WMORenderer::getWmoAreaKeysAt(float glX, float glY, float glZ, uint32_t& outWmoId, int32_t& outGroupId) const {
+    const glm::vec3 queryMin(glX - 0.5f, glY - 0.5f, glZ - 0.5f);
+    const glm::vec3 queryMax(glX + 0.5f, glY + 0.5f, glZ + 0.5f);
+    gatherCandidates(queryMin, queryMax, tl_candidateScratch);
+    bool found = false;
+    for (size_t idx : tl_candidateScratch) {
+        const auto& instance = instances[idx];
+        if (outsideCollisionFocus(instance)) continue;
+        if (!withinWorldBounds(instance, glX, glY, glZ)) continue;
+        auto it = loadedModels.find(instance.modelId);
+        if (it == loadedModels.end() || !it->second.dbcWmoId) continue;
+        const ModelData& model = it->second;
+        const glm::vec3 localPos = glm::vec3(instance.invModelMatrix * glm::vec4(glX, glY, glZ, 1.0f));
+        for (const auto& group : model.groups) {
+            if (localPos.x < group.boundingBoxMin.x || localPos.x > group.boundingBoxMax.x ||
+                localPos.y < group.boundingBoxMin.y || localPos.y > group.boundingBoxMax.y ||
+                localPos.z < group.boundingBoxMin.z || localPos.z > group.boundingBoxMax.z) continue;
+            // The client reads the group the camera's WMO query lands in; box tests can overlap, so an interior group
+            // wins over an exterior one (deviation: no BSP / portal test of which overlapping group holds the point).
+            const bool interior = (group.groupFlags & kWMOGroupIndoor) != 0;
+            if (!found || interior) {
+                outWmoId = model.dbcWmoId;
+                outGroupId = group.wmoAreaGroupId;
+                found = true;
+                if (interior) return true;
+            }
+        }
+    }
+    return found;
 }
 
 bool WMORenderer::isInsideWMO(float glX, float glY, float glZ, uint32_t* outModelId) const {

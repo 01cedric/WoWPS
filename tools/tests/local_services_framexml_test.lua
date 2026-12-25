@@ -38,11 +38,11 @@ local function last(name,id,count,...)local c=commands[#commands];local extra={.
             ', expected '..tostring(extra[k]))
     end
 end
-__WoWPSLocal={bags={{id=117,count=6,name='Bread',icon='bread',equip=0}},bank={[2]={id=2392,count=3,name='Chest',icon='chest'}},bankOpen=true,banker=true,
+__WoWPSLocal={containers={},spells={{id=133,name='Fireball'}},bags={{id=117,count=6,name='Bread',icon='bread',equip=0}},bank={[2]={id=2392,count=3,name='Chest',icon='chest'}},bankOpen=true,banker=true,
     professions={{id=164,name='Blacksmithing',rank=23,max=75,primary=true},{id=129,name='First Aid',rank=4,max=75,primary=false}},
     trainer=true,trainerSkill=164,training={{id=164,name='Journeyman',action='train_rank',cost=500}},craftSkill=164,
     recipes={{id=300,name='Plate',chance=800,available=3,itemId=2392,made=2,icon='chest',reagents={{id=117,name='Bread',icon='bread',need=2,have=6}}}}}
-assert(GetContainerNumSlots(-1)==28 and GetContainerNumFreeSlots(-1)==27 and GetContainerNumFreeSlots(0)==23)
+assert(GetContainerNumSlots(-1)==28 and GetContainerNumFreeSlots(-1)==27 and GetContainerNumSlots(0)==16 and GetContainerNumFreeSlots(0)==15)
 assert(GetContainerItemID(-1,1)==nil and GetContainerItemID(-1,2)==2392)
 assert(GetInventoryItemTexture('player',41)=='chest' and GetInventoryItemCount('player',41)==3)
 assert(GetItemCount(2392)==0 and GetItemCount('item:2392',true)==3)
@@ -92,6 +92,67 @@ assert(PickupInventoryItem(41));CloseBankFrame();assert(not CursorHasItem());las
 __WoWPSLocal.bankOpen=false;assert(not WoWPS_LocalBankActivate('BankFrameItem2'))
 assert(GetNumGossipOptions()==3);SelectGossipOption(1);last('bank_open',0,0)
 SelectGossipOption(2);last('trainer_open',0,0);SelectGossipOption(3);last('craft_open',164,0)
+-- A GameObject's host-projected SmartAI page uses the same original gossip
+-- API as a creature. Hidden server options stay hidden; zero-valued option IDs
+-- are valid; priced GO actions ask for confirmation before selection.
+__WoWPSLocal.banker=false;__WoWPSLocal.trainer=false
+__WoWPSLocal.gossipMenu=1288;__WoWPSLocal.npcGuid=0x60002e92
+__WoWPSLocal.gossipOptions={
+    {id=0,icon=0,type=1,text='Light the sacred brazier'},
+    {id=1,icon=0,type=1,text='Offer the chalice',boxText='Offer the chalice?',boxMoney=5},
+    {id=2,icon=0,type=4,text='hidden quest row'},
+    {id=3,icon=0,type=14,text='Stable pets'},
+}
+local optionCount=GetNumGossipOptions();assert(optionCount==3,'gossip options including stable expected 3, got '..tostring(optionCount))
+local firstText,firstIcon,secondText,secondIcon=GetGossipOptions()
+assert(firstText=='Light the sacred brazier' and firstIcon=='gossip' and
+       secondText=='Offer the chalice' and secondIcon=='gossip')
+SelectGossipOption(1);last('gossip_select',0,0)
+SelectGossipOption(2);last('gossip_confirm',1,0)
+SelectGossipOption(2,nil,true);last('gossip_select',1,0)
+SelectGossipOption(3);last('stable_open',3,0)
+-- A host page revision replaces the options while preserving the target.
+__WoWPSLocal.gossipMenu=1302
+__WoWPSLocal.gossipOptions={{id=0,icon=0,type=1,text='The brazier answers'}}
+assert(GetNumGossipOptions()==1 and GetGossipOptions()=='The brazier answers')
+SelectGossipOption(1);last('gossip_select',0,0)
+-- A refused authority option must not open its service as a second command.
+__WoWPSLocal.gossipOptions={{id=7,icon=1,type=3,text='Browse goods'}}
+local beforeService=#commands
+rejectCommand=true
+assert(SelectGossipOption(1)==false)
+assert(#commands==beforeService+1);last('gossip_select',7,0)
+rejectCommand=false
+SelectGossipOption(1)
+assert(#commands==beforeService+3);last('merchant_open',7,0)
+__WoWPSLocal.gossipOptions[1].boxMoney=50
+__WoWPSLocal.gossipOptions[1].boxText='Pay to browse?'
+local beforePaid=#commands
+SelectGossipOption(1)
+assert(#commands==beforePaid+1);last('gossip_confirm',7,0)
+SelectGossipOption(1,nil,true)
+assert(#commands==beforePaid+3);last('merchant_open',7,0)
+local afterPaid=#commands
+assert(SelectGossipOption(1,nil,true)==false and #commands==afterPaid)
+__WoWPSLocal.gossipRevision=50
+SelectGossipOption(1);local beforeStale=#commands
+__WoWPSLocal.gossipRevision=51
+assert(SelectGossipOption(1,nil,true)==false and #commands==beforeStale)
+SelectGossipOption(1);beforeStale=#commands
+__WoWPSLocal.gossipOptions[1].boxMoney=100
+assert(SelectGossipOption(1,nil,true)==false and #commands==beforeStale)
+SelectGossipOption(1);beforeStale=#commands
+__WoWPSLocal.bankNpc='17379390962022744066'
+assert(SelectGossipOption(1,nil,true)==false and #commands==beforeStale)
+SelectGossipOption(1);beforeStale=#commands
+__WoWPSLocal.bankNpc='17379390962022744067'
+assert(SelectGossipOption(1,nil,true)==false and #commands==beforeStale)
+SelectGossipOption(1);beforeStale=#commands
+__WoWPSLocal.bankOwner='another-owner'
+assert(SelectGossipOption(1,nil,true)==false and #commands==beforeStale)
+__WoWPSLocal.gossipOptions=nil;__WoWPSLocal.gossipMenu=nil;__WoWPSLocal.npcGuid=nil
+__WoWPSLocal.banker=true;__WoWPSLocal.trainer=true
+print('PASS GameObject SmartAI gossip page: zero-based IDs, hidden options, priced confirmation and chained-page refresh')
 assert(GetNumSkillLines()==2)
 local name,header,expanded,rank,_,_,maximum,abandonable=GetSkillLineInfo(1)
 assert(name=='Blacksmithing' and rank==23 and maximum==75 and abandonable and not header)
@@ -101,7 +162,7 @@ assert(GetTrainerServiceInfo(1)=='Journeyman' and GetTrainerServiceCost(1)==500)
 BuyTrainerService(1);last('train_rank',164,0)
 assert(OpenTradeSkill('Blacksmithing'));last('craft_open',164,0)
 assert(CastSpellByName('Blacksmithing'));last('craft_open',164,0)
-assert(CastSpellByName('Fireball')=='online-cast')
+local beforeCast=#commands;CastSpellByName('Fireball');assert(#commands==beforeCast+1);last('cast',133,0)
 assert(GetNumTradeSkills()==1 and GetTradeSkillLine()=='Blacksmithing')
 local n,difficulty,available=GetTradeSkillInfo(1);assert(n=='Plate' and difficulty=='medium' and available==3)
 local r,icon,need,have=GetTradeSkillReagentInfo(1,1);assert(r=='Bread' and need==2 and have==6)

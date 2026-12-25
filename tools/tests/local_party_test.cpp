@@ -63,5 +63,20 @@ int main(){
     assert(client.lootMethod==1 && client.lootThreshold==2);
     assert(client.members[0].maxPower==65535 && client.members[0].posX==32767 && client.members[0].posY==-32768);
     updateLocalPartyClientData(client,{},1);assert(client.isEmpty() && client.members.empty() && !client.leaderGuid && client.lootMethod==0);
+    // 4.1492 MASTER_LOOT: the leader names a member (0: the leader), a stranger is refused, another method clears it;
+    // the master looter reaches the native group data only under master loot.
+    {
+        LocalPartyDirector m;std::string r;
+        auto mrun=[&](LocalPartyAction a,uint64_t who,uint64_t target=0,uint32_t inv=0){return m.execute(a,who,target,inv,now,online,r);};
+        assert(mrun(LocalPartyAction::Invite,1,2));assert(mrun(LocalPartyAction::Accept,2,0,m.invitation(2)->id));
+        assert(!m.setLootRules(2,2,2,0,r));                       // not the leader
+        assert(!m.setLootRules(1,2,2,5,r));                       // not a member
+        assert(m.setLootRules(1,2,3,0,r)&&m.party(1)->lootMethod==2&&m.party(1)->masterLooter==1);
+        assert(m.setLootRules(1,2,3,2,r)&&m.party(1)->masterLooter==2&&m.party(1)->lootThreshold==3);
+        assert(m.setLootRules(1,3,2,2,r)&&m.party(1)->masterLooter==0);
+        LocalPartyView mv=view;mv.lootMethod=2;mv.lootMaster=2;GroupListData mc;updateLocalPartyClientData(mc,mv,1);assert(mc.looterGuid==2);
+        mv.lootMethod=3;updateLocalPartyClientData(mc,mv,1);assert(mc.looterGuid==0);
+        std::cout<<"PASS master loot rules: leader-only, member master looter, leader default, cleared by another method, native looter guid\n";
+    }
     std::cout<<"PASS party authority: same-faction/online/leader gates; invite ownership/expiry/decline/rebinding; five-player cap; promotion/removal/leave/disconnect/succession/dissolution; native roster ordering and numeric bounds\n";
 }

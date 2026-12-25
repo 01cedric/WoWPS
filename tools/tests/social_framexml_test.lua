@@ -7,6 +7,9 @@ function ClearCursor()end
 function PickupContainerItem()return 'previous-pick' end
 function GetCursorInfo()return nil end
 function CursorHasItem()return false end
+-- 4.1004 the main bridge (local_framexml_lua.hpp, not loaded here) maps container slots to the published `bags`
+-- cells; this harness only uses the backpack, which maps 1:1 (WoWPS_BagCell(0,i) == i for i 1-16).
+function WoWPS_BagCell(b,i)if b==0 and type(i)=='number' and i%1==0 and i>=1 and i<=16 then return i end end
 function __WoWPSLocalBankCursorIcon(icon)_G.icon=icon end
 function __WoWPSLocalSocialCommand(...)commands[#commands+1]={...};return true end
 function __WoWPSLocalSocialEvent(...)events[#events+1]={...}end
@@ -15,9 +18,12 @@ __WoWPSLocal={name='Host',bankOwner='1',time=100,bags={{id=117,name='Bread',coun
 function __WoWPSLocalCommand(...)commands[#commands+1]={...};return true end
 assert(loadfile(arg[2]))();assert(loadfile(arg[3]))();assert(loadfile(arg[1]))()
 __WoWPSLocal.innkeeper=true
-assert(GetNumGossipOptions()==0)
+-- 4.1516 the innkeeper's one service row is the original "Make this inn your home." (set_home); still no mail.
+assert(GetNumGossipOptions()==1 and select(1,GetGossipOptions())=='Make this inn your home.')
 local before=#commands
-assert(not SelectGossipOption(1) and #commands==before)
+SelectGossipOption(1)
+for i=before+1,#commands do assert(commands[i][1]~='mail_open') end
+assert(not SelectGossipOption(2))
 __WoWPSLocal.innkeeper=false
 print('PASS production innkeeper gossip: no invisible mail service or mail_open dispatch')
 assert(DoReadyCheck() and commands[#commands][1]=='ready_start')
@@ -38,7 +44,10 @@ assert(GetTradePlayerItemInfo(7)==nil and GetTradeTargetItemInfo(1)==nil and Get
 assert(SplitContainerItem(0,1,4));assert(CursorHasItem() and icon=='BreadIcon');assert(ClickTradeButton(2));local c=commands[#commands]
 assert(c[1]=='trade_offer' and c[3]==3 and c[4]==5 and c[5]==4 and c[6]==0 and c[7]==1 and c[8]==117 and c[9]==10);assert(not CursorHasItem() and icon=='')
 assert(PickupContainerItem(0,1));__WoWPSLocal.social.trade.revision=6;count=#commands;assert(not ClickTradeButton(1));assert(#commands==count and not CursorHasItem())
-assert(PickupContainerItem(0,1));__WoWPSLocal.bags[1].count=9;assert(not CursorHasItem());assert(not ClickTradeButton(7));assert(not SplitContainerItem(0,1,0))
+assert(PickupContainerItem(0,1));__WoWPSLocal.bags[1].count=9;assert(not CursorHasItem())
+-- 4.1516 an empty-handed click is the slot's own pick-up/clear now (ClickTradeButton without a cursor); the stale
+-- cursor must still offer nothing.
+count=#commands;ClickTradeButton(7);for i=count+1,#commands do assert(commands[i][8]~=117) end;assert(not SplitContainerItem(0,1,0))
 assert(PickupContainerItem(0,1));assert(WoWPS_LocalSocialDrop() and not CursorHasItem());assert(not WoWPS_LocalSocialDrop())
 assert(PickupContainerItem(0,1));ClearCursor();assert(not CursorHasItem())
 WoWPS_LocalSocialUpdate();local function seen(name)local n=0;for _,e in ipairs(events)do if e[1]==name then n=n+1 end end;return n end

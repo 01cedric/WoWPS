@@ -1,6 +1,8 @@
 // Original SmartAI creature speech: rule selection, chance/once/evade
 // semantics, listen range, placeholders, guid-script precedence and the
 // production companion.
+#include <chrono>
+#include <random>
 #define private public
 #include "game/local_gameplay.hpp"
 #undef private
@@ -22,15 +24,33 @@ int main(int argc,char** argv) {
     if(!game.loadContent((std::filesystem::path(argv[1])/"world.json").string(),error)){std::cerr<<error<<"\n";return 1;}
     game.seedGameObjectRandom(335);
     auto& g=*game.impl_;const auto& c=game.content();
-    assert(c.creatureTalk.size()==1678 && !c.creatureGuidScripts.empty());
+    // 3.04: the event lists of CREATURE_FLAG_EXTRA_DONT_OVERRIDE_ENTRY_SAI
+    // (a guid script with its entry script, an entry script held twice): 1814.
+    assert(c.creatureTalk.size()==1814 && !c.creatureGuidScripts.empty());
     assert(std::is_sorted(c.creatureTalk.begin(),c.creatureTalk.end(),[](const auto& a,const auto& b){return a.owner<b.owner;}));
-    std::cout<<"PASS production companion: 1678 reviewed TALK/FLEE rules, guid-script roster\n";
+    std::cout<<"PASS production companion: 1814 reviewed TALK/FLEE rules, guid-script roster\n";
 
     LocalRealmPlayer p;p.guid=5;p.name="Arthas";game.initializePlayer(p,true);p.race=1;p.classId=2;p.gender=0;
     assert(localExpandCreatureText("Hail, $n the $r $c! $gBrother:Sister;!",&p)=="Hail, Arthas the Human Paladin! Brother!");
     p.gender=1;assert(localExpandCreatureText("All hail, $n, the new $G King : Queen;",&p)=="All hail, Arthas, the new Queen");
     p.gender=0;assert(localExpandCreatureText("$n",nullptr)=="$n");
     std::cout<<"PASS $n/$r/$c/$g placeholder expansion\n";
+    // 2.75: $B breaks the line, unknown tokens stay as written, and a line
+    // longer than one chat message splits at spaces into <=255-byte messages.
+    assert(localExpandCreatureText("One.$BTwo $s $T",&p)=="One.\nTwo $s $T");
+    {
+        std::string longText;for(int i=0;i<60;++i)longText+="word"+std::to_string(i)+" ";
+        longText+="\xC3\xA9nd";
+        const auto parts=localSplitCreatureText(longText);
+        assert(parts.size()==2);std::string joined;
+        for(const auto& part:parts){assert(!part.empty()&&part.size()<=255&&part.front()!=' '&&part.back()!=' ');joined+=(joined.empty()?"":" ")+part;}
+        assert(joined==longText);
+        assert(localSplitCreatureText("").empty() && localSplitCreatureText("   ").empty());
+        const std::string unspaced(600,'x');const auto hard=localSplitCreatureText(unspaced);
+        assert(hard.size()==3&&hard[0].size()==255&&hard[2].size()==90);
+        assert(localCreatureWhisper(kLocalChatRaidBossWhisper)&&localCreatureTalkRange(kLocalChatRaidBossWhisper)>1.0e8f);
+    }
+    std::cout<<"PASS $B line break, literal unknown tokens, long-line split, boss whisper\n";
 
     // Kobold Vermin (6): 30 % NOT_REPEATABLE aggro line.
     const auto* rule=&*std::find_if(c.creatureTalk.begin(),c.creatureTalk.end(),[](const auto& r){return r.owner==6;});

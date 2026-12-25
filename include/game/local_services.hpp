@@ -53,7 +53,14 @@ struct LocalVendorOffer {
     uint32_t entry = 0, itemId = 0, maxCount = 0, restockSeconds = 0;
     uint32_t requiredReputationFaction = 0;
     uint8_t requiredReputationRank = 0;
+    // npc_vendor.ExtendedCost (an ItemExtendedCost.dbc id, zero for coin only); the
+    // item's AllowableClass when it binds on pickup (zero: any class) and its Flags2 bits
+    // FACTION_HORDE 1 / FACTION_ALLIANCE 2 / DONT_IGNORE_BUY_PRICE 4 (SendListInventory,
+    // VendorItem::IsGoldRequired).
+    uint32_t extendedCost = 0, classMask = 0;
+    uint8_t flags = 0;
 };
+inline constexpr uint8_t kLocalVendorOfferHorde = 1, kLocalVendorOfferAlliance = 2, kLocalVendorOfferGoldToo = 4;
 struct LocalVendorPrice {
     uint32_t itemId = 0, buyPrice = 0, buyCount = 1, sellPrice = 0;
 };
@@ -64,6 +71,14 @@ std::vector<uint32_t> localVendorStockForNpc(uint32_t entry,
                                             const std::vector<uint32_t>& catalogStock,
                                             const LocalWorldContent& content);
 const LocalVendorOffer* localVendorOffer(uint32_t entry, uint32_t itemId);
+// ConditionMgr::GetConditionsForNpcVendorEvent(creature entry, item): the npc_vendor
+// condition rows of this offer (empty when it is unconditional).
+struct LocalVendorCondition {
+    uint32_t entry = 0, itemId = 0, type = 0, elseGroup = 0;
+    int32_t negative = 0;
+    uint32_t value1 = 0, value2 = 0, value3 = 0;
+};
+std::vector<LocalGossipCondition> localVendorConditions(uint32_t entry, uint32_t itemId);
 const LocalVendorPrice* localVendorPrice(uint32_t itemId);
 uint32_t localVendorBuyCount(uint32_t itemId);
 
@@ -143,16 +158,8 @@ inline constexpr size_t kLocalMaxPrimaryProfessions = 2;
 /// point - the orange/yellow/green/grey curve, taken from the recipe's own
 /// SkillLineAbility trivial ranks rather than from a table written here.
 ///
-/// Below TrivialSkillLineRankLow the recipe is orange and always grants;
-/// between Low and High it tapers linearly to nothing; at or above High it is
-/// grey and grants nothing. That is the shape retail uses.
-///
-/// The caller accumulates this rather than rolling it, and that is deliberate.
-/// Crafting runs on the authority and is replicated, so a roll would work - but
-/// accumulating makes a crafting session reproducible, keeps a character
-/// reloaded mid-session on exactly the same curve, and needs no per-character
-/// random stream in the save file or on the wire. Over any run of crafts it
-/// yields precisely the chance above.
+/// 4.978 SkillGainChance's steps: orange below TrivialSkillLineRankLow (100 %), yellow from Low (75 %), green
+/// from the midpoint of Low and High (25 %), grey from High (0); Player::UpdateSkillPro rolls it per craft.
 uint32_t localCraftSkillChance(const LocalRecipe& recipe, uint16_t skill);
 /// What a profession trainer charges to teach a recipe. Like the class
 /// trainer's price this is a documented local schedule, not a retail claim:

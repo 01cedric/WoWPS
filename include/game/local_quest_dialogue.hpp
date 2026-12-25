@@ -3,14 +3,27 @@
 #include "game/local_quest_eligibility.hpp"
 #include <algorithm>
 #include <cmath>
+#include <iterator>
+#include <string_view>
 
 namespace wowee::game {
+// quest_greeting: the text PlayerMenu::SendQuestGiverQuestList shows above a quest giver's list.
+struct LocalQuestGreeting { uint32_t id, type, emote, emoteDelay; std::string_view greeting; };
+inline constexpr LocalQuestGreeting kLocalQuestGreetings[] = {
+#include "game/local_quest_greetings_generated.inc"
+};
+inline const LocalQuestGreeting* localQuestGreeting(uint32_t id,uint32_t type=0) {
+    const auto it=std::lower_bound(std::begin(kLocalQuestGreetings),std::end(kLocalQuestGreetings),std::pair{id,type},
+        [](const LocalQuestGreeting& r,const std::pair<uint32_t,uint32_t>& k){return r.id<k.first||(r.id==k.first&&r.type<k.second);});
+    return it!=std::end(kLocalQuestGreetings)&&it->id==id&&it->type==type?&*it:nullptr;
+}
 // Expand the bounded server greeting without interpreting it as Lua or a format
 // string. Unknown escapes are retained for a future locale-specific renderer.
 inline std::string localNpcGreeting(const LocalRealmPlayer& p, const LocalRealmNpc& n,
                                     const LocalWorldContent& c) {
     const auto* def=c.npc(n.entry);
     std::string text=def?def->gossipText:std::string{};
+    if(const auto* greeting=localQuestGreeting(n.entry))text=std::string(greeting->greeting); // 4.1035
     if(text.empty()) text="Greetings, $N."; // explicit fallback, not fabricated retail gossip
     std::string out;out.reserve(std::min<size_t>(8192,text.size()+p.name.size()));
     for(size_t i=0;i<text.size() && out.size()<8192;++i) {
@@ -78,8 +91,11 @@ inline bool localQuestOffered(const LocalRealmPlayer& p, const LocalRealmNpc& n,
     if(!localNpcInTalkRange(p,n) || !n.questGiver || p.race<1 || p.race>32 ||
        p.classId<1 || p.classId>32 ||
        std::binary_search(p.completedQuestIds.begin(),p.completedQuestIds.end(),q.id)) return false;
+    // 2.71: a quest-giver gameobject (a dialogue partner with an object guid)
+    // offers by giverObject / turnInObject.
+    const bool object=(n.guid & 0xffffffff00000000ULL)==0xf110000100000000ULL;
     if(const auto* progress=localQuestProgress(p,q.id))
-        return q.turnInEntry==n.entry && progress->status!=LocalQuestStatus::Rewarded;
-    return q.giverEntry==n.entry && !localQuestAcceptanceError(p,q);
+        return (object?q.turnInObject:q.turnInEntry)==n.entry && progress->status!=LocalQuestStatus::Rewarded;
+    return (object?q.giverObject:q.giverEntry)==n.entry && !localQuestAcceptanceError(p,q);
 }
 }

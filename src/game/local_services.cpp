@@ -17,6 +17,9 @@ constexpr LocalServiceNpcRecord kServiceNpcs[] = {
 constexpr LocalVendorOffer kVendorOffers[] = {
 #include "game/local_vendor_stock_generated.inc"
 };
+constexpr LocalVendorCondition kVendorConditions[] = {
+#include "game/local_vendor_conditions_generated.inc"
+};
 constexpr LocalVendorPrice kVendorPrices[] = {
 #include "game/local_vendor_prices_generated.inc"
 };
@@ -61,6 +64,18 @@ const LocalVendorOffer* localVendorOffer(uint32_t entry, uint32_t itemId) {
     return nullptr;
 }
 
+std::vector<LocalGossipCondition> localVendorConditions(uint32_t entry, uint32_t itemId) {
+    std::vector<LocalGossipCondition> out;
+    const auto* row = std::lower_bound(std::begin(kVendorConditions), std::end(kVendorConditions), std::make_pair(entry, itemId),
+        [](const LocalVendorCondition& c, const std::pair<uint32_t, uint32_t>& key) {
+            return c.entry < key.first || (c.entry == key.first && c.itemId < key.second); });
+    for (; row != std::end(kVendorConditions) && row->entry == entry && row->itemId == itemId; ++row) {
+        LocalGossipCondition c; c.type = uint8_t(row->type); c.elseGroup = uint8_t(row->elseGroup);
+        c.negative = row->negative != 0; c.value1 = row->value1; c.value2 = row->value2; c.value3 = row->value3;
+        out.push_back(c);
+    }
+    return out;
+}
 const LocalVendorPrice* localVendorPrice(uint32_t itemId) {
     const auto* row = std::lower_bound(std::begin(kVendorPrices), std::end(kVendorPrices), itemId,
         [](const LocalVendorPrice& price, uint32_t id) { return price.itemId < id; });
@@ -261,10 +276,12 @@ uint32_t localTrainerSpellCost(const LocalSpellDefinition& spell) {
 uint32_t localCraftSkillChance(const LocalRecipe& recipe, uint16_t skill) {
     // A recipe whose own data states no trivial ranks is one the client never
     // meant to raise a skill. Granting a point for it would invent progress.
+    // Player::UpdateCraftSkill -> SkillGainChance(value, gray = TrivialHigh, green = (High + Low) / 2,
+    // yellow = TrivialLow) at the default SkillChance.Grey/Green/Yellow/Orange 0/25/75/100 %.
     if (!recipe.trivialHigh || skill >= recipe.trivialHigh) return 0;
-    if (skill <= recipe.trivialLow || recipe.trivialHigh <= recipe.trivialLow) return 1000;
-    const uint32_t span = uint32_t(recipe.trivialHigh - recipe.trivialLow);
-    return uint32_t(uint64_t(recipe.trivialHigh - skill) * 1000 / span);
+    if (skill >= (uint32_t(recipe.trivialHigh) + recipe.trivialLow) / 2) return 250;
+    if (skill >= recipe.trivialLow) return 750;
+    return 1000;
 }
 
 uint32_t localRecipeCost(const LocalRecipe& recipe) {

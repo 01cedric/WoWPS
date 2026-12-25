@@ -47,6 +47,11 @@ if(EXISTS "${SRC_DIR}/BUILD_VERSION")
     endif()
 endif()
 
+# The PS4 SFO uses two digits per component. Display major releases as 3.0.
+if(WOWEE_GIT_VERSION MATCHES "^0([0-9])[.]00$")
+    set(WOWEE_GIT_VERSION "${CMAKE_MATCH_1}.0")
+endif()
+
 # Date only, no clock time: a timestamp would differ on every build and force a
 # recompile of everything including this header.
 string(TIMESTAMP WOWEE_BUILD_DATE "%Y-%m-%d" UTC)

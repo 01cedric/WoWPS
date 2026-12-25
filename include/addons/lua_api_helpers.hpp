@@ -361,6 +361,12 @@ inline uint64_t resolveUnitGuid(game::GameHandler* gh, const std::string& uid) {
         }
         return 0;
     }
+    // arena1-arena5, the enemy frames of Blizzard_ArenaUI (game/arena_opponents.hpp).
+    if (uid.rfind("arena", 0) == 0 && uid.size() > 5 && uid.find("target") == std::string::npos) {
+        int idx = 0;
+        try { idx = std::stoi(uid.substr(5)); } catch (...) { return 0; }
+        return gh->arenaOpponents().guidFor(idx);
+    }
     // boss1-boss5, the encounter frames. Filled by
     // SMSG_UPDATE_INSTANCE_ENCOUNTER_UNIT; without this every UnitExists("boss1")
     // answered nil and the frames stayed hidden through the whole fight.
@@ -603,6 +609,13 @@ inline bool completedItemTarget(lua_State* L, uint64_t targetGuid) {
 /// flat false. So the merchant's repair button never latched - every click
 /// took the "not in repair mode" branch and showed the cursor again - and the
 /// per-item repair the bags and the paperdoll gate on it was unreachable.
+/// 4.1932 the guild bank slot whose item is on the cursor (tab, slot; 1-based, 0 for none). GetGuildBankItemInfo answers
+/// it locked - Blizzard_GuildBankUI greys the button - and GUILDBANK_ITEM_LOCK_CHANGED announces each change.
+inline std::pair<int, int>& guildBankLockedSlot() {
+    static std::pair<int, int> slot{0, 0};
+    return slot;
+}
+
 inline bool& repairCursorUp() {
     static bool up = false;
     return up;

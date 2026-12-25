@@ -1,5 +1,6 @@
 #include "audio/ambient_sound_manager.hpp"
 #include "audio/sample_load.hpp"
+#include "audio/sound_processing.hpp"
 #include "audio/audio_engine.hpp"
 #include "pipeline/asset_manager.hpp"
 #include "core/logger.hpp"
@@ -45,6 +46,23 @@ bool AmbientSoundManager::initialize(pipeline::AssetManager* assets) {
     }
 
     LOG_INFO("AmbientSoundManager: Initializing...");
+
+    // SoundEntries, LiquidType / SoundWaterType and SoundEmitters for TABLE_SOUND emitters.
+    assets_ = assets;
+    tables_ = SoundTables{};
+    tableSamples_.clear();
+    {
+        auto soundEntries = assets->loadDBCOptional("SoundEntries.dbc");
+        auto liquidType = assets->loadDBCOptional("LiquidType.dbc");
+        auto soundWaterType = assets->loadDBCOptional("SoundWaterType.dbc");
+        auto soundEmitters = assets->loadDBCOptional("SoundEmitters.dbc");
+        auto weatherDbc = assets->loadDBCOptional("Weather.dbc");   // 4.1894
+        tables_.loadWeather(weatherDbc.get());
+        tables_.loadSoundEntries(soundEntries.get());
+        tables_.loadLiquids(liquidType.get(), soundWaterType.get());
+        tables_.loadEmitters(soundEmitters.get());
+        LOG_INFO("AmbientSoundManager: ", tables_.emitterCount(), " SoundEmitters.dbc emitters");
+    }
 
     // Load fire sounds
     fireSoundsSmall_.resize(1);
@@ -263,8 +281,10 @@ void AmbientSoundManager::resetWorldState() {
     currentWeather_ = WeatherType::NONE;
     currentZoneId_ = 0;
     currentZone_ = ZoneType::NONE;
+    areaAmbience_[0].clear(); areaAmbience_[1].clear(); areaAmbienceSound_ = 0; areaAmbienceLoopTime_ = 0.0f;
     currentCity_ = CityType::NONE;
     gameTimeHours_ = 12.0f;
+    currentMapId_ = 0xFFFFFFFFu;   // emitters_ was cleared; the next setMap places the map's emitters again
 }
 
 void AmbientSoundManager::shutdown() {
@@ -333,6 +353,9 @@ void AmbientSoundManager::updatePositionalEmitters(float deltaTime, const glm::v
             emitter.type == AmbientType::TORCH) {
             maxDist = MAX_FIRE_DISTANCE;
             isFire = true;
+        } else if (emitter.type == AmbientType::TABLE_SOUND) {
+            maxDist = emitter.maxDistance > 0.0f ? emitter.maxDistance : MAX_WATER_DISTANCE;
+            isWater = true;
         } else if (emitter.type == AmbientType::WATER_SURFACE ||
                    emitter.type == AmbientType::RIVER ||
                    emitter.type == AmbientType::WATERFALL ||
@@ -412,6 +435,23 @@ void AmbientSoundManager::updatePositionalEmitters(float deltaTime, const glm::v
                     float volume = WATER_VOLUME * 1.2f * volumeScale_ * (1.0f - (distance / maxDist));
                     AudioEngine::instance().playSound3D(samplePlaybackSource(waterfallSounds_[0]), emitter.position, volume);
                     emitter.lastPlayTime = 0.0f;
+                }
+                break;
+
+            case AmbientType::TABLE_SOUND:
+                if (emitter.lastPlayTime >= emitter.loopInterval) {
+                    const auto& clips = tableSample(emitter.soundId);
+                    if (!clips.empty()) {
+                        const auto* entry = tables_.entry(emitter.soundId);
+                        const float entryVolume = entry && entry->volume > 0.0f ? entry->volume : 1.0f;
+                        std::uniform_int_distribution<size_t> pick(0, clips.size() - 1);
+                        float volume = WATER_VOLUME * entryVolume * volumeScale_ * (1.0f - (distance / maxDist));
+                        AudioEngine::instance().playSound3D(samplePlaybackSource(clips[pick(gen)]), emitter.position, volume);
+                    }
+                    emitter.lastPlayTime = 0.0f;
+                    // SoundEntriesAdvanced TimeIntervalMin/Max set the repeat when the row has one.
+                    if (const auto* proc = AudioEngine::instance().soundProcessing())
+                        emitter.loopInterval = proc->emitterInterval(emitter.soundId, 5.0f, randomFloat(0.0f, 1.0f));
                 }
                 break;
 
@@ -559,6 +599,67 @@ uint64_t AmbientSoundManager::addEmitter(const glm::vec3& position, AmbientType 
     emitters_.push_back(emitter);
     return emitter.id;
 }
+namespace {
+// Owner of the SoundEmitters.dbc emitters of the current map; terrain tiles use tileKey + 1 (well below).
+constexpr uint64_t kWorldEmitterOwner = 0xFFFFFFFF00000000ull;
+}
+
+const std::vector<AmbientSoundManager::AmbientSample>& AmbientSoundManager::tableSample(uint32_t soundId) {
+    auto it = tableSamples_.find(soundId);
+    if (it != tableSamples_.end()) return it->second;
+    std::vector<AmbientSample> clips;
+    if (const auto* entry = tables_.entry(soundId)) {
+        for (const auto& path : entry->paths) {
+            AmbientSample sample;
+            if (loadSampleFile(path, sample, assets_, nullptr)) clips.push_back(std::move(sample));
+        }
+    }
+    return tableSamples_.emplace(soundId, std::move(clips)).first->second;
+}
+
+bool AmbientSoundManager::addLiquidEmitter(const glm::vec3& position, uint32_t liquidType, uint64_t owner) {
+    const uint32_t soundId = tables_.liquidSound(liquidType);
+    if (!soundId || !tables_.entry(soundId)) return false;
+    if (owner) for (const auto& existing : emitters_) {
+        const auto delta = existing.position - position;
+        if (existing.owner == owner && existing.type == AmbientType::TABLE_SOUND &&
+            existing.soundId == soundId && glm::dot(delta, delta) < 0.0001f)
+            return true;
+    }
+    AmbientEmitter emitter{};
+    emitter.id = nextEmitterId_++;
+    emitter.owner = owner;
+    emitter.type = AmbientType::TABLE_SOUND;
+    emitter.position = position;
+    emitter.lastPlayTime = randomFloat(0.0f, 2.0f);
+    emitter.loopInterval = 5.0f;
+    emitter.soundId = soundId;
+    emitters_.push_back(emitter);
+    return true;
+}
+
+void AmbientSoundManager::setMap(uint32_t mapId) {
+    if (mapId == currentMapId_) return;
+    currentMapId_ = mapId;
+    removeEmitters(kWorldEmitterOwner);
+    if (mapId == 0xFFFFFFFFu) return;
+    for (const auto* e : tables_.emittersOnMap(mapId)) {
+        const auto* entry = tables_.entry(e->soundId);
+        if (!entry) continue;
+        AmbientEmitter emitter{};
+        emitter.id = nextEmitterId_++;
+        emitter.owner = kWorldEmitterOwner;
+        emitter.type = AmbientType::TABLE_SOUND;
+        // DBC positions are canonical (X north, Y west); the renderer's space swaps X and Y.
+        emitter.position = glm::vec3(e->y, e->x, e->z);
+        emitter.lastPlayTime = randomFloat(0.0f, 2.0f);
+        emitter.loopInterval = 5.0f;
+        emitter.soundId = e->soundId;
+        emitter.maxDistance = entry->distanceCutoff;
+        emitters_.push_back(emitter);
+    }
+}
+
 void AmbientSoundManager::removeEmitters(uint64_t owner) {
     if (!owner) return;
     std::erase_if(emitters_, [owner](const auto& emitter) { return emitter.owner == owner; });
@@ -572,6 +673,12 @@ void AmbientSoundManager::setGameTime(float hours) {
 
 void AmbientSoundManager::setVolumeScale(float scale) {
     volumeScale_ = std::max(0.0f, std::min(1.0f, scale));
+}
+
+void AmbientSoundManager::setWeatherState(uint32_t state) {
+    if (state == weatherState_) return;
+    weatherState_ = state;
+    weatherLoopTime_ = 20.0f;   // the new weather's bed starts at once
 }
 
 void AmbientSoundManager::setWeather(WeatherType type) {
@@ -703,7 +810,22 @@ void AmbientSoundManager::setCityType(CityType type) {
 
 void AmbientSoundManager::updateWeatherAmbience(float deltaTime, bool isIndoor) {
     // Don't play weather sounds when indoors
-    if (isIndoor || currentWeather_ == WeatherType::NONE) return;
+    if (isIndoor) return;
+    // the WeatherState's own Weather.dbc AmbienceID (rain, snow, sandstorm, thunders, black rain);
+    // the hand-picked rain/snow files below only when the table names no sound for the state.
+    if (const uint32_t weatherSoundId = tables_.weatherSound(weatherState_)) {
+        weatherLoopTime_ += deltaTime;
+        const auto& clips = tableSample(weatherSoundId);
+        if (!clips.empty() && weatherLoopTime_ >= 20.0f) {
+            const auto* entry = tables_.entry(weatherSoundId);
+            const float entryVolume = entry && entry->volume > 0.0f ? entry->volume : 1.0f;
+            std::uniform_int_distribution<size_t> pick(0, clips.size() - 1);
+            AudioEngine::instance().playSound2D(samplePlaybackSource(clips[pick(gen)]), 0.4f * entryVolume * volumeScale_, 1.0f);
+            weatherLoopTime_ = 0.0f;
+        }
+        return;
+    }
+    if (currentWeather_ == WeatherType::NONE) return;
 
     weatherLoopTime_ += deltaTime;
 
@@ -785,7 +907,49 @@ void AmbientSoundManager::updateWaterAmbience(float deltaTime, bool isSwimming) 
     // here again - keeping it in memory until then bought nothing.
 }
 
+void AmbientSoundManager::setAreaAmbience(const std::vector<std::string>* day, const std::vector<std::string>* night, bool indoor) {
+    std::vector<std::string> d = day ? *day : std::vector<std::string>{};
+    std::vector<std::string> n = night ? *night : std::vector<std::string>{};
+    if (d == areaAmbience_[0] && n == areaAmbience_[1] && indoor == areaAmbienceIndoor_) return;
+    areaAmbienceIndoor_ = indoor;
+    areaAmbience_[0] = std::move(d);
+    areaAmbience_[1] = std::move(n);
+    // A new area's bed starts at once; the old one is cut, as the client cross-fades the ambience emitter.
+    if (areaAmbienceSound_) { AudioEngine::instance().stopSound(areaAmbienceSound_); areaAmbienceSound_ = 0; }
+    areaAmbienceLoopTime_ = 1000.0f;
+}
+
 void AmbientSoundManager::updateZoneAmbience(float deltaTime, bool isIndoor) {
+    // the area's own SoundAmbience bed when the client data names one (subarea first, then its parent):
+    // Goldshire, the Valley of Heroes and every other area play what AreaTable assigns instead of the eight
+    // hand-picked zone families, and cities use theirs. (The 30 s restart and the missing WMOAreaTable beds of
+    // are replaced below.)
+    // the bed now loops on one voice (the engine's looping stoppable sound) and is only restarted when the
+    // area, the day/night half or the indoor/outdoor state changes, or when the voice was ended from outside
+    // (stopAllSounds on a world change). A WMOAreaTable bed (areaAmbienceIndoor_) plays indoors; the area bed stops
+    // there, as before. Deviation: the existing tavern / forge one-shots still play inside those WMOs on top of the
+    // group's bed (the client has only the bed and the SoundProviderPreferences reverb, which is not applied).
+    const bool night = !isDaytime();
+    const auto& dbc = areaAmbience_[night ? 1 : 0];
+    if (!dbc.empty()) {
+        auto& engine = AudioEngine::instance();
+        if (isIndoor != areaAmbienceIndoor_) {
+            if (areaAmbienceSound_) { engine.stopSound(areaAmbienceSound_); areaAmbienceSound_ = 0; }
+            areaAmbienceLoopTime_ = 1000.0f;
+            return;
+        }
+        areaAmbienceLoopTime_ += deltaTime;
+        const bool alive = areaAmbienceSound_ && engine.isSoundActive(areaAmbienceSound_);
+        // A failed start (no voice free, file missing) is retried after a short pause rather than every frame.
+        if ((!alive || night != areaAmbienceNight_) && areaAmbienceLoopTime_ >= 2.0f) {
+            const auto& path = dbc[dbc.size() > 1 ? size_t(randomFloat(0.0f, float(dbc.size()) - 0.001f)) : 0];
+            if (areaAmbienceSound_) engine.stopSound(areaAmbienceSound_);
+            areaAmbienceSound_ = engine.playSound2DStoppable(path, 0.35f * volumeScale_, /*loop=*/true);
+            areaAmbienceNight_ = night;
+            areaAmbienceLoopTime_ = 0.0f;
+        }
+        return;
+    }
     // Don't play zone ambience when indoors or in cities
     if (isIndoor || currentZone_ == ZoneType::NONE || currentCity_ != CityType::NONE) return;
 
@@ -840,6 +1004,8 @@ void AmbientSoundManager::updateZoneAmbience(float deltaTime, bool isIndoor) {
 void AmbientSoundManager::updateCityAmbience(float deltaTime) {
     // Only play city ambience when actually in a city
     if (currentCity_ == CityType::NONE) return;
+    // a city with its own AreaTable ambience plays that (updateZoneAmbience); the bells stay.
+    if (!areaAmbience_[0].empty() || !areaAmbience_[1].empty()) return;
 
     cityLoopTime_ += deltaTime;
 

@@ -26,12 +26,21 @@ struct LocalScriptAction {
 };
 
 // Public dialogue observation shared by local gameplay and LAN100.
+/// 4.1085 a dialogue row that carries only a presentation: a sound (WorldObject::PlayDirectSound) or an emote.
+inline constexpr uint8_t kLocalDialogueSoundOnly = 255;
+/// 4.1380 a dialogue row that carries SMSG_ZONE_UNDER_ATTACK: the area id in soundId, no text.
+inline constexpr uint8_t kLocalDialogueZoneUnderAttack = 254;
+/// 4.1810 a dialogue row that carries SMSG_PLAY_MUSIC (WorldObject::PlayDirectMusic): the SoundEntries id in soundId, no text.
+inline constexpr uint8_t kLocalDialogueMusic = 253;
+inline constexpr float kLocalDirectSoundRange = 100.f; // the visibility range a SendMessageToSet reaches
 struct LocalScriptDialogue {
     uint64_t revision = 0;
     uint64_t speakerGuid = 0, viewerGuid = 0;
     uint32_t mapId = 0, instanceId = 0;
     std::string text;
     uint8_t chatType = 0; // 0 = authored script notice; otherwise a creature_text ChatMsg type.
+    uint32_t soundId = 0; // 4.1084 creature_text.Sound (SoundEntries.dbc), played with the line
+    uint32_t emoteId = 0; // 4.1085 creature_text.Emote / SMART_ACTION_PLAY_EMOTE (Emotes.dbc), shown by the speaker
     bool operator==(const LocalScriptDialogue&) const = default;
 };
 

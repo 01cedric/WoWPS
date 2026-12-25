@@ -438,8 +438,8 @@ void Lightning::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet) {
 void Lightning::renderBolts(VkCommandBuffer cmd, VkDescriptorSet perFrameSet) {
     if (boltPipeline == VK_NULL_HANDLE) return;
 
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, boltPipeline);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, boltPipelineLayout,
+    countedCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, boltPipeline);
+    countedCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, boltPipelineLayout,
         0, 1, &perFrameSet, 0, nullptr);
 
     VkDeviceSize offset = 0;
@@ -466,7 +466,7 @@ void Lightning::renderBolts(VkCommandBuffer cmd, VkDescriptorSet perFrameSet) {
             0, sizeof(float), &bolt.brightness);
 
         uint32_t vertexCount = static_cast<uint32_t>(uploadSize / sizeof(glm::vec3));
-        vkCmdDraw(cmd, vertexCount, 1, 0, 0);
+        countedCmdDraw(cmd, vertexCount, 1, 0, 0);
     }
 }
 
@@ -475,7 +475,7 @@ void Lightning::renderFlash(VkCommandBuffer cmd) {
         return;
     }
 
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, flashPipeline);
+    countedCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, flashPipeline);
 
     // Push flash intensity
     vkCmdPushConstants(cmd, flashPipelineLayout,
@@ -484,7 +484,7 @@ void Lightning::renderFlash(VkCommandBuffer cmd) {
 
     VkDeviceSize offset = 0;
     vkCmdBindVertexBuffers(cmd, 0, 1, &flashQuadVB, &offset);
-    vkCmdDraw(cmd, 4, 1, 0, 0);
+    countedCmdDraw(cmd, 4, 1, 0, 0);
 }
 
 void Lightning::setEnabled(bool enabled) {

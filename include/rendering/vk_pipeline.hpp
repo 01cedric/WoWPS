@@ -171,7 +171,7 @@ inline VkVertexInputAttributeDescription toVkAttribute(const VertexAttribute& at
     switch (attribute.componentCount) {
         case 2: format = VK_FORMAT_R32G32_SFLOAT; break;
         case 3: format = VK_FORMAT_R32G32B32_SFLOAT; break;
-        case 4: format = VK_FORMAT_R32G32B32A32_SFLOAT; break;
+        case 4: format = attribute.unorm8 ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_R32G32B32A32_SFLOAT; break;
         default: break;
     }
     return VkVertexInputAttributeDescription{.location = attribute.location, .binding = binding, .format = format,

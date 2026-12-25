@@ -1,3 +1,4 @@
+#include "game/local_character_change.hpp" // 4.1905
 #include "core/ui_screen_callback_handler.hpp"
 #include "core/application.hpp"  // AppState
 #include "core/logger.hpp"
@@ -174,12 +175,6 @@ void UIScreenCallbackHandler::setupCallbacks() {
 
     // "New Hero" button on character screen
     uiManager_.getCharacterScreen().setOnCreateCharacter([this]() {
-        if (!Application::getInstance().localCharacterFlowActive() &&
-            gameHandler_.getState() != game::WorldState::CHAR_LIST_RECEIVED) {
-            uiManager_.getCharacterScreen().setStatus(
-                "Waiting for the server character list. Reconnect if this persists.", true);
-            return;
-        }
         uiManager_.getCharacterCreateScreen().reset();
         // Apply expansion race/class constraints before showing the screen
         if (expansionRegistry_ && expansionRegistry_->getActive()) {
@@ -211,6 +206,64 @@ void UIScreenCallbackHandler::setupCallbacks() {
             return;
         }
         gameHandler_.deleteCharacter(guid);
+    });
+
+    // the rename sheet's answer: CMSG_CHAR_RENAME for CHARACTER_FLAG_RENAME, else CMSG_CHAR_CUSTOMIZE with the
+    // name and the look the character already has (gender and the SMSG_CHAR_ENUM appearance bytes: skin, face,
+    // hair style, hair colour, then facial hair).
+    uiManager_.getCharacterScreen().setOnRenameCharacter([this](uint64_t guid, const std::string& name) {
+        for (const auto& ch : gameHandler_.getCharacters()) {
+            if (ch.guid != guid) continue;
+            // a local character's customization: the realm save answers (LocalRealm::changeSavedCharacter).
+            if (auto& app = Application::getInstance(); app.localCharacterFlowActive() && !ch.needsRename()) {
+                game::LocalCharacterChange c;
+                c.kind = game::LocalCharacterChange::Kind::Customize; c.name = name;
+                c.gender = static_cast<uint8_t>(game::toServerGender(ch.gender));
+                c.skin = static_cast<uint8_t>(ch.appearanceBytes); c.face = static_cast<uint8_t>(ch.appearanceBytes >> 8);
+                c.hairStyle = static_cast<uint8_t>(ch.appearanceBytes >> 16); c.hairColor = static_cast<uint8_t>(ch.appearanceBytes >> 24);
+                c.facialHair = ch.facialFeatures;
+                app.changeLocalCharacter(guid, c);
+                return;
+            }
+            if (ch.needsRename()) { gameHandler_.renameCharacter(guid, name); return; }
+            game::CharCustomizeData d;
+            d.name = name;
+            d.gender = static_cast<uint8_t>(game::toServerGender(ch.gender));
+            d.skin = static_cast<uint8_t>(ch.appearanceBytes);
+            d.face = static_cast<uint8_t>(ch.appearanceBytes >> 8);
+            d.hairStyle = static_cast<uint8_t>(ch.appearanceBytes >> 16);
+            d.hairColor = static_cast<uint8_t>(ch.appearanceBytes >> 24);
+            d.facialHair = ch.facialFeatures;
+            gameHandler_.customizeCharacter(guid, d);
+            return;
+        }
+    });
+    // the sheet's faction / race change: the name and new race with the look the character already has.
+    uiManager_.getCharacterScreen().setOnChangeRace([this](uint64_t guid, const std::string& name, uint8_t race, bool faction) {
+        for (const auto& ch : gameHandler_.getCharacters()) {
+            if (ch.guid != guid) continue;
+            game::CharCustomizeData d;
+            d.name = name;
+            d.gender = static_cast<uint8_t>(game::toServerGender(ch.gender));
+            d.skin = static_cast<uint8_t>(ch.appearanceBytes);
+            d.face = static_cast<uint8_t>(ch.appearanceBytes >> 8);
+            d.hairStyle = static_cast<uint8_t>(ch.appearanceBytes >> 16);
+            d.hairColor = static_cast<uint8_t>(ch.appearanceBytes >> 24);
+            d.facialHair = ch.facialFeatures;
+            if (auto& app = Application::getInstance(); app.localCharacterFlowActive()) {   // 4.1905 a local character
+                game::LocalCharacterChange c;
+                c.kind = faction ? game::LocalCharacterChange::Kind::Faction : game::LocalCharacterChange::Kind::Race;
+                c.name = name; c.gender = d.gender; c.skin = d.skin; c.face = d.face; c.hairStyle = d.hairStyle;
+                c.hairColor = d.hairColor; c.facialHair = d.facialHair; c.race = race;
+                app.changeLocalCharacter(guid, c);
+                return;
+            }
+            gameHandler_.changeCharacterFactionOrRace(guid, d, race, faction);
+            return;
+        }
+    });
+    gameHandler_.setCharRenameCallback([this](bool success, const std::string& message) {
+        uiManager_.getCharacterScreen().setStatus(message, !success);
     });
 
     // Character delete result callback

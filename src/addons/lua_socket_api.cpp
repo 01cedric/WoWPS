@@ -39,6 +39,7 @@ namespace {
 /// GEM_TYPE_INFO in blizzard_itemsocketingui.lua is indexed by exactly these
 /// strings, and an unknown one indexes nothing and takes the panel down.
 const char* socketColorName(uint32_t mask) {
+    if (mask == 0xE) return "Prismatic"; // P13 SOCKET_COLOR_PRISMATIC: the extra socket of PRISMATIC_ENCHANTMENT_SLOT
     if (mask & 0x1) return "Meta";
     if (mask & 0x2) return "Red";
     if (mask & 0x4) return "Yellow";
@@ -83,6 +84,12 @@ const game::ItemQueryResponseData* socketItemInfo(game::GameHandler* gh) {
 uint32_t socketMaskAt(game::GameHandler* gh, int index) {
     const auto* info = socketItemInfo(gh);
     if (!info || index < 0 || index > 2) return 0;
+    // P13 HandleSocketOpcode's firstPrismatic: with PRISMATIC_ENCHANTMENT_SLOT set, the first socket without a colour takes any
+    // gem but a meta one.
+    if (!info->socketColor[index] && gh->localSocketPrismatic(gh->getSocketItemGuid())) {
+        int first = 0; while (first < 3 && info->socketColor[first]) ++first;
+        if (index == first) return 0xE;
+    }
     return info->socketColor[index];
 }
 
@@ -153,6 +160,7 @@ int lua_SocketInventoryItem(lua_State* L) {
     auto* gh = getGameHandler(L);
     const int slotId = static_cast<int>(luaL_optnumber(L, 1, 0));
     if (!gh || slotId < 1 || slotId > 19) return 0;
+    if (gh->isLocalExploration()) { gh->openLocalSocketing(slotId - 1); return 0; } // 4.863
     gh->openSocketing(gh->getEquipSlotGuid(slotId - 1));
     return 0;
 }
@@ -176,6 +184,7 @@ int lua_GetNumSockets(lua_State* L) {
         // the template lists them in order and a gap would mean a socket that
         // is not there.
         for (int i = 0; i < 3 && info->socketColor[i] != 0; ++i) ++count;
+        if (count < 3 && gh->localSocketPrismatic(gh->getSocketItemGuid())) ++count; // P13 the prismatic socket
     }
     lua_pushnumber(L, count);
     return 1;
@@ -248,6 +257,16 @@ int lua_ClickSocketButton(lua_State* L) {
     // guids. Backpack slots arrive as 0xFF plus a wire slot, worn bags as their
     // container number.
     uint64_t gemGuid = 0;
+    // the local realm's backpack: the cell's item, named by a local guid of the cell.
+    if (gh->isLocalExploration()) {
+        if (bag != 0xFF) return 0;
+        const int cell = static_cast<int>(slot) - game::slots::backpackWireSlot(0);
+        const uint32_t gemItemId = gh->localBackpackItemId(cell);
+        const auto* gem = gh->getItemInfo(gemItemId);
+        if (!gem || gem->gemProperties == 0) return 0;
+        if (gh->setSocketGem(index, 0x4C0B000000000000ULL | uint64_t(cell + 1), gemItemId)) wowee::ui::frameXmlPutCursorDown();
+        return 0;
+    }
     if (bag == 0xFF) {
         const int index0 = static_cast<int>(slot) - game::slots::backpackWireSlot(0);
         gemGuid = gh->getBackpackItemGuid(index0);

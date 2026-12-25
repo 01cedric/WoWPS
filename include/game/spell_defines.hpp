@@ -35,9 +35,10 @@ struct AuraSlot {
  * Action bar slot
  */
 struct ActionBarSlot {
-    enum Type : uint8_t { EMPTY = 0, SPELL = 1, ITEM = 2, MACRO = 3 };
+    // EQUIPMENT_SET: an equipment set dragged to the bar (ACTION_BUTTON_EQSET 0x20, AzerothCore Player.h:224)
+    enum Type : uint8_t { EMPTY = 0, SPELL = 1, ITEM = 2, MACRO = 3, EQUIPMENT_SET = 4 };
     Type type = EMPTY;
-    uint32_t id = 0;              // spellId, itemId, or macroId
+    uint32_t id = 0;              // spellId, itemId, macroId, or the equipment set's id
     float cooldownRemaining = 0.0f;
     float cooldownTotal = 0.0f;
 
@@ -307,6 +308,9 @@ inline const char* getSpellCastResultString(uint8_t result, int powerType = -1) 
 // Full WoW enum has 164 entries; only values used in the codebase or commonly
 // relevant are defined here. Values match SharedDefines.h SpellEffects enum.
 namespace SpellEffect {
+    // renumbered to AzerothCore 4e80596 SharedDefines.h SpellEffects; the old table was
+    // shifted (POWER_DRAIN 10, INTERRUPT_CAST 26, FEED_PET 49 ...), so SMSG_SPELLLOGEXECUTE
+    // matched the wrong effects or none. CREATE_HOUSE/OPEN_LOCK_ITEM had no such effect and are gone.
     constexpr uint8_t NONE                      = 0;
     constexpr uint8_t INSTAKILL                 = 1;
     constexpr uint8_t SCHOOL_DAMAGE             = 2;
@@ -314,47 +318,56 @@ namespace SpellEffect {
     constexpr uint8_t TELEPORT_UNITS            = 5;
     constexpr uint8_t APPLY_AURA                = 6;
     constexpr uint8_t ENVIRONMENTAL_DAMAGE      = 7;
-    constexpr uint8_t POWER_DRAIN               = 10;
-    constexpr uint8_t HEALTH_LEECH              = 11;
-    constexpr uint8_t HEAL                      = 12;
-    constexpr uint8_t WEAPON_DAMAGE_NOSCHOOL    = 16;
+    constexpr uint8_t POWER_DRAIN               = 8;
+    constexpr uint8_t HEALTH_LEECH              = 9;
+    constexpr uint8_t HEAL                      = 10;
+    constexpr uint8_t BIND                      = 11;
+    constexpr uint8_t QUEST_COMPLETE            = 16;
+    constexpr uint8_t WEAPON_DAMAGE_NOSCHOOL    = 17;
     constexpr uint8_t RESURRECT                 = 18;
     constexpr uint8_t EXTRA_ATTACKS             = 19;
     constexpr uint8_t CREATE_ITEM               = 24;
-    constexpr uint8_t WEAPON_DAMAGE             = 25;
-    constexpr uint8_t INTERRUPT_CAST            = 26;
-    constexpr uint8_t OPEN_LOCK                 = 27;
+    constexpr uint8_t SUMMON                    = 28;
+    constexpr uint8_t ENERGIZE                  = 30;
+    constexpr uint8_t WEAPON_PERCENT_DAMAGE     = 31;
+    constexpr uint8_t OPEN_LOCK                 = 33;
     constexpr uint8_t APPLY_AREA_AURA_PARTY     = 35;
     constexpr uint8_t LEARN_SPELL               = 36;
     constexpr uint8_t DISPEL                    = 38;
-    constexpr uint8_t SUMMON                    = 40;
-    constexpr uint8_t ENERGIZE                  = 43;
-    constexpr uint8_t WEAPON_PERCENT_DAMAGE     = 44;
-    constexpr uint8_t TRIGGER_SPELL             = 45;
-    constexpr uint8_t FEED_PET                  = 49;
-    constexpr uint8_t DISMISS_PET               = 50;
+    constexpr uint8_t TRANS_DOOR                = 50;
     constexpr uint8_t ENCHANT_ITEM_PERM         = 53;
     constexpr uint8_t ENCHANT_ITEM_TEMP         = 54;
     constexpr uint8_t SUMMON_PET                = 56;
     constexpr uint8_t LEARN_PET_SPELL           = 57;
     constexpr uint8_t WEAPON_DAMAGE_PLUS        = 58;
-    constexpr uint8_t CREATE_HOUSE              = 60;
-    constexpr uint8_t DUEL                      = 62;
-    constexpr uint8_t QUEST_COMPLETE            = 63;
-    constexpr uint8_t NORMALIZED_WEAPON_DMG     = 75;
-    constexpr uint8_t OPEN_LOCK_ITEM            = 79;
-    constexpr uint8_t APPLY_AREA_AURA_RAID      = 81;
-    constexpr uint8_t ACTIVATE_RUNE             = 92;
-    constexpr uint8_t KNOCK_BACK                = 99;
-    constexpr uint8_t PULL                      = 100;
+    constexpr uint8_t POWER_BURN                = 62;
+    constexpr uint8_t TRIGGER_SPELL             = 64;
+    constexpr uint8_t APPLY_AREA_AURA_RAID      = 65;
+    constexpr uint8_t INTERRUPT_CAST            = 68;
+    constexpr uint8_t SUMMON_OBJECT_WILD        = 76;
+    constexpr uint8_t DUEL                      = 83;
+    constexpr uint8_t SELF_RESURRECT            = 94;
+    constexpr uint8_t CHARGE                    = 96;
+    constexpr uint8_t KNOCK_BACK                = 98;
+    constexpr uint8_t FEED_PET                  = 101;
+    constexpr uint8_t DISMISS_PET               = 102;
+    constexpr uint8_t SUMMON_OBJECT_SLOT1       = 104;
+    constexpr uint8_t SUMMON_OBJECT_SLOT2       = 105;
+    constexpr uint8_t SUMMON_OBJECT_SLOT3       = 106;
+    constexpr uint8_t SUMMON_OBJECT_SLOT4       = 107;
     constexpr uint8_t DISPEL_MECHANIC           = 108;
+    constexpr uint8_t DURABILITY_DAMAGE         = 111;
     constexpr uint8_t RESURRECT_NEW             = 113;
-    constexpr uint8_t CREATE_ITEM2              = 114;
-    constexpr uint8_t MILLING                   = 115;
-    constexpr uint8_t PROSPECTING               = 118;
-    constexpr uint8_t CHARGE                    = 126;
+    constexpr uint8_t DURABILITY_DAMAGE_PCT     = 115;
+    constexpr uint8_t NORMALIZED_WEAPON_DMG     = 121;
+    constexpr uint8_t PULL                      = 124;
+    constexpr uint8_t STEAL_BENEFICIAL_BUFF     = 126;
+    constexpr uint8_t PROSPECTING               = 127;
+    constexpr uint8_t ACTIVATE_RUNE             = 146;
     constexpr uint8_t TITAN_GRIP                = 155;
-    constexpr uint8_t TOTAL_SPELL_EFFECTS       = 164;
+    constexpr uint8_t CREATE_ITEM2              = 157;
+    constexpr uint8_t MILLING                   = 158;
+    constexpr uint8_t TOTAL_SPELL_EFFECTS       = 165;
 } // namespace SpellEffect
 
 // ── SpellMissInfo - SMSG_SPELLLOGMISS / SMSG_SPELL_GO miss type (3.3.5a) ─

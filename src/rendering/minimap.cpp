@@ -129,7 +129,7 @@ bool Minimap::initialize(VkContext* ctx, VkDescriptorSetLayout /*perFrameLayout*
     poolInfo.maxSets = MAX_DESC_SETS;
     poolInfo.poolSizeCount = 1;
     poolInfo.pPoolSizes = &poolSize;
-    vkCreateDescriptorPool(device, &poolInfo, nullptr, &descPool);
+    trackedVkCreateDescriptorPool(device, &poolInfo, nullptr, &descPool);
 
     // --- Allocate all descriptor sets ---
     // 18 tile sets (2 frames × 9 tiles) + 1 display set = 19 total
@@ -145,7 +145,7 @@ bool Minimap::initialize(VkContext* ctx, VkDescriptorSetLayout /*perFrameLayout*
     // is an invalid handle in a live descriptor rather than a minimap that
     // does not draw.
     VkDescriptorSet allSets[19];
-    if (vkAllocateDescriptorSets(device, &allocInfo, allSets) != VK_SUCCESS) {
+    if (trackedVkAllocateDescriptorSets(device, &allocInfo, allSets) != VK_SUCCESS) {
         LOG_ERROR("Minimap: failed to allocate descriptor sets");
         return false;
     }
@@ -461,7 +461,7 @@ void Minimap::compositePass(VkCommandBuffer cmd, const glm::vec3& centerWorldPos
     VkClearColorValue clearColor = {{ 0.05f, 0.08f, 0.12f, 1.0f }};
     compositeTarget->beginPass(cmd, clearColor);
 
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, tilePipeline);
+    countedCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, tilePipeline);
 
     VkDeviceSize offset = 0;
     vkCmdBindVertexBuffers(cmd, 0, 1, &quadVB, &offset);
@@ -470,7 +470,7 @@ void Minimap::compositePass(VkCommandBuffer cmd, const glm::vec3& centerWorldPos
     int slot = 0;
     for (int dr = -1; dr <= 1; dr++) {
         for (int dc = -1; dc <= 1; dc++) {
-            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+            countedCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                     tilePipelineLayout, 0, 1,
                                     &tileDescSets[frameIdx][slot], 0, nullptr);
 
@@ -480,7 +480,7 @@ void Minimap::compositePass(VkCommandBuffer cmd, const glm::vec3& centerWorldPos
             vkCmdPushConstants(cmd, tilePipelineLayout, VK_SHADER_STAGE_VERTEX_BIT,
                                0, sizeof(push), &push);
 
-            vkCmdDraw(cmd, 6, 1, 0, 0);
+            countedCmdDraw(cmd, 6, 1, 0, 0);
             slot++;
         }
     }
@@ -522,7 +522,7 @@ void Minimap::render(VkCommandBuffer cmd, const Camera& playerCamera,
     }
 
 
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, displayPipeline);
+    countedCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, displayPipeline);
 
     // The display shader normalizes the authored rectangle against the window.
     // Its viewport covers the full-resolution final HUD framebuffer. Dynamic state left by another draw (or another command
@@ -536,7 +536,7 @@ void Minimap::render(VkCommandBuffer cmd, const Camera& playerCamera,
     scissor.extent = displayExtent;
     vkCmdSetScissor(cmd, 0, 1, &scissor);
 
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+    countedCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                             displayPipelineLayout, 0, 1,
                             &displayDescSet, 0, nullptr);
 
@@ -627,7 +627,7 @@ void Minimap::render(VkCommandBuffer cmd, const Camera& playerCamera,
                        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                        0, sizeof(push), &push);
 
-    vkCmdDraw(cmd, 6, 1, 0, 0);
+    countedCmdDraw(cmd, 6, 1, 0, 0);
 }
 
 } // namespace rendering

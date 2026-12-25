@@ -267,7 +267,7 @@ int main() {
         {LocalMeleeOutcome::Deflect, LocalProcHitDeflect},
     };
     for (const auto& row : avoidance) {
-        for (auto kind : {LocalCombatEventKind::SpellDamage, LocalCombatEventKind::PeriodicDamage,
+        for (auto kind : {LocalCombatEventKind::SpellHit, LocalCombatEventKind::SpellDamage, LocalCombatEventKind::PeriodicDamage,
                           LocalCombatEventKind::DirectHeal, LocalCombatEventKind::PeriodicHeal}) {
             auto e = bareEvent(kind, row.outcome);
             assert(localProcEventHitMask(e) == row.bit);

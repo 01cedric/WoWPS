@@ -1,5 +1,6 @@
 #include "auth/auth_packets.hpp"
 #include "core/logger.hpp"
+#include "auth/crypto.hpp"
 #include "network/net_platform.hpp"
 #include <algorithm>
 #include <cctype>
@@ -19,9 +20,6 @@ bool detectOutboundIPv4(std::array<uint8_t, 4>& outIp) {
     }
 
     sockaddr_in remote{};
-#ifdef WOWEE_PS4
-    remote.sin_len = sizeof(remote);
-#endif
     remote.sin_family = AF_INET;
     remote.sin_port = htons(53);
     if (inet_pton(AF_INET, "1.1.1.1", &remote.sin_addr) != 1) {
@@ -57,7 +55,64 @@ bool detectOutboundIPv4(std::array<uint8_t, 4>& outIp) {
 }
 } // namespace
 
+namespace {
+network::Packet buildChallenge(AuthOpcode op, const std::string& account, const ClientInfo& info);
+}
+
 network::Packet LogonChallengePacket::build(const std::string& account, const ClientInfo& info) {
+    return buildChallenge(AuthOpcode::LOGON_CHALLENGE, account, info);
+}
+
+network::Packet ReconnectChallengePacket::build(const std::string& account, const ClientInfo& info) {
+    return buildChallenge(AuthOpcode::RECONNECT_CHALLENGE, account, info);
+}
+
+bool ReconnectChallengeResponseParser::parse(network::Packet& packet, ReconnectChallengeResponse& response) {
+    // Note: opcode byte already consumed by handlePacket()
+    if (!packet.hasRemaining(1)) return false;
+    response.result = packet.readUInt8();
+    if (!response.isSuccess()) return true;
+    if (!packet.hasRemaining(32)) return false;
+    for (auto& b : response.reconnectProof) b = packet.readUInt8();
+    for (auto& b : response.versionChallenge) b = packet.readUInt8();
+    return true;
+}
+
+network::Packet ReconnectProofPacket::build(const std::array<uint8_t, 16>& R1, const std::vector<uint8_t>& R2,
+                                            const std::vector<uint8_t>& R3) {
+    network::Packet packet(static_cast<uint16_t>(AuthOpcode::RECONNECT_PROOF));
+    for (uint8_t b : R1) packet.writeUInt8(b);
+    for (size_t i = 0; i < 20; ++i) packet.writeUInt8(i < R2.size() ? R2[i] : 0);
+    for (size_t i = 0; i < 20; ++i) packet.writeUInt8(i < R3.size() ? R3[i] : 0);
+    packet.writeUInt8(0);  // number_of_keys
+    return packet;
+}
+
+std::vector<uint8_t> ReconnectProofPacket::proofR2(const std::string& login, const std::array<uint8_t, 16>& R1,
+                                                   const std::array<uint8_t, 16>& reconnectProof,
+                                                   const std::vector<uint8_t>& sessionKey) {
+    std::vector<uint8_t> in(login.begin(), login.end());
+    in.insert(in.end(), R1.begin(), R1.end());
+    in.insert(in.end(), reconnectProof.begin(), reconnectProof.end());
+    in.insert(in.end(), sessionKey.begin(), sessionKey.end());
+    return Crypto::sha1(in);
+}
+
+std::vector<uint8_t> ReconnectProofPacket::proofR3(const std::array<uint8_t, 16>& R1) {
+    std::vector<uint8_t> in(R1.begin(), R1.end());
+    in.resize(in.size() + 20, 0);
+    return Crypto::sha1(in);
+}
+
+bool ReconnectProofResponseParser::parse(network::Packet& packet, ReconnectProofResponse& response) {
+    if (!packet.hasRemaining(1)) return false;
+    response.result = packet.readUInt8();
+    if (response.isSuccess() && packet.hasRemaining(2)) response.loginFlags = packet.readUInt16();
+    return true;
+}
+
+namespace {
+network::Packet buildChallenge(AuthOpcode op, const std::string& account, const ClientInfo& info) {
     // Convert account to uppercase
     std::string upperAccount = account;
     std::transform(upperAccount.begin(), upperAccount.end(), upperAccount.begin(),
@@ -68,7 +123,7 @@ network::Packet LogonChallengePacket::build(const std::string& account, const Cl
     // timezone(4) + ip(4) + accountLen(1) + account(N)
     uint16_t payloadSize = 30 + upperAccount.length();
 
-    network::Packet packet(static_cast<uint16_t>(AuthOpcode::LOGON_CHALLENGE));
+    network::Packet packet(static_cast<uint16_t>(op));
 
     // Protocol version (e.g. 8 for WoW 3.3.5a build 12340)
     packet.writeUInt8(info.protocolVersion);
@@ -143,6 +198,7 @@ network::Packet LogonChallengePacket::build(const std::string& account, const Cl
 
     return packet;
 }
+}  // namespace
 
 bool LogonChallengeResponseParser::parse(network::Packet& packet, LogonChallengeResponse& response) {
     // Note: opcode byte already consumed by handlePacket()
@@ -336,6 +392,16 @@ bool LogonProofResponseParser::parse(network::Packet& packet, LogonProofResponse
     response.M2.resize(20);
     for (int i = 0; i < 20; ++i) {
         response.M2[i] = packet.readUInt8();
+    }
+    // AzerothCore 4e80596 AuthSession::HandleLogonProof (sAuthLogonProof_S, build > 6005): then uint32
+    // AccountFlags, uint32 SurveyId, uint16 LoginFlags (0x1: an account message follows). Pre-2.x servers send
+    // sAuthLogonProof_S_Old (one uint32), which the size tells apart.
+    if (packet.hasRemaining(10)) {
+        response.accountFlags = packet.readUInt32();
+        response.surveyId = packet.readUInt32();
+        response.loginFlags = packet.readUInt16();
+    } else if (packet.hasRemaining(4)) {
+        response.accountFlags = packet.readUInt32();
     }
 
     LOG_DEBUG("Parsed LOGON_PROOF response:");

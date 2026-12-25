@@ -19,7 +19,7 @@ class Camera;
 
 /// GPU-driven grass.
 ///
-/// Phase 1 of `docs/plan-grass.md`: the whole path - source buffer, compute
+/// The complete path - source buffer, compute
 /// cull with atomic compaction, indirect draw - running on a fixed test
 /// population at a hardcoded origin. No terrain input, no wind, no curvature.
 /// Those arrive in later phases; this one exists so that when they do, the
@@ -134,6 +134,7 @@ private:
     VkBuffer cullUniform_[kFrames]{};
     VmaAllocation cullUniformAlloc_[kFrames]{};
     void* cullUniformMapped_[kFrames]{};
+    bool cullReady_[kFrames]{};
     VkBuffer visibleBuffer_[kFrames]{};
     VmaAllocation visibleAlloc_[kFrames]{};
     VkBuffer indirectBuffer_[kFrames]{};

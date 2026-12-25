@@ -1,3 +1,6 @@
+#include "game/session_packets.hpp"
+#include "game/client_request_packets.hpp"
+#include "game/notice_packets.hpp"
 #include "game/combat_handler.hpp"
 #include "audio/ui_sound_manager.hpp"
 #include "addons/lua_api_registrations.hpp"
@@ -9,6 +12,7 @@
 #include "game/entity.hpp"
 #include "game/update_field_table.hpp"
 #include "game/opcode_table.hpp"
+#include "game/combat_text_events.hpp"
 #include "rendering/renderer.hpp"
 #include "audio/audio_coordinator.hpp"
 #include "audio/combat_sound_manager.hpp"
@@ -49,19 +53,27 @@ bool CombatHandler::threatWarningWanted() const {
 
 void CombatHandler::registerOpcodes(DispatchTable& table) {
     // ---- Combat clearing ----
+    // AC-layout: SMSG_ATTACKSWING_DEADTARGET - AzerothCore 4e80596 Player::SendAttackSwingDeadTarget writes `WorldPacket data(SMSG_ATTACKSWING_DEADTARGET, 0)`, no body;
+    // nothing is read.
     table[Opcode::SMSG_ATTACKSWING_DEADTARGET] = [this](network::Packet& /*packet*/) {
         autoAttacking_ = false;
         autoAttackTarget_ = 0;
     };
-    table[Opcode::SMSG_THREAT_CLEAR] = [this](network::Packet& /*packet*/) {
-        threatLists_.clear();
+    table[Opcode::SMSG_THREAT_CLEAR] = [this](network::Packet& packet) {
+        // AzerothCore 4e80596 ThreatManager::SendClearAllThreatToClients writes the packed guid
+        // of the unit whose list is cleared; only that unit's list goes. The old handler dropped every
+        // unit's threat list whenever any creature in sight reset.
+        if (packet.hasRemaining(1) && !isPreWotlk()) {
+            threatLists_.erase(packet.readPackedGuid());
+        } else {
+            threatLists_.clear();
+        }
         if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("UNIT_THREAT_LIST_UPDATE", {});
     };
     table[Opcode::SMSG_THREAT_REMOVE] = [this](network::Packet& packet) {
-        if (!packet.hasRemaining(1)) return;
-        uint64_t unitGuid   = packet.readPackedGuid();
-        if (!packet.hasRemaining(1)) return;
-        uint64_t victimGuid = packet.readPackedGuid();
+        // AC ThreatManager::SendRemoveToClients: packed owner, packed victim (notice_packets.cpp).
+        uint64_t unitGuid = 0, victimGuid = 0;
+        if (!parseThreatRemove(packet, unitGuid, victimGuid)) return;
         auto it = threatLists_.find(unitGuid);
         if (it != threatLists_.end()) {
             auto& list = it->second;
@@ -71,6 +83,8 @@ void CombatHandler::registerOpcodes(DispatchTable& table) {
             if (list.empty()) threatLists_.erase(it);
         }
     };
+    // AC-layout: SMSG_CANCEL_COMBAT - AzerothCore 4e80596 Player::SendAttackSwingCancelAttack writes `WorldPacket data(SMSG_CANCEL_COMBAT, 0)`, no body;
+    // nothing is read.
     table[Opcode::SMSG_CANCEL_COMBAT] = [this](network::Packet& /*packet*/) {
         autoAttacking_ = false;
         autoAttackTarget_ = 0;
@@ -82,6 +96,8 @@ void CombatHandler::registerOpcodes(DispatchTable& table) {
     // ---- Attack/combat delegates ----
     table[Opcode::SMSG_ATTACKSTART] = [this](network::Packet& packet) { handleAttackStart(packet); };
     table[Opcode::SMSG_ATTACKSTOP] = [this](network::Packet& packet) { handleAttackStop(packet); };
+    // AC-layout: SMSG_ATTACKSWING_NOTINRANGE - AzerothCore 4e80596 Player::SendAttackSwingNotInRange writes `WorldPacket data(SMSG_ATTACKSWING_NOTINRANGE, 0)`, no body;
+    // nothing is read.
     table[Opcode::SMSG_ATTACKSWING_NOTINRANGE] = [this](network::Packet& /*packet*/) {
         autoAttackOutOfRange_ = true;
         if (autoAttackRangeWarnCooldown_ <= 0.0f) {
@@ -89,6 +105,8 @@ void CombatHandler::registerOpcodes(DispatchTable& table) {
             autoAttackRangeWarnCooldown_ = 1.25f;
         }
     };
+    // AC-layout: SMSG_ATTACKSWING_BADFACING - AzerothCore 4e80596 Player::SendAttackSwingBadFacingAttack writes `WorldPacket data(SMSG_ATTACKSWING_BADFACING, 0)`, no body;
+    // nothing is read.
     table[Opcode::SMSG_ATTACKSWING_BADFACING] = [this](network::Packet& /*packet*/) {
         // Reported, not corrected. This used to turn the character to face the
         // target, which is not something the server may do to a player: the
@@ -112,6 +130,8 @@ void CombatHandler::registerOpcodes(DispatchTable& table) {
             autoAttackRangeWarnCooldown_ = 1.25f;
         }
     };
+    // AC-layout: SMSG_ATTACKSWING_CANT_ATTACK - AzerothCore 4e80596 Player::SendAttackSwingCantAttack writes `WorldPacket data(SMSG_ATTACKSWING_CANT_ATTACK, 0)`, no body;
+    // nothing is read.
     table[Opcode::SMSG_ATTACKSWING_CANT_ATTACK] = [this](network::Packet& /*packet*/) {
         stopAutoAttack();
         if (autoAttackRangeWarnCooldown_ <= 0.0f) {
@@ -121,9 +141,8 @@ void CombatHandler::registerOpcodes(DispatchTable& table) {
     };
     table[Opcode::SMSG_ATTACKERSTATEUPDATE] = [this](network::Packet& packet) { handleAttackerStateUpdate(packet); };
     table[Opcode::SMSG_AI_REACTION] = [this](network::Packet& packet) {
-        if (!packet.hasRemaining(12)) return;
-        uint64_t guid = packet.readUInt64();
-        uint32_t reaction = packet.readUInt32();
+        uint64_t guid = 0; uint32_t reaction = 0;   // 4.1894 AC Creature::SendAIReaction (parseGuidU32Notice)
+        if (!parseGuidU32Notice(packet, guid, reaction)) return;
         if (reaction == 2 && owner_.npcAggroCallbackRef()) {
             auto entity = owner_.getEntityManager().getEntity(guid);
             if (entity)
@@ -143,6 +162,9 @@ void CombatHandler::registerOpcodes(DispatchTable& table) {
         uint32_t dmg         = packet.readUInt32();
         uint32_t envAbs      = packet.readUInt32();
         uint32_t envRes      = packet.readUInt32();
+        // AzerothCore 4e80596 (WorldPackets::CombatLog::EnvironmentalDamageLog) writes
+        // Amount, Resisted, Absorbed - resist before absorb, the other way round from mangos.
+        if (isActiveExpansion("wotlk")) std::swap(envAbs, envRes);
         if (victimGuid == owner_.getPlayerGuid()) {
             // Environmental damage: pass envType via powerType field for display differentiation
             if (dmg > 0)
@@ -154,6 +176,12 @@ void CombatHandler::registerOpcodes(DispatchTable& table) {
             // Drowning damage → play DROWN one-shot on player
             if (envType == 1 && dmg > 0 && owner_.emoteAnimCallbackRef())
                 owner_.emoteAnimCallbackRef()(victimGuid, 131, /*isState=*/false); // anim::DROWN
+        } else if (victimGuid) {
+            // P20 another unit's (SendMessageToSet reaches every client in range): the reference client's combat log
+            // writes ENVIRONMENTAL_DAMAGE with its absorbed and resisted parts - no floating text, that is the player's own.
+            if (dmg > 0) addCombatLogRow(CombatTextEntry::ENVIRONMENTAL, static_cast<int32_t>(dmg), 0, envType, 0, victimGuid);
+            if (envAbs > 0) addCombatLogRow(CombatTextEntry::ABSORB, static_cast<int32_t>(envAbs), 0, 0, 0, victimGuid);
+            if (envRes > 0) addCombatLogRow(CombatTextEntry::RESIST, static_cast<int32_t>(envRes), 0, 0, 0, victimGuid);
         }
         packet.skipAll();
     };
@@ -171,25 +199,13 @@ void CombatHandler::registerOpcodes(DispatchTable& table) {
                     Opcode::SMSG_THREAT_UPDATE}) {
         const bool hasVictimGuid = (op == Opcode::SMSG_HIGHEST_THREAT_UPDATE);
         table[op] = [this, hasVictimGuid](network::Packet& packet) {
-            if (!packet.hasRemaining(1)) return;
-            uint64_t unitGuid = packet.readPackedGuid();
-            if (hasVictimGuid) {
-                if (!packet.hasRemaining(1)) return;
-                (void)packet.readPackedGuid();  // the new highest-threat target
-            }
-            if (!packet.hasRemaining(4)) return;
-            uint32_t cnt = packet.readUInt32();
-            if (cnt > 100) { packet.skipAll(); return; } // sanity
+            // AC ThreatManager::SendThreatListToClients(newHighest) (notice_packets.cpp).
+            ThreatUpdateData tu;
+            if (!parseThreatUpdate(packet, hasVictimGuid, tu)) { packet.skipAll(); return; }
+            const uint64_t unitGuid = tu.unitGuid;
             std::vector<ThreatEntry> list;
-            list.reserve(cnt);
-            for (uint32_t i = 0; i < cnt; ++i) {
-                if (!packet.hasRemaining(1)) return;
-                ThreatEntry entry;
-                entry.victimGuid = packet.readPackedGuid();
-                if (!packet.hasRemaining(4)) return;
-                entry.threat = packet.readUInt32();
-                list.push_back(entry);
-            }
+            list.reserve(tu.rows.size());
+            for (const auto& r : tu.rows) list.push_back(ThreatEntry{r.victimGuid, r.threat});
             // Sort descending by threat so highest is first
             std::sort(list.begin(), list.end(),
                 [](const ThreatEntry& a, const ThreatEntry& b){ return a.threat > b.threat; });
@@ -387,12 +403,20 @@ void CombatHandler::stopAutoAttack() {
 
 void CombatHandler::addCombatText(CombatTextEntry::Type type, int32_t amount, uint32_t spellId, bool isPlayerSource, uint8_t powerType,
                                   uint64_t srcGuid, uint64_t dstGuid) {
+    // Blizzard_CombatText's COMBAT_TEXT_UPDATE for what lands on the player (combat_text_events.hpp). Before
+    // the filters below: those are this client's world-space numbers; the addon reads its own COMBAT_TEXT_* CVars.
+    if (owner_.addonEventCallbackRef() && !combatLogOnly_ &&
+        ((dstGuid != 0 && dstGuid == owner_.getPlayerGuid()) || type == CombatTextEntry::HONOR_GAIN)) {
+        const std::string source = srcGuid ? owner_.lookupName(srcGuid) : std::string();
+        if (const auto e = combatTextUpdateFor(type, amount, spellId, source, powerType))
+            owner_.addonEventCallbackRef()(e->name, e->args);
+    }
     // The panel's filters, before anything is built or announced. The mapping
     // lives in combat_text_filter.hpp so it can be tested without a settings
     // store; only the lookup is here.
     const auto rule = combatTextFilterFor(type, isPlayerSource, srcGuid, dstGuid,
                                           owner_.getPetGuid(), owner_.getTargetGuid());
-    if (rule.cvar && addons::storedCVarValue(rule.cvar, rule.fallback) == "0") return;
+    if (!combatLogOnly_ && rule.cvar && addons::storedCVarValue(rule.cvar, rule.fallback) == "0") return;
 
     CombatTextEntry entry;
     entry.type = type;
@@ -407,7 +431,7 @@ void CombatHandler::addCombatText(CombatTextEntry::Type type, int32_t amount, ui
     static std::mt19937 rng(std::random_device{}());
     std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
     entry.xSeed = dist(rng);
-    combatText_.push_back(entry);
+    if (!combatLogOnly_) combatText_.push_back(entry);
 
     // UNIT_COMBAT - the same hit, for the frames that draw their own feedback
     // over a portrait. This client renders the floating numbers itself from the
@@ -497,15 +521,30 @@ void CombatHandler::addCombatText(CombatTextEntry::Type type, int32_t amount, ui
         snprintf(srcBuf, sizeof(srcBuf), "0x%016llX", (unsigned long long)effectiveSrc);
         snprintf(dstBuf, sizeof(dstBuf), "0x%016llX", (unsigned long long)effectiveDst);
         std::string spellName = (spellId != 0) ? owner_.getSpellName(spellId) : std::string{};
-        std::string timestamp = std::to_string(static_cast<double>(std::time(nullptr)));
-        owner_.addonEventCallbackRef()("COMBAT_LOG_EVENT_UNFILTERED", {
-            timestamp, subevent,
-            srcBuf, sourceName, "0",
-            dstBuf, targetName, "0",
-            std::to_string(spellId), spellName,
-            std::to_string(amount)
-        });
+        // kept in the stored log Blizzard_CombatLog refilters, with the units' flags
+        // (COMBATLOG_OBJECT_*) instead of zeros, so its "Me" / "Mine" filters can match.
+        CombatLogStore::Entry entry;
+        entry.time = static_cast<double>(std::time(nullptr));
+        entry.event = subevent;
+        entry.sourceGuid = srcBuf; entry.sourceName = sourceName; entry.sourceFlags = owner_.combatLogUnitFlags(effectiveSrc);
+        entry.destGuid = dstBuf; entry.destName = targetName; entry.destFlags = owner_.combatLogUnitFlags(effectiveDst);
+        entry.params = {std::to_string(spellId), spellName, std::to_string(amount)};
+        auto& store = owner_.combatLogStore();
+        store.expire(entry.time);
+        const auto args = entry.args();
+        const bool shown = store.add(std::move(entry));
+        owner_.addonEventCallbackRef()("COMBAT_LOG_EVENT_UNFILTERED", args);
+        // the same entry as COMBAT_LOG_EVENT when it passes the filters Blizzard_CombatLog set
+        // (CombatLogAddFilter / CombatLogResetFilter); its message frame adds only these lines.
+        if (shown) owner_.addonEventCallbackRef()("COMBAT_LOG_EVENT", args);
     }
+}
+
+void CombatHandler::addCombatLogRow(CombatTextEntry::Type type, int32_t amount, uint32_t spellId, uint8_t powerType,
+                                    uint64_t srcGuid, uint64_t dstGuid) {
+    struct Reset { bool& flag; ~Reset() { flag = false; } } reset{combatLogOnly_};
+    combatLogOnly_ = true;
+    addCombatText(type, amount, spellId, srcGuid != 0 && srcGuid == owner_.getPlayerGuid(), powerType, srcGuid, dstGuid);
 }
 
 bool CombatHandler::shouldLogSpellstealAura(uint64_t casterGuid, uint64_t victimGuid, uint32_t spellId) {
@@ -677,13 +716,33 @@ void CombatHandler::handleAttackerStateUpdate(network::Packet& packet) {
         autoTargetAttacker(data.attackerGuid);
     }
 
+    // VictimState as AzerothCore 4e80596 (Unit.h) and the classic/TBC
+    // cores send it: 0 intact (a miss), 1 hit, 2 dodge, 3 parry, 4 interrupt,
+    // 5 blocks (unused: a block is HITINFO_BLOCK with its amount), 6 evades,
+    // 7 immune, 8 deflects. This read 1 as a dodge, 2 as a parry and 4 as a
+    // block before - one off - so every plain hit showed as a dodge.
+    constexpr uint32_t kVictimDodge = 2, kVictimParry = 3, kVictimEvade = 6,
+                       kVictimImmune = 7, kVictimDeflect = 8;
+    const bool avoided = data.victimState == kVictimDodge || data.victimState == kVictimParry;
+
     // Play combat sounds via CombatSoundManager + character vocalizations
     if (auto* ac = owner_.services().audioCoordinator) {
         if (auto* csm = ac->getCombatSoundManager()) {
             auto weaponSize = audio::CombatSoundManager::WeaponSize::MEDIUM;
-            if (data.isMiss()) {
+            // the original's tables first (weapon subclass x struck
+            // material); the fixed bank below only without them.
+            using MO = audio::CombatSoundManager::MeleeOutcome;
+            const auto picked = owner_.meleeSoundItems(data.attackerGuid, data.targetGuid);
+            const MO outcome = data.isMiss() ? MO::MISS
+                : data.victimState == kVictimDodge ? MO::DODGE
+                : data.victimState == kVictimParry ? MO::PARRY
+                : data.blocked != 0 ? MO::BLOCK
+                : data.isCrit() ? MO::CRIT : MO::HIT;
+            if (csm->playMeleeFromTables({picked[0], picked[1], picked[2], picked[3]}, outcome)) {
+                // played from WeaponImpactSounds / WeaponSwingSounds2
+            } else if (data.isMiss()) {
                 csm->playWeaponMiss(false);
-            } else if (data.victimState == 1 || data.victimState == 2) {
+            } else if (avoided) {
                 // Dodge/parry - swing whoosh but no impact
                 csm->playWeaponSwing(weaponSize, false);
             } else {
@@ -694,10 +753,10 @@ void CombatHandler::handleAttackerStateUpdate(network::Packet& packet) {
         }
         // Character vocalizations
         if (auto* asm_ = ac->getActivitySoundManager()) {
-            if (isPlayerAttacker && !data.isMiss() && data.victimState != 1 && data.victimState != 2) {
+            if (isPlayerAttacker && !data.isMiss() && !avoided) {
                 asm_->playAttackGrunt();
             }
-            if (isPlayerTarget && !data.isMiss() && data.victimState != 1 && data.victimState != 2) {
+            if (isPlayerTarget && !data.isMiss() && !avoided) {
                 asm_->playWound(data.isCrit());
             }
         }
@@ -705,23 +764,24 @@ void CombatHandler::handleAttackerStateUpdate(network::Packet& packet) {
 
     if (data.isMiss()) {
         addCombatText(CombatTextEntry::MISS, 0, 0, isPlayerAttacker, 0, data.attackerGuid, data.targetGuid);
-    } else if (data.victimState == 1) {
+    } else if (data.victimState == kVictimDodge) {
         addCombatText(CombatTextEntry::DODGE, 0, 0, isPlayerAttacker, 0, data.attackerGuid, data.targetGuid);
-    } else if (data.victimState == 2) {
+    } else if (data.victimState == kVictimParry) {
         addCombatText(CombatTextEntry::PARRY, 0, 0, isPlayerAttacker, 0, data.attackerGuid, data.targetGuid);
-    } else if (data.victimState == 4) {
-        // VICTIMSTATE_BLOCKS: show reduced damage and the blocked amount
+    } else if (data.blocked != 0) {
+        // HITINFO_BLOCK: the damage left after the block, and the blocked amount
         if (data.totalDamage > 0)
-            addCombatText(CombatTextEntry::MELEE_DAMAGE, data.totalDamage, 0, isPlayerAttacker, 0, data.attackerGuid, data.targetGuid);
+            addCombatText(data.isCrit() ? CombatTextEntry::CRIT_DAMAGE : CombatTextEntry::MELEE_DAMAGE,
+                          data.totalDamage, 0, isPlayerAttacker, 0, data.attackerGuid, data.targetGuid);
         addCombatText(CombatTextEntry::BLOCK, static_cast<int32_t>(data.blocked), 0, isPlayerAttacker, 0, data.attackerGuid, data.targetGuid);
-    } else if (data.victimState == 5) {
-        // VICTIMSTATE_EVADE: NPC evaded (out of combat zone).
+    } else if (data.victimState == kVictimEvade) {
+        // VICTIMSTATE_EVADES: NPC evaded (out of combat zone).
         addCombatText(CombatTextEntry::EVADE, 0, 0, isPlayerAttacker, 0, data.attackerGuid, data.targetGuid);
-    } else if (data.victimState == 6) {
+    } else if (data.victimState == kVictimImmune) {
         // VICTIMSTATE_IS_IMMUNE: Target is immune to this attack.
         addCombatText(CombatTextEntry::IMMUNE, 0, 0, isPlayerAttacker, 0, data.attackerGuid, data.targetGuid);
-    } else if (data.victimState == 7) {
-        // VICTIMSTATE_DEFLECT: Attack was deflected (e.g. shield slam reflect).
+    } else if (data.victimState == kVictimDeflect) {
+        // VICTIMSTATE_DEFLECTS: Attack was deflected.
         addCombatText(CombatTextEntry::DEFLECT, 0, 0, isPlayerAttacker, 0, data.attackerGuid, data.targetGuid);
     } else {
         CombatTextEntry::Type type;
@@ -750,9 +810,9 @@ void CombatHandler::handleAttackerStateUpdate(network::Packet& packet) {
     if (owner_.hitReactionCallbackRef() && !data.isMiss()) {
         using HR = GameHandler::HitReaction;
         HR reaction = HR::WOUND;
-        if (data.victimState == 1) reaction = HR::DODGE;
-        else if (data.victimState == 2) reaction = HR::PARRY;
-        else if (data.victimState == 4) reaction = HR::BLOCK;
+        if (data.victimState == kVictimDodge) reaction = HR::DODGE;
+        else if (data.victimState == kVictimParry) reaction = HR::PARRY;
+        else if (data.blocked != 0) reaction = HR::BLOCK;
         else if (data.isCrit()) reaction = HR::CRIT_WOUND;
         owner_.hitReactionCallbackRef()(data.targetGuid, reaction);
     }
@@ -795,6 +855,8 @@ void CombatHandler::handleSpellHealLog(network::Packet& packet) {
         addCombatText(CombatTextEntry::ABSORB, static_cast<int32_t>(data.absorbed), data.spellId, isPlayerSource, 0, data.casterGuid, data.targetGuid);
 }
 
+// AC-layout: SMSG_SET_FORCED_REACTIONS - AzerothCore 4e80596 ReputationMgr::SendForceReactions writes
+// uint32 count, count x { uint32 faction_id, uint32 rank }; read in that order below.
 void CombatHandler::handleSetForcedReactions(network::Packet& packet) {
     if (!packet.hasRemaining(4)) return;
     uint32_t count = packet.readUInt32();
@@ -957,11 +1019,15 @@ void CombatHandler::handleHealthUpdate(network::Packet& packet) {
 
 void CombatHandler::handlePowerUpdate(network::Packet& packet) {
     const bool puTbc = isActiveExpansion("tbc");
-    if (!packet.hasRemaining(puTbc ? 8u : 2u) ) return;
-    uint64_t guid = puTbc ? packet.readUInt64() : packet.readPackedGuid();
-    if (!packet.hasRemaining(5)) return;
-    uint8_t  powerType = packet.readUInt8();
-    uint32_t value     = packet.readUInt32();
+    uint64_t guid = 0; uint8_t powerType = 0; uint32_t value = 0;
+    if (puTbc) {
+        if (!packet.hasRemaining(13)) return;
+        guid = packet.readUInt64(); powerType = packet.readUInt8(); value = packet.readUInt32();
+    } else {
+        PowerUpdateData pu;   // 4.1894 AC Unit::SetPower (notice_packets.cpp)
+        if (!parsePowerUpdate(packet, pu)) return;
+        guid = pu.guid; powerType = pu.power; value = pu.value;
+    }
     if (auto* unit = owner_.getUnitByGuid(guid)) unit->setPowerByType(powerType, value);
     if (guid != 0) {
         auto unitId = owner_.guidToUnitId(guid);
@@ -977,8 +1043,9 @@ void CombatHandler::handlePowerUpdate(network::Packet& packet) {
 
 void CombatHandler::handleUpdateComboPoints(network::Packet& packet) {
     const bool cpTbc = isActiveExpansion("tbc");
-    if (!packet.hasRemaining(cpTbc ? 8u : 2u) ) return;
-    uint64_t target = cpTbc ? packet.readUInt64() : packet.readPackedGuid();
+    uint64_t target = 0;
+    if (cpTbc) { if (!packet.hasRemaining(8)) return; target = packet.readUInt64(); }
+    else if (!parsePackedGuidNotice(packet, target)) return;   // 4.1894 AC Unit::SendComboPoints: packGUID, uint8
     if (!packet.hasRemaining(1)) return;
     owner_.comboPointsRef() = packet.readUInt8();
     owner_.comboTargetRef() = target;
@@ -988,10 +1055,10 @@ void CombatHandler::handleUpdateComboPoints(network::Packet& packet) {
 }
 
 void CombatHandler::handlePvpCredit(network::Packet& packet) {
-    if (packet.hasRemaining(16)) {
-        uint32_t honor      = packet.readUInt32();
-        uint64_t victimGuid = packet.readUInt64();
-        uint32_t rank       = packet.readUInt32();
+    if (PvpCreditData c; parsePvpCredit(packet, c)) {   // 4.1892 session_packets.cpp (Player::RewardHonor)
+        const uint32_t honor = c.honor;
+        const uint64_t victimGuid = c.victimGuid;
+        const uint32_t rank = c.victimRank;
         LOG_INFO("SMSG_PVP_CREDIT: honor=", honor, " victim=0x", std::hex, victimGuid, std::dec, " rank=", rank);
         std::string msg = "You gain " + std::to_string(honor) + " honor points.";
         owner_.addLocalChatLine(ChatType::COMBAT_HONOR_GAIN, msg);
@@ -1001,7 +1068,17 @@ void CombatHandler::handlePvpCredit(network::Packet& packet) {
 }
 
 void CombatHandler::handleProcResist(network::Packet& packet) {
-    const bool prUsesFullGuid = isActiveExpansion("tbc");
+    // AzerothCore 4e80596 writes these GUIDs with ObjectGuid's operator<<, a full uint64
+    // (ObjectGuid.cpp), not GetPackGUID(): WotLK reads them as TBC does.
+    const bool prUsesFullGuid = isActiveExpansion("tbc") || isActiveExpansion("wotlk"); // Unit::SendSpellDamageResist
+    if (prUsesFullGuid) {
+        // parseSpellTargetNotice reads the trailing uint8 0 too (notice_packets.cpp).
+        SpellTargetNoticeData n;
+        if (!parseSpellTargetNotice(packet, n)) { packet.skipAll(); return; }
+        if (n.target == owner_.getPlayerGuid())      addCombatText(CombatTextEntry::RESIST, 0, n.spellId, false, 0, n.caster, n.target);
+        else if (n.caster == owner_.getPlayerGuid()) addCombatText(CombatTextEntry::RESIST, 0, n.spellId, true,  0, n.caster, n.target);
+        return;
+    }
     auto readPrGuid = [&]() -> uint64_t {
         if (prUsesFullGuid)
             return (packet.hasRemaining(8)) ? packet.readUInt64() : 0;
@@ -1026,23 +1103,35 @@ void CombatHandler::handleProcResist(network::Packet& packet) {
 void CombatHandler::handleSpellDamageShield(network::Packet& packet) {
     // Classic: packed_guid victim + packed_guid caster + spellId(4) + damage(4) + schoolMask(4)
     // TBC:     uint64 victim + uint64 caster + spellId(4) + damage(4) + schoolMask(4)
-    // WotLK:   packed_guid victim + packed_guid caster + spellId(4) + damage(4) + absorbed(4) + schoolMask(4)
+    // WotLK:   uint64 victim + uint64 caster + spellId(4) + damage(4) + overkill(4) + schoolMask(4)
     const bool shieldTbc = isActiveExpansion("tbc");
+    // Unit::DealDamageShieldDamage (AzerothCore 4e80596) writes both GUIDs full
+    // (ObjectGuid operator<<), victim then caster, then spell, damage, overkill, school.
+    const bool shieldFullGuid = shieldTbc || isActiveExpansion("wotlk");
     const bool shieldWotlkLike = !isClassicLikeExpansion() && !shieldTbc;
+    if (shieldFullGuid && shieldWotlkLike) {
+        DamageShieldData ds;   // 4.1894 parseDamageShield (notice_packets.cpp)
+        if (!parseDamageShield(packet, ds)) { packet.skipAll(); return; }
+        if (ds.caster == owner_.getPlayerGuid())
+            addCombatText(CombatTextEntry::SPELL_DAMAGE, static_cast<int32_t>(ds.damage), ds.spellId, true, 0, ds.caster, ds.victim);
+        else if (ds.victim == owner_.getPlayerGuid())
+            addCombatText(CombatTextEntry::SPELL_DAMAGE, static_cast<int32_t>(ds.damage), ds.spellId, false, 0, ds.caster, ds.victim);
+        return;
+    }
     const auto shieldRem = [&]() { return packet.getRemainingSize(); };
-    const size_t shieldMinSz = shieldTbc ? 24u : 2u;
+    const size_t shieldMinSz = shieldFullGuid ? 24u : 2u;
     if (!packet.hasRemaining(shieldMinSz)) {
         packet.skipAll(); return;
     }
-    if (!shieldTbc && (!packet.hasFullPackedGuid())) {
+    if (!shieldFullGuid && (!packet.hasFullPackedGuid())) {
         packet.skipAll(); return;
     }
-    uint64_t victimGuid = shieldTbc
+    uint64_t victimGuid = shieldFullGuid
         ? packet.readUInt64() : packet.readPackedGuid();
-    if (!packet.hasRemaining(shieldTbc ? 8u : 1u)             || (!shieldTbc && !packet.hasFullPackedGuid())) {
+    if (!packet.hasRemaining(shieldFullGuid ? 8u : 1u)             || (!shieldFullGuid && !packet.hasFullPackedGuid())) {
         packet.skipAll(); return;
     }
-    uint64_t casterGuid = shieldTbc
+    uint64_t casterGuid = shieldFullGuid
         ? packet.readUInt64() : packet.readPackedGuid();
     const size_t shieldTailSize = shieldWotlkLike ? 16u : 12u;
     if (shieldRem() < shieldTailSize) {
@@ -1066,7 +1155,16 @@ void CombatHandler::handleSpellDamageShield(network::Packet& packet) {
 void CombatHandler::handleSpellOrDamageImmune(network::Packet& packet) {
     // WotLK/Classic/Turtle: packed casterGuid + packed victimGuid + uint32 spellId + uint8 saveType
     // TBC:                  full uint64 casterGuid + full uint64 victimGuid + uint32 + uint8
-    const bool immuneUsesFullGuid = isActiveExpansion("tbc");
+    // AzerothCore 4e80596 writes these GUIDs with ObjectGuid's operator<<, a full uint64
+    // (ObjectGuid.cpp), not GetPackGUID(): WotLK reads them as TBC does.
+    const bool immuneUsesFullGuid = isActiveExpansion("tbc") || isActiveExpansion("wotlk"); // Unit::SendSpellDamageImmune
+    if (immuneUsesFullGuid) {
+        SpellTargetNoticeData n;   // 4.1894 parseSpellTargetNotice (notice_packets.cpp)
+        if (!parseSpellTargetNotice(packet, n)) { packet.skipAll(); return; }
+        if (n.caster == owner_.getPlayerGuid() || n.target == owner_.getPlayerGuid())
+            addCombatText(CombatTextEntry::IMMUNE, 0, n.spellId, n.caster == owner_.getPlayerGuid(), 0, n.caster, n.target);
+        return;
+    }
     const size_t minSz = immuneUsesFullGuid ? 21u : 2u;
     if (!packet.hasRemaining(minSz)) {
         packet.skipAll(); return;
@@ -1137,14 +1235,22 @@ void CombatHandler::handleResistLog(network::Packet& packet) {
 // ============================================================
 
 void CombatHandler::handlePetTameFailure(network::Packet& packet) {
+    // AzerothCore 4e80596 PetTameFailure (SharedDefines.h) counts from 1: 1 invalid creature,
+    // 2 too many, 3 already owned, 4 not tameable, 5 another summon active, 6 units can't tame,
+    // 7 no pet available, 8 internal error, 9 too high level, 10 dead, 11 not dead, 12 can't control
+    // exotic, 13 unknown error. The old table started at 0, so every reason showed its neighbour's
+    // text. Texts after the 3.3.5a PETTAME_* GlobalStrings.
     static const char* reasons[] = {
-        "Invalid creature", "Too many pets", "Already tamed",
-        "Wrong faction", "Level too low", "Creature not tameable",
-        "Can't control", "Can't command"
+        "Unknown error",
+        "Invalid creature", "You have too many pets", "Creature is already owned",
+        "That creature isn't tameable", "Another summon is active", "Your unit can't tame",
+        "No pet available", "Internal pet error", "Creature is too high level",
+        "Creature is dead", "Creature is not dead", "You can't control exotic creatures",
+        "Unknown error"
     };
-    if (packet.hasRemaining(1)) {
-        uint8_t reason = packet.readUInt8();
-        const char* msg = (reason < 8) ? reasons[reason] : "Unknown reason";
+    // AC Unit::SendTameFailure: uint8 result (parseU8Notice).
+    if (uint8_t reason = 0; parseU8Notice(packet, reason)) {
+        const char* msg = (reason < 14) ? reasons[reason] : "Unknown reason";
         std::string s = std::string("Failed to tame: ") + msg;
         owner_.addUIError(s);
         owner_.addSystemChatMessage(s);
@@ -1159,8 +1265,8 @@ void CombatHandler::handlePetActionFeedback(network::Packet& packet) {
         "Your pet cannot find a path to the target.",
         "Your pet cannot attack an immune target.",
     };
-    if (!packet.hasRemaining(1)) return;
-    uint8_t msg = packet.readUInt8();
+    uint8_t msg = 0;   // 4.1894 AC Unit::SendPetActionFeedback: uint8 msg (parseU8Notice)
+    if (!parseU8Notice(packet, msg)) return;
     if (msg > 0 && msg < 7 && kPetFeedback[msg]) owner_.addSystemChatMessage(kPetFeedback[msg]);
     packet.skipAll();
 }
@@ -1168,13 +1274,21 @@ void CombatHandler::handlePetActionFeedback(network::Packet& packet) {
 void CombatHandler::handlePetCastFailed(network::Packet& packet) {
     // WotLK: castCount(1) + spellId(4) + reason(1)
     // Classic/TBC: spellId(4) + reason(1) (no castCount)
+    // WotLK: AC Spell::SendPetCastResult writes Spell::WriteCastResultInfo, the same body as
+    // SMSG_CAST_FAILED, so CastFailedParser reads it - with the result's trailing ids it left unread.
     const bool hasCount = isActiveExpansion("wotlk");
     const size_t minSize = hasCount ? 6u : 5u;
     if (packet.hasRemaining(minSize)) {
-        if (hasCount) /*uint8_t castCount =*/ packet.readUInt8();
-        uint32_t spellId   = packet.readUInt32();
-        uint8_t  reason    = (packet.hasRemaining(1))
-                                 ? packet.readUInt8() : 0;
+        uint32_t spellId = 0;
+        uint8_t  reason  = 0;
+        if (hasCount) {
+            CastFailedData cf;
+            CastFailedParser::parse(packet, cf);
+            spellId = cf.spellId; reason = cf.result;
+        } else {
+            spellId = packet.readUInt32();
+            reason  = packet.hasRemaining(1) ? packet.readUInt8() : 0;
+        }
         LOG_DEBUG("SMSG_PET_CAST_FAILED: spell=", spellId,
                   " reason=", static_cast<int>(reason));
         if (reason != 0) {
@@ -1210,8 +1324,8 @@ void CombatHandler::handlePetBroken(network::Packet& packet) {
 }
 
 void CombatHandler::handlePetLearnedSpell(network::Packet& packet) {
-    if (packet.hasRemaining(4)) {
-        uint32_t spellId = packet.readUInt32();
+    // AC WorldPackets::Pet::PetLearnedSpell::Write: uint32 SpellID (parseU32Notice).
+    if (uint32_t spellId = 0; parseU32Notice(packet, spellId)) {
         owner_.petSpellListRef().push_back(spellId);
         const std::string& sname = owner_.getSpellName(spellId);
         owner_.addSystemChatMessage("Your pet has learned " + (sname.empty() ? "a new ability." : sname + "."));
@@ -1222,8 +1336,8 @@ void CombatHandler::handlePetLearnedSpell(network::Packet& packet) {
 }
 
 void CombatHandler::handlePetUnlearnedSpell(network::Packet& packet) {
-    if (packet.hasRemaining(4)) {
-        uint32_t spellId = packet.readUInt32();
+    // AC WorldPackets::Pet::PetUnlearnedSpell::Write: uint32 SpellID (parseU32Notice).
+    if (uint32_t spellId = 0; parseU32Notice(packet, spellId)) {
         owner_.petSpellListRef().erase(
             std::remove(owner_.petSpellListRef().begin(), owner_.petSpellListRef().end(), spellId),
             owner_.petSpellListRef().end());
@@ -1770,7 +1884,7 @@ void CombatHandler::releaseSpirit() {
         owner_.repopPendingRef() = true;
         owner_.lastRepopRequestMsRef() = static_cast<uint64_t>(now);
         LOG_INFO("Sent CMSG_REPOP_REQUEST (Release Spirit)");
-        network::Packet cq(wireOpcode(Opcode::MSG_CORPSE_QUERY));
+        network::Packet cq = request::corpseQuery();
         owner_.getSocket()->send(cq);
     }
 }
@@ -1807,7 +1921,7 @@ void CombatHandler::reclaimCorpse() {
 
 void CombatHandler::useSelfRes() {
     if (!owner_.selfResAvailableRef() || !owner_.getSocket()) return;
-    network::Packet pkt(wireOpcode(Opcode::CMSG_SELF_RES));
+    network::Packet pkt = request::selfRes();
     owner_.getSocket()->send(pkt);
     owner_.selfResAvailableRef() = false;
     LOG_INFO("Sent CMSG_SELF_RES (Reincarnation / Twisting Nether)");
@@ -1904,6 +2018,31 @@ void CombatHandler::handleXpGain(network::Packet& packet) {
         msg += " (+" + std::to_string(data.groupBonus) + " group bonus)";
     }
     owner_.addLocalChatLine(ChatType::COMBAT_XP_GAIN, msg);
+}
+
+// WeaponImpactSounds picks by the attacker's weapon and what it struck.
+// 3.3.5a layout: UNIT_VIRTUAL_ITEM_SLOT_ID 56 (main hand), 57 (off hand) on a
+// creature; the visible equipment array is indexed by EquipSlot.
+std::array<uint32_t, 4> GameHandler::meleeSoundItems(uint64_t attackerGuid, uint64_t victimGuid) const {
+    auto slots = [this](uint64_t guid) -> std::array<uint32_t, 3> { // main hand, off hand, chest
+        if (guid == 0) return {0, 0, 0};
+        if (guid == playerGuid) {
+            return {inventory.getEquipSlot(EquipSlot::MAIN_HAND).item.itemId,
+                    inventory.getEquipSlot(EquipSlot::OFF_HAND).item.itemId,
+                    inventory.getEquipSlot(EquipSlot::CHEST).item.itemId};
+        }
+        if (const auto* visible = getOtherPlayerVisibleEquipment(guid)) {
+            return {(*visible)[static_cast<size_t>(EquipSlot::MAIN_HAND)],
+                    (*visible)[static_cast<size_t>(EquipSlot::OFF_HAND)],
+                    (*visible)[static_cast<size_t>(EquipSlot::CHEST)]};
+        }
+        auto entity = getEntityManager().getEntity(guid);
+        if (entity && entity->getType() == ObjectType::UNIT)
+            return {entity->getField(56), entity->getField(57), 0};
+        return {0, 0, 0};
+    };
+    const auto a = slots(attackerGuid), v = slots(victimGuid);
+    return {a[0], v[2], v[1], v[0]};
 }
 
 } // namespace game

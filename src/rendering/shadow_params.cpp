@@ -22,7 +22,7 @@ bool createShadowParamsSet(VkDevice device, VmaAllocator allocator,
     allocCI.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
     allocCI.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
     VmaAllocationInfo allocInfo{};
-    if (vmaCreateBuffer(allocator, &bufCI, &allocCI, &out.ubo, &out.alloc, &allocInfo) !=
+    if (trackedVmaCreateBuffer(allocator, &bufCI, &allocCI, &out.ubo, &out.alloc, &allocInfo) !=
         VK_SUCCESS) {
         LOG_ERROR(owner, ": failed to create shadow params UBO");
         return false;
@@ -69,7 +69,7 @@ bool createShadowParamsSet(VkDevice device, VmaAllocator allocator,
     poolCI.maxSets = 1;
     poolCI.poolSizeCount = 2;
     poolCI.pPoolSizes = poolSizes;
-    if (vkCreateDescriptorPool(device, &poolCI, nullptr, &out.pool) != VK_SUCCESS) {
+    if (trackedVkCreateDescriptorPool(device, &poolCI, nullptr, &out.pool) != VK_SUCCESS) {
         LOG_ERROR(owner, ": failed to create shadow params pool");
         return false;
     }
@@ -79,7 +79,7 @@ bool createShadowParamsSet(VkDevice device, VmaAllocator allocator,
     setAlloc.descriptorPool = out.pool;
     setAlloc.descriptorSetCount = 1;
     setAlloc.pSetLayouts = &out.layout;
-    if (vkAllocateDescriptorSets(device, &setAlloc, &out.set) != VK_SUCCESS) {
+    if (trackedVkAllocateDescriptorSets(device, &setAlloc, &out.set) != VK_SUCCESS) {
         LOG_ERROR(owner, ": failed to allocate shadow params set");
         return false;
     }
@@ -115,7 +115,7 @@ bool createShadowParamsSet(VkDevice device, VmaAllocator allocator,
 
 void destroyShadowParamsSet(VkDevice device, VmaAllocator allocator, ShadowParamsSet& s) {
     if (s.pool) {
-        vkDestroyDescriptorPool(device, s.pool, nullptr);
+        trackedVkDestroyDescriptorPool(device, s.pool, nullptr);
         s.pool = VK_NULL_HANDLE;
         // Freed with the pool, so this handle is only ever stale after it.
         s.set = VK_NULL_HANDLE;

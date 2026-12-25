@@ -1,8 +1,10 @@
 #include "ui/graphics_choices.hpp"
 #ifdef WOWEE_PS4
 #include "platform/ps4/ps4_platform.hpp"
+#include "platform/ps4/input_ps4.hpp"
 #endif
 #include "ui/game_screen.hpp"
+#include "game/local_realm.hpp"
 #include "rendering/render_setting_bridge.hpp"
 #include "addons/lua_api_registrations.hpp"
 #include "ui/escape_action.hpp"
@@ -31,6 +33,7 @@
 #include "rendering/character_renderer.hpp"
 #include "rendering/camera.hpp"
 #include "rendering/camera_controller.hpp"
+#include "audio/vocal_ui_errors.hpp"
 #include "audio/audio_coordinator.hpp"
 #include "audio/audio_engine.hpp"
 #include "audio/music_manager.hpp"
@@ -440,17 +443,35 @@ void GameScreen::render(game::GameHandler& gameHandler) {
 
     // Set up UI error frame callback (once)
     if (!uiErrorCallbackSet_) {
-        gameHandler.setUIErrorCallback([this](const std::string& msg) {
+        gameHandler.setUIErrorCallback([this, gh = &gameHandler](const std::string& msg) {
             // The sound first, and outside the gate. It belongs to no
             // element - the error is the same error whoever draws the text -
             // and it sat after the return, so handing the errors over would
             // have taken the sound with them.
             if (auto* ac = services_.audioCoordinator) {
-                if (auto* sfx = ac->getUiSoundManager()) sfx->playError();
+                if (auto* sfx = ac->getUiSoundManager()) {
+                    sfx->playError();
+                    // the character's spoken line for the errors that
+                    // have one (VocalUISounds.dbc), in the player's own voice.
+                    if (const auto vocal = audio::vocalErrorForText(msg)) {
+                        if (const auto* ch = gh->getActiveCharacter()) {
+                            // a death knight's line goes through its race's voice filter.
+                            const bool female = ch->gender == game::Gender::FEMALE;
+                            const uint32_t filter = ch->characterClass == game::Class::DEATH_KNIGHT
+                                ? ac->deathKnightVoiceFilter(static_cast<uint8_t>(ch->race), female) : 0;
+                            sfx->playVocalError(*vocal, static_cast<uint8_t>(ch->race), female, filter);
+                        }
+                    }
+                }
             }
             // UIErrorsFrame draws the text now. The sound above is still
             // ours: FrameXML plays none for these, so it would go silent.
             (void)msg;
+        });
+        // text emote sounds (EmotesTextSound.dbc) for every speaker.
+        gameHandler.setTextEmoteSoundCallback([this](uint32_t emote, uint8_t race, bool female) {
+            if (auto* ac = services_.audioCoordinator)
+                if (auto* sfx = ac->getUiSoundManager()) sfx->playTextEmoteSound(emote, race, female);
         });
         uiErrorCallbackSet_ = true;
     }
@@ -737,6 +758,39 @@ void GameScreen::render(game::GameHandler& gameHandler) {
     gameHandler.setAutoLoot(settingsPanel_.pendingAutoLoot);
     gameHandler.setAutoSellGrey(settingsPanel_.pendingAutoSellGrey);
     gameHandler.setAutoRepair(settingsPanel_.pendingAutoRepair);
+
+    // Solo-Balance (game/local_solo_balance.hpp): the settings go to the local
+    // realm, which uses them only while it runs single-player. `.danger` flips
+    // the realm's own copy; that change comes back here and is saved.
+    if (auto* realm = gameHandler.localServiceRealm()) {
+        game::LocalSoloBalance wanted;
+        wanted.enabled = settingsPanel_.pendingSoloBalance;
+        wanted.companionScaling = settingsPanel_.pendingSoloCompanion;
+        wanted.dangerousOverworld = settingsPanel_.pendingSoloDanger;
+        wanted.professionRates = settingsPanel_.pendingSoloSkillGain;
+        wanted.manyProfessions = settingsPanel_.pendingSoloProfessions;
+        wanted.reducedXp = settingsPanel_.pendingSoloXpRate == 1;
+        wanted.instanceScaling = settingsPanel_.pendingSoloInstances;
+        if (realm != soloBalanceRealm_ || wanted != soloBalanceSent_) {
+            soloBalanceRealm_ = realm;
+            realm->setSoloBalance(wanted);
+            soloBalanceSent_ = wanted;
+        } else if (const auto now = realm->soloBalance(); now != soloBalanceSent_) {
+            settingsPanel_.pendingSoloDanger = now.dangerousOverworld;
+            soloBalanceSent_ = now;
+            saveSettings();
+        }
+    }
+
+    // Playerbots: companions' follow distance (cheap float sync).
+    if (auto* realm = gameHandler.localServiceRealm()) {
+        realm->setPlayerbotFollowExtra(settingsPanel_.pendingBotFollowExtra);
+    }
+#if defined(WOWEE_PS4)
+    platform::ps4::setInputStickTuning(settingsPanel_.pendingStickDeadzone,
+                                       settingsPanel_.pendingLookSpeed,
+                                       settingsPanel_.pendingCursorSpeed);
+#endif
 
     // Sync chat auto-join settings to GameHandler
     gameHandler.chatAutoJoin.general = chatPanel_.chatAutoJoinGeneral;
@@ -1830,6 +1884,11 @@ void GameScreen::processTargetInput(game::GameHandler& gameHandler) {
         }
     }
 
+    // SpellStopTargeting: a right click or Escape drops the pending ground spell.
+    if (gameHandler.pendingGroundSpell() &&
+        (input.isMouseButtonJustPressed(SDL_BUTTON_RIGHT) || input.isKeyJustPressed(SDL_SCANCODE_ESCAPE)))
+        gameHandler.cancelGroundTargeting();
+
     // Left-click targeting: only on mouse-up if the mouse didn't drag (camera rotate)
     // Record press position on mouse-down
     if (!io.WantCaptureMouse && !frameXmlOwnsMouse() &&
@@ -1856,6 +1915,25 @@ void GameScreen::processTargetInput(game::GameHandler& gameHandler) {
                 float screenH = static_cast<float>(window->getHeight());
 
                 rendering::Ray ray = camera->screenToWorldRay(leftClickPressPos_.x, leftClickPressPos_.y, screenW, screenH);
+
+                // a destination spell waiting for its ground point: march the
+                // click ray down to the terrain and cast there.
+                if (gameHandler.pendingGroundSpell()) {
+                    if (auto* tm = renderer->getTerrainManager()) {
+                        const glm::vec3 dir = glm::normalize(ray.direction);
+                        for (float t = 0.5f; t <= 300.0f; t += 0.5f) {
+                            const glm::vec3 at = ray.origin + dir * t;
+                            const auto ground = tm->getHeightAt(at.x, at.y);
+                            if (ground && at.z <= *ground) {
+                                const glm::vec3 server = core::coords::canonicalToServer(
+                                    core::coords::renderToCanonical(glm::vec3(at.x, at.y, *ground)));
+                                gameHandler.castPendingGroundSpell(server.x, server.y, server.z);
+                                break;
+                            }
+                        }
+                    }
+                    return;
+                }
 
                 // Use the same authoritative position and forgiving click volume
                 // as right-click for a hooked bobber. Its tiny, partly submerged

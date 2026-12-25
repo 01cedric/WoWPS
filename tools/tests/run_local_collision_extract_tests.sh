@@ -17,7 +17,7 @@ if [ "${SANITIZE:-0}" = 1 ]; then SAN_FLAGS=(-fsanitize=address,undefined -fno-o
 "${CXX:-c++}" -std=c++20 -O1 -g "${SAN_FLAGS[@]}" \
     -I"$ROOT/include" -I"$ROOT/extern" -I"$ROOT/extern/glm" \
     -DWOWEE_MPQ_SOURCE_AVAILABLE \
-    "$ROOT/tools/local_realm/extract_collision.cpp" \
+    "$ROOT/tools/local_realm/extract_collision.cpp" "$ROOT/src/game/local_map_collision.cpp" \
     "$ROOT/src/pipeline/adt_loader.cpp" "$ROOT/src/pipeline/adt_alpha.cpp" \
     "$ROOT/src/pipeline/m2_loader.cpp" "$ROOT/src/pipeline/wmo_loader.cpp" \
     "$ROOT/src/pipeline/mpq_asset_source.cpp" "$ROOT/src/pipeline/dbc_loader.cpp" \

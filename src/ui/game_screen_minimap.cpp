@@ -1790,6 +1790,18 @@ void GameScreen::saveSettings() {
     out << "auto_loot=" << (settingsPanel_.pendingAutoLoot ? 1 : 0) << "\n";
     out << "auto_sell_grey=" << (settingsPanel_.pendingAutoSellGrey ? 1 : 0) << "\n";
     out << "auto_repair=" << (settingsPanel_.pendingAutoRepair ? 1 : 0) << "\n";
+    out << "solo_balance=" << (settingsPanel_.pendingSoloBalance ? 1 : 0) << "\n";
+    out << "solo_companion=" << (settingsPanel_.pendingSoloCompanion ? 1 : 0) << "\n";
+    out << "solo_danger=" << (settingsPanel_.pendingSoloDanger ? 1 : 0) << "\n";
+    out << "solo_skill_gain=" << (settingsPanel_.pendingSoloSkillGain ? 1 : 0) << "\n";
+    out << "solo_professions=" << (settingsPanel_.pendingSoloProfessions ? 1 : 0) << "\n";
+    out << "solo_xp_rate=" << settingsPanel_.pendingSoloXpRate << "\n";
+    out << "solo_instances=" << (settingsPanel_.pendingSoloInstances ? 1 : 0) << "\n";
+    out << "stick_deadzone=" << settingsPanel_.pendingStickDeadzone << "\n";
+    out << "look_speed=" << settingsPanel_.pendingLookSpeed << "\n";
+    out << "cursor_speed=" << settingsPanel_.pendingCursorSpeed << "\n";
+    out << "world_bot_count=" << settingsPanel_.pendingWorldBotCount << "\n";
+    out << "bot_follow_extra=" << settingsPanel_.pendingBotFollowExtra << "\n";
     out << "graphics_preset=" << static_cast<int>(settingsPanel_.currentGraphicsPreset) << "\n";
     out << "ground_clutter_density=" << settingsPanel_.pendingGroundClutterDensity << "\n";
     out << "grass_enabled=" << (settingsPanel_.pendingGrassEnabled ? 1 : 0) << "\n";
@@ -2053,6 +2065,18 @@ void GameScreen::loadSettings() {
             else if (key == "auto_loot") settingsPanel_.pendingAutoLoot = (std::stoi(val) != 0);
             else if (key == "auto_sell_grey") settingsPanel_.pendingAutoSellGrey = (std::stoi(val) != 0);
             else if (key == "auto_repair") settingsPanel_.pendingAutoRepair = (std::stoi(val) != 0);
+            else if (key == "solo_balance") settingsPanel_.pendingSoloBalance = (std::stoi(val) != 0);
+            else if (key == "solo_companion") settingsPanel_.pendingSoloCompanion = (std::stoi(val) != 0);
+            else if (key == "solo_danger") settingsPanel_.pendingSoloDanger = (std::stoi(val) != 0);
+            else if (key == "solo_skill_gain") settingsPanel_.pendingSoloSkillGain = (std::stoi(val) != 0);
+            else if (key == "solo_professions") settingsPanel_.pendingSoloProfessions = (std::stoi(val) != 0);
+            else if (key == "solo_xp_rate") settingsPanel_.pendingSoloXpRate = std::clamp(std::stoi(val), 0, 1);
+            else if (key == "solo_instances") settingsPanel_.pendingSoloInstances = (std::stoi(val) != 0);
+            else if (key == "stick_deadzone") settingsPanel_.pendingStickDeadzone = std::clamp(std::stof(val), 0.05f, 0.40f);
+            else if (key == "look_speed") settingsPanel_.pendingLookSpeed = std::clamp(std::stof(val), 0.25f, 3.0f);
+            else if (key == "cursor_speed") settingsPanel_.pendingCursorSpeed = std::clamp(std::stof(val), 0.25f, 3.0f);
+            else if (key == "world_bot_count") settingsPanel_.pendingWorldBotCount = std::clamp(std::stoi(val), 0, 16);
+            else if (key == "bot_follow_extra") settingsPanel_.pendingBotFollowExtra = std::clamp(std::stof(val), 0.0f, 10.0f);
             else if (key == "graphics_preset") {
                 int presetVal = std::clamp(std::stoi(val), 0, 4);
                 settingsPanel_.currentGraphicsPreset = static_cast<SettingsPanel::GraphicsPreset>(presetVal);

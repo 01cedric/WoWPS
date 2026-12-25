@@ -168,6 +168,21 @@ public:
     [[nodiscard]] std::string helpText() const override { return "Clear chat history"; }
 };
 
+// --- /timetest ---
+// the 3.3.5a client's taxi benchmark: "/timetest 1" / "/timetest 0" sends CMSG_SET_TAXI_BENCHMARK_MODE (uint8),
+// which AC WorldSession::HandleSetTaxiBenchmarkOpcode turns into PLAYER_FLAGS_TAXI_BENCHMARK. External realm only.
+class TimeTestCommand : public IChatCommand {
+public:
+    ChatCommandResult execute(ChatCommandContext& ctx) override {
+        const std::string& a = ctx.args;
+        const bool on = !a.empty() && a != "0" && a != "off";
+        ctx.gameHandler.sendTaxiBenchmarkMode(on);
+        return {};
+    }
+    [[nodiscard]] std::vector<std::string> aliases() const override { return {"timetest"}; }
+    [[nodiscard]] std::string helpText() const override { return "Taxi flight timer (1 on, 0 off)"; }
+};
+
 // --- /difficulty ---
 class DifficultyCommand : public IChatCommand {
 public:
@@ -257,6 +272,7 @@ void registerSystemCommands(ChatCommandRegistry& reg) {
     reg.registerCommand(std::make_unique<StopMacroCommand>());
     reg.registerCommand(std::make_unique<ClearCommand>());
     reg.registerCommand(std::make_unique<DifficultyCommand>());
+    reg.registerCommand(std::make_unique<TimeTestCommand>());
 }
 
 } // namespace ui

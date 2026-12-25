@@ -1,4 +1,6 @@
 #include "game/local_bots.hpp"
+#include <chrono>
+#include <random>
 #define private public
 #include "game/local_realm.hpp"
 #undef private
@@ -64,7 +66,7 @@ int main(){
  h.state=LocalRealmState::Hosting;g.state=LocalRealmState::Connected;h.realmId=g.realmId=123;h.directory=dir;h.self=player(1);g.self=player(2);h.saved={{{1,11},h.self},{{2,22},g.self}};
  h.gameplay.setRemoteNpcs({banker()});g.gameplay.setRemoteNpcs({banker()});h.refreshPlayers();g.players=h.players;auto& member=h.saved[1].player;
  assert(h.openSocket(0) && g.openSocket(0));g.host=loopback(h.port);g.session=987;LocalRealm::Impl::Peer peer;peer.guid=2;peer.identity={2,22};peer.address=loopback(g.port);peer.session=g.session;peer.loading=false;h.peers.push_back(peer);
- auto receive=[&]{for(;;){std::array<uint8_t,MaxPacket+1> bytes{};auto n=::recvfrom(g.socket,reinterpret_cast<char*>(bytes.data()),bytes.size(),net::datagramFlags(),nullptr,nullptr);if(n<0){assert(net::isWouldBlock(net::lastError()));break;}Reader r(bytes.data(),n);assert(r.u32()==WireMagic && r.u8()==Version);auto type=Message(r.u8());assert(r.u16()==n);auto seq=r.u32();auto token=r.u64();g.handleClient(type,r,g.host,token,seq);}};
+ auto receive=[&]{for(;;){std::array<uint8_t,MaxPacket+1> bytes{};auto n=::recvfrom(g.socket,reinterpret_cast<char*>(bytes.data()),bytes.size(),net::datagramFlags(),nullptr,nullptr);if(n<0){assert(net::isWouldBlock(net::lastError()));break;}Reader r(bytes.data(),n);assert(r.u32()==WireMagic && r.u8()==WireByte);auto type=Message(r.u8());assert(r.u16()==n);auto seq=r.u32();auto token=r.u64();g.handleClient(type,r,g.host,token,seq);}};
  auto command=[&](LocalRealmCommand cmd){assert(guest.command(cmd));guest.update(.21f);h.receive();h.history(h.peers[0]);receive();assert(g.pendingCommands.empty());};
  const auto good=h.directory;auto cmd=move(member,1,20,10);h.directory+="/missing";command(cmd);assert(!h.peers[0].lastCommandSuccess && member.inventory==player(2).inventory);h.directory=good;
  command(cmd);assert(h.peers[0].lastCommandSuccess && localInventoryIndex(member,0)==member.inventory.size() && g.self.inventory==member.inventory);

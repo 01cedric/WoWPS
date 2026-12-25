@@ -20,7 +20,17 @@ struct LocalQuestChainPredicate {
 enum class LocalQuestChainPlayerConditionKind : uint8_t {
     ItemCount = 1,
     ReputationRank = 2,
-    KnownSpell = 3
+    KnownSpell = 3,
+    ZoneId = 4,        // 4.1337 CONDITION_ZONEID: the character's zone
+    ClassMask = 5,     // 4.1337 CONDITION_CLASS: the character's class in the mask
+    Achievement = 6,   // 4.1337 CONDITION_ACHIEVEMENT: Player::HasAchieved
+    SpawnMask = 7,     // P15 CONDITION_SPAWNMASK: the spawn mode of the character's map in the mask
+    AreaId = 8,        // P15 CONDITION_AREAID (23): WorldObject::GetAreaId of the character
+    DailyQuestDone = 9, // P15 CONDITION_DAILY_QUEST_DONE (43): Player::IsDailyQuestDone (today's daily rewards)
+    RewardedRepeatable = 10, // P15 SatisfyQuestPreviousQuest's IsQuestRewarded of a repeatable previous quest (rewarded once)
+    TimedQuestDone = 11, // P15 !SatisfyQuestDay / Week of an exclusive-group member: rewarded in this reset period (value: kind)
+    AuraEffect = 12,  // P15 CONDITION_AURA (1): Unit::HasAuraEffect(spell, effect index) of the character (value: the index)
+    WorldState = 13   // P15 CONDITION_WORLD_STATE (11): sWorldState->getWorldState(index) == value
 };
 // Player-state conditions are immutable admission metadata. `value` is the
 // required item count, reputation-rank bit mask, or zero for KnownSpell.

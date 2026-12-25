@@ -72,6 +72,12 @@ public:
      */
     [[nodiscard]] bool isAuthenticating() const { return authenticating; }
 
+    /// 4.1969 after the world connection dropped: reconnect to the logon server this screen last used and resume
+    /// the session with its key (AUTH_RECONNECT_CHALLENGE / PROOF), as the 3.3.5a client does, instead of asking
+    /// for the password. A refusal leaves the ordinary login in place.
+    void beginReconnect(auth::AuthHandler& authHandler, const std::string& account,
+                        const std::vector<uint8_t>& sessionKey);
+
     void stopLoginMusic();
     void prepareScene(float deltaSeconds);
     void releaseSceneResources(); // Before Vulkan frame recording only.
@@ -193,6 +199,7 @@ private:
     // Saved password hash (SHA1(UPPER(user):UPPER(pass)) as hex)
     std::string savedPasswordHash;
     bool usingStoredHash = false;
+    bool reconnectAttempt_ = false;  // 4.1969 the running attempt is a logon reconnect
     static constexpr const char* PASSWORD_PLACEHOLDER = "\x01\x01\x01\x01\x01\x01\x01\x01";
 
     // Saved server-specific profiles

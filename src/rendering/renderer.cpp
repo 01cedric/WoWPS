@@ -1,3 +1,5 @@
+#include "rendering/sun_visibility.hpp"
+#include "rendering/world_visibility.hpp"
 #ifdef WOWEE_PS4
 #include "platform/ps4/ps4_platform.hpp"
 #include "platform/ps4/heap_growth.hpp"
@@ -11,6 +13,7 @@
 #include "rendering/environment_weather.hpp"
 #include "core/future_wait_guard.hpp"
 #include "rendering/renderer.hpp"
+#include "game/weather_state.hpp"
 #include "rendering/local_light_budget.hpp"
 #include "rendering/volumetric_eligibility.hpp"
 
@@ -35,6 +38,7 @@
 #include "rendering/lens_flare.hpp"
 #include "rendering/weather.hpp"
 #include "rendering/lightning.hpp"
+#include "rendering/channel_beams.hpp" // P19
 #include "rendering/lighting_manager.hpp"
 #include "core/profiler.hpp"
 #include "core/thread_pool.hpp"
@@ -165,7 +169,7 @@ bool Renderer::createPerFrameResources() {
     }
 #endif
     for (uint32_t i = 0; i < MAX_FRAMES; i++) {
-        if (vmaCreateImage(vkCtx->getAllocator(), &imgCI, &imgAllocCI,
+        if (trackedVmaCreateImage(vkCtx->getAllocator(), &imgCI, &imgAllocCI,
                 &shadowDepthImage[i], &shadowDepthAlloc[i], nullptr) != VK_SUCCESS) {
             LOG_ERROR("Failed to create shadow depth image [", i, "]");
             return false;
@@ -323,7 +327,7 @@ bool Renderer::createPerFrameResources() {
     poolInfo.poolSizeCount = 2;
     poolInfo.pPoolSizes = poolSizes;
 
-    if (vkCreateDescriptorPool(device, &poolInfo, nullptr, &sceneDescriptorPool) != VK_SUCCESS) {
+    if (trackedVkCreateDescriptorPool(device, &poolInfo, nullptr, &sceneDescriptorPool) != VK_SUCCESS) {
         LOG_ERROR("Failed to create scene descriptor pool");
         return false;
     }
@@ -341,7 +345,7 @@ bool Renderer::createPerFrameResources() {
         allocInfo.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
 
         VmaAllocationInfo mapInfo{};
-        if (vmaCreateBuffer(vkCtx->getAllocator(), &bufInfo, &allocInfo,
+        if (trackedVmaCreateBuffer(vkCtx->getAllocator(), &bufInfo, &allocInfo,
                 &perFrameUBOs[i], &perFrameUBOAllocs[i], &mapInfo) != VK_SUCCESS) {
             LOG_ERROR("Failed to create per-frame UBO ", i);
             return false;
@@ -355,7 +359,7 @@ bool Renderer::createPerFrameResources() {
         setAlloc.descriptorSetCount = 1;
         setAlloc.pSetLayouts = &perFrameSetLayout;
 
-        if (vkAllocateDescriptorSets(device, &setAlloc, &perFrameDescSets[i]) != VK_SUCCESS) {
+        if (trackedVkAllocateDescriptorSets(device, &setAlloc, &perFrameDescSets[i]) != VK_SUCCESS) {
             LOG_ERROR("Failed to allocate per-frame descriptor set ", i);
             return false;
         }
@@ -405,7 +409,7 @@ bool Renderer::createPerFrameResources() {
         allocInfo.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
 
         VmaAllocationInfo mapInfo{};
-        if (vmaCreateBuffer(vkCtx->getAllocator(), &bufInfo, &allocInfo,
+        if (trackedVmaCreateBuffer(vkCtx->getAllocator(), &bufInfo, &allocInfo,
                 &reflPerFrameUBO, &reflPerFrameUBOAlloc, &mapInfo) != VK_SUCCESS) {
             LOG_ERROR("Failed to create reflection per-frame UBO");
             return false;
@@ -421,7 +425,7 @@ bool Renderer::createPerFrameResources() {
         setAlloc.descriptorSetCount = MAX_FRAMES;
         setAlloc.pSetLayouts = layouts;
 
-        if (vkAllocateDescriptorSets(device, &setAlloc, reflPerFrameDescSet) != VK_SUCCESS) {
+        if (trackedVkAllocateDescriptorSets(device, &setAlloc, reflPerFrameDescSet) != VK_SUCCESS) {
             LOG_ERROR("Failed to allocate reflection per-frame descriptor sets");
             return false;
         }
@@ -479,7 +483,7 @@ void Renderer::destroyPerFrameResources() {
         destroy(vkCtx->getAllocator(), perFrameUBOs[i], perFrameUBOAllocs[i]);
     }
     if (reflPerFrameUBO) {
-        vmaDestroyBuffer(vkCtx->getAllocator(), reflPerFrameUBO, reflPerFrameUBOAlloc);
+        trackedVmaDestroyBuffer(vkCtx->getAllocator(), reflPerFrameUBO, reflPerFrameUBOAlloc);
         reflPerFrameUBO = VK_NULL_HANDLE;
         reflPerFrameUBOMapped = nullptr;
     }
@@ -490,7 +494,7 @@ void Renderer::destroyPerFrameResources() {
     for (uint32_t i = 0; i < MAX_FRAMES; i++) {
         if (shadowFramebuffer[i]) { vkDestroyFramebuffer(device, shadowFramebuffer[i], nullptr); shadowFramebuffer[i] = VK_NULL_HANDLE; }
         if (shadowDepthView[i]) { vkDestroyImageView(device, shadowDepthView[i], nullptr); shadowDepthView[i] = VK_NULL_HANDLE; }
-        if (shadowDepthImage[i]) { vmaDestroyImage(vkCtx->getAllocator(), shadowDepthImage[i], shadowDepthAlloc[i]); shadowDepthImage[i] = VK_NULL_HANDLE; shadowDepthAlloc[i] = VK_NULL_HANDLE; }
+        if (shadowDepthImage[i]) { trackedVmaDestroyImage(vkCtx->getAllocator(), shadowDepthImage[i], shadowDepthAlloc[i]); shadowDepthImage[i] = VK_NULL_HANDLE; shadowDepthAlloc[i] = VK_NULL_HANDLE; }
         shadowDepthLayout_[i] = VK_IMAGE_LAYOUT_UNDEFINED;
 #ifdef WOWEE_PS4
         shadowDepthReceiptReady_[i] = false;
@@ -517,6 +521,16 @@ void Renderer::updatePerFrameUBO() {
         currentFrameData.fogColor = glm::vec4(lp.fogColor, 1.0f);
         currentFrameData.fogParams.x = lp.fogStart;
         currentFrameData.fogParams.y = lp.fogEnd;
+
+        // MFOG: inside a WMO group the model's own fog takes over, faded by
+        // its radii (wmo_fog.hpp).
+        if (wmoRenderer && camera) {
+            if (const auto wmoFog = wmoRenderer->fogAt(camera->getPosition())) {
+                glm::vec3 fogColor = lp.fogColor;
+                applyWmoFog(*wmoFog, fogColor, currentFrameData.fogParams.x, currentFrameData.fogParams.y);
+                currentFrameData.fogColor = glm::vec4(fogColor, 1.0f);
+            }
+        }
 
         // Shift fog to blue when camera is significantly underwater (terrain water only).
         if (waterRenderer && camera) {
@@ -826,6 +840,13 @@ bool Renderer::initialize(core::Window* win) {
     if (!lightning->initialize(vkCtx, perFrameSetLayout))
         LOG_WARNING("Lightning effect initialization failed (non-fatal)");
 
+    checkpoint("channel beams"); // P19
+    channelBeams = std::make_unique<ChannelBeams>();
+    if (!channelBeams->initialize(vkCtx, perFrameSetLayout)) {
+        LOG_WARNING("Channel beam initialization failed (non-fatal)");
+        channelBeams.reset();
+    }
+
     checkpoint("swim");
     swimEffects = std::make_unique<SwimEffects>();
     syncSwimEffectsTargetPass();
@@ -993,6 +1014,7 @@ void Renderer::shutdown() {
         lightning->shutdown();
         lightning.reset();
     }
+    if (channelBeams) { channelBeams->shutdown(); channelBeams.reset(); } // P19
 
     if (swimEffects) {
         swimEffects->shutdown();
@@ -1181,6 +1203,7 @@ void Renderer::applyMsaaChange() {
     if (footprintRenderer) footprintRenderer->recreatePipelines();
     if (weather) weather->recreatePipelines();
     if (lightning) lightning->recreatePipelines();
+    if (channelBeams) channelBeams->recreatePipelines(); // P19
     if (swimEffects) {
         syncSwimEffectsTargetPass();
         swimEffects->recreatePipelines();
@@ -1563,7 +1586,10 @@ void Renderer::endFrame() {
         const float elevation = characterPosition.z - fogGround;
         const float elevatedBlend = glm::smoothstep(20.0f, 50.0f, elevation);
         const float sourceAbove = glm::smoothstep(-0.05f, 0.0f, -currentFrameData.lightDir.z);
-        const float localShaftScale = 1.0f - 0.30f * elevatedBlend * sourceAbove;
+        float localShaftScale = 1.0f - 0.30f * elevatedBlend * sourceAbove;
+        // The camera-to-sun probe controls lens flare only. Shafts integrate
+        // light against the two shadow maps up to each pixel's own surface.
+        // A gate post covering the disk must not extinguish the adjacent gaps.
         postProcessPipeline_->setVolumetricLighting(lightSpaceMatrix, nearLightSpaceMatrix_,
             glm::vec3(currentFrameData.lightDir), glm::vec3(currentFrameData.lightColor) * localShaftScale,
             shadowDepthView[frame], volumeEligibility.allowed && !inspectSurfaceShadow,
@@ -1679,6 +1705,9 @@ void Renderer::endFrame() {
     shadowDepthRecorded_ = false;
 #endif
     currentCmd = VK_NULL_HANDLE;
+    // close the frame's CPU-side cost counters (draws, binds, dispatches, uploads); the
+    // performance HUD and the [WORLD_PERF] log line read the closed frame.
+    RenderFrameCounterSink::instance().endFrame();
 }
 
 void Renderer::setCharacterFollow(uint32_t instanceId) {
@@ -1717,7 +1746,7 @@ bool Renderer::captureScreenshot(const std::string& outputPath) {
 
     VkBuffer stagingBuf = VK_NULL_HANDLE;
     VmaAllocation stagingAlloc = VK_NULL_HANDLE;
-    if (vmaCreateBuffer(alloc, &bufInfo, &allocCI, &stagingBuf, &stagingAlloc, nullptr) != VK_SUCCESS) {
+    if (trackedVmaCreateBuffer(alloc, &bufInfo, &allocCI, &stagingBuf, &stagingAlloc, nullptr) != VK_SUCCESS) {
         LOG_WARNING("Screenshot: failed to create staging buffer");
         return false;
     }
@@ -1781,7 +1810,7 @@ bool Renderer::captureScreenshot(const std::string& outputPath) {
                             4, pixels, static_cast<int>(w * 4));
 
     vmaUnmapMemory(alloc, stagingAlloc);
-    vmaDestroyBuffer(alloc, stagingBuf, stagingAlloc);
+    trackedVmaDestroyBuffer(alloc, stagingBuf, stagingAlloc);
 
     if (ok) {
         LOG_INFO("Screenshot saved: ", outputPath);
@@ -1914,6 +1943,12 @@ bool Renderer::isOnOutdoorPvpObjective() const {
     return false;
 }
 
+uint32_t Renderer::getCurrentAreaId() const {
+    if (!terrainManager) return 0;
+    const auto areaId = terrainManager->getAreaIdAt(characterPosition.x, characterPosition.y);
+    return areaId ? *areaId : 0u;
+}
+
 uint32_t Renderer::getCurrentZoneId() const {
     // A zone remembered from the last map is worse than none: the sticky
     // answer below would hold Duskwood's pinned midnight over a continent
@@ -2034,12 +2069,36 @@ void Renderer::update(float deltaTime) {
         }
     }
     playerIndoors_ = playerInsideInterior;
+    // the 3.3.5a client's own area tracking: walking into another AreaTable area raises ZONE_CHANGED
+    // (zonetext.lua's subzone banner, the minimap's zone text, worldstateframe.lua) and into another zone
+    // ZONE_CHANGED_NEW_AREA as well (the zone banner, map and battlefield frames). The connected path learns
+    // the zone from SMSG_INIT_WORLD_STATES and raises NEW_AREA there, so only the local realm takes it from
+    // here. A chunk that names no area keeps the last one (see getCurrentZoneId); a new map starts over
+    // silently, PLAYER_ENTERING_WORLD having announced it.
+    if (auto* gh = core::Application::getInstance().getGameHandler()) {
+        const uint32_t mapNow = gh->getCurrentMapId();
+        const uint32_t areaNow = getCurrentAreaId();
+        if (mapNow != announcedAreaMapId_) {
+            announcedAreaMapId_ = mapNow; announcedAreaId_ = 0; announcedZoneId_ = 0;
+        }
+        if (areaNow && areaNow != announcedAreaId_) {
+            const uint32_t zoneNow = zoneManager ? zoneManager->resolveAreaZoneId(areaNow) : areaNow;
+            if (announcedAreaId_) {
+                if (zoneNow != announcedZoneId_ && gh->isLocalExploration())
+                    gh->fireAddonEvent("ZONE_CHANGED_NEW_AREA", {});
+                // the connected client tells the server the zone it walked into (CMSG_ZONEUPDATE).
+                if (zoneNow != announcedZoneId_ && !gh->isLocalExploration()) gh->sendZoneUpdate(zoneNow);
+                gh->fireAddonEvent("ZONE_CHANGED", {});
+            }
+            announcedAreaId_ = areaNow; announcedZoneId_ = zoneNow;
+        }
+    }
 
     lastUpdateStage_ = "lighting / zone";
     const auto* environmentHandler = core::Application::getInstance().getGameHandler();
     const uint32_t resolvedZoneId = getCurrentZoneId();
-    const bool serverWeather = environmentHandler && environmentHandler->isConnected() &&
-                               !environmentHandler->isLocalExploration();
+    const bool serverWeather = environmentHandler && ((environmentHandler->isConnected() &&
+                               !environmentHandler->isLocalExploration()) || environmentHandler->localWeatherKnown()); // 4.1030
     // Select the forecast before any lighting consumer reads it. A clear
     // server forecast is authoritative too; local weather is only a fallback.
     if (weather && !serverWeather) {
@@ -2163,6 +2222,7 @@ void Renderer::update(float deltaTime) {
     }
 
     // Update lightning (storm / heavy rain)
+    if (channelBeams && camera) channelBeams->update(deltaTime, camera->getPosition()); // P19
     if (lightning && camera && lightning->isEnabled()) {
         lightning->update(deltaTime, *camera);
     }
@@ -2308,12 +2368,20 @@ void Renderer::update(float deltaTime) {
         zctx.isSwimming = cameraController ? cameraController->isSwimming() : false;
         zctx.insideWmo = insideWmo;
         zctx.insideWmoId = insideWmoId;
+        if (insideWmo) wmoRenderer->getWmoAreaKeysAt(camPos.x, camPos.y, camPos.z, zctx.wmoAreaWmoId, zctx.wmoAreaGroupId);
         if (weather) {
             auto wt = weather->getWeatherType();
             if (wt == Weather::Type::RAIN)       zctx.weatherType = 1;
             else if (wt == Weather::Type::SNOW)  zctx.weatherType = 2;
             else if (wt == Weather::Type::STORM) zctx.weatherType = 3;
             zctx.weatherIntensity = weather->getIntensity();
+            // the server's WeatherState when it rules the weather, else the state AzerothCore
+            // would send for the local forecast's category and grade.
+            const auto* weatherHandler = core::Application::getInstance().getGameHandler();
+            zctx.weatherState = weatherHandler && weatherHandler->getWeatherType() == zctx.weatherType &&
+                                weatherHandler->getWeatherState()
+                ? weatherHandler->getWeatherState()
+                : game::weatherStateFor(zctx.weatherType, zctx.weatherIntensity);
         }
         if (lightingManager) {
             zctx.gameTimeHours = lightingManager->getVisualTimeOfDayHours();
@@ -2328,6 +2396,11 @@ void Renderer::update(float deltaTime) {
         // stale server world-state zones and whole-ADT ambiguity at river banks.
         zctx.serverZoneId = getCurrentZoneId();
         zctx.zoneManager = zoneManager.get();
+        // WorldStateZoneSounds.dbc switches music and ambience by world state.
+        if (const auto* gh = core::Application::getInstance().getGameHandler()) {
+            zctx.worldStates = &gh->getWorldStates();
+            zctx.mapId = gh->getCurrentMapId();   // 4.1868 SoundEmitters.dbc
+        }
         audioCoordinator_->updateZoneAudio(zctx);
     }
 
@@ -2385,6 +2458,7 @@ void Renderer::runDeferredWorldInitStep(float deltaTime) {
             if (audioCoordinator_->getAmbientSoundManager()) {
                 audioCoordinator_->getAmbientSoundManager()->initialize(cachedAssetManager);
             }
+            audioCoordinator_->loadSoundProcessing(cachedAssetManager);   // 4.1894
             if (terrainManager && audioCoordinator_->getAmbientSoundManager()) {
                 terrainManager->setAmbientSoundManager(audioCoordinator_->getAmbientSoundManager());
             }
@@ -2465,14 +2539,17 @@ void Renderer::setFSR2Enabled(bool enabled) {
 void Renderer::setGrassEnabled(bool enabled) {
     if (enabled == grassEnabled_) return;
     grassEnabled_ = enabled;
-    if (!enabled && grassRenderer_) {
-        // Empty the population rather than just skipping the draw: a blade
-        // count of zero is what stops the cull dispatching too, and the buffer
-        // it was holding is the point of turning it off.
-        grassRenderer_->setPopulation(nullptr, 0);
-    }
+    resetGrassPopulation();
+}
+
+void Renderer::resetGrassPopulation() {
+    // No upload is required for an empty population. Prevent both culling and
+    // drawing old-map blades even when the new map has identical coordinates.
+    if (grassRenderer_) grassRenderer_->setPopulation(nullptr, 0);
     grassBuilder_ = pipeline::GrassPopulationBuilder{};
     grassWindowValid_ = false;
+    grassUploadPending_ = false;
+    grassUploadedProfileCount_ = 0;
 }
 
 void Renderer::setGrassScales(float density, float height) {
@@ -2487,8 +2564,7 @@ void Renderer::setGrassScales(float density, float height) {
     // The live population was generated with the old numbers, so it has to go
     // rather than wait for the player to walk far enough to be rebuilt - and
     // so does a build in progress, which froze them when it began.
-    grassBuilder_ = pipeline::GrassPopulationBuilder{};
-    grassWindowValid_ = false;
+    resetGrassPopulation();
 }
 
 void Renderer::setGrassDistance(float yards) {
@@ -2503,8 +2579,7 @@ void Renderer::setGrassDistance(float yards) {
     // Regenerate: the window radius and the falloff are both functions of the
     // distance, so neither the live population nor a build in progress
     // matches it any more.
-    grassBuilder_ = pipeline::GrassPopulationBuilder{};
-    grassWindowValid_ = false;
+    resetGrassPopulation();
 }
 
 uint32_t Renderer::grassProfileFor(uint32_t effectId, uint32_t areaId) {
@@ -2597,7 +2672,7 @@ void Renderer::updateGrassPopulation() {
     // during a long build restarts it around where the player now is instead
     // of finishing a window they have already left.
     bool needBegin;
-    if (grassBuilder_.active()) {
+    if (grassBuilder_.active() || grassUploadPending_) {
         const glm::vec2 moved(center.x - grassBuildCenter_.x, center.y - grassBuildCenter_.y);
         needBegin = glm::dot(moved, moved) >= rebuildStepSq;
     } else if (grassWindowValid_) {
@@ -2606,7 +2681,7 @@ void Renderer::updateGrassPopulation() {
     } else {
         needBegin = true;
     }
-    if (!needBegin && !grassBuilder_.active()) return;
+    if (!needBegin && !grassBuilder_.active() && !grassUploadPending_) return;
 
     // One chunk decoded at a time. populateArea walks cells in world order, so
     // consecutive samples land in the same chunk and this memo almost always
@@ -2756,6 +2831,7 @@ void Renderer::updateGrassPopulation() {
                         "Raise Grass Density in Settings > Graphics to see any.");
         }
         grassBuilder_ = pipeline::GrassPopulationBuilder{};
+        grassUploadPending_ = false;
         grassRenderer_->setPopulation(nullptr, 0);
         grassWindowCenter_ = center;
         grassWindowValid_ = true;
@@ -2763,6 +2839,7 @@ void Renderer::updateGrassPopulation() {
     }
 
     if (needBegin) {
+        grassUploadPending_ = false;
         // Clearings around the built and the placed, gathered once per
         // rebuild: the terrain's own verges handle roads and paths, but a
         // building is a placement, and only its renderer knows where it is.
@@ -2829,7 +2906,6 @@ void Renderer::updateGrassPopulation() {
         }
     }
 
-    const size_t profilesBefore = grassProfiles_.size();
     auto profileFor = [this](uint32_t effectId, uint32_t areaId) {
         pipeline::GrassProfileRef ref;
         ref.index = grassProfileFor(effectId, areaId);
@@ -2849,12 +2925,13 @@ void Renderer::updateGrassPopulation() {
     constexpr size_t kCellsPerSlice = 64000;
     const auto started = std::chrono::steady_clock::now();
     const bool done = grassBuilder_.step(sampler, profileFor, kCellsPerSlice);
+    if (done) grassUploadPending_ = true;
 
-    // Only when it grew, and after every slice rather than at the end: the
-    // shaders index this by blade, so it has to reach the device before the
-    // population that refers to it does.
-    if (grassProfiles_.size() != profilesBefore) {
-        grassRenderer_->setProfiles(grassProfiles_);
+    // Retry unchanged tables too: a failed upload must not publish blades
+    // indexing profiles that never reached the device.
+    if (grassProfiles_.size() != grassUploadedProfileCount_) {
+        if (!grassRenderer_->setProfiles(grassProfiles_)) return;
+        grassUploadedProfileCount_ = grassProfiles_.size();
     }
     const double generateMs =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
@@ -2890,7 +2967,11 @@ void Renderer::updateGrassPopulation() {
         }
     }
 
-    grassRenderer_->setPopulation(blades.data(), blades.size());
+    // The builder already caps its result. Keep API truncation distinct from
+    // a transfer failure by passing the exact admitted population size.
+    const size_t uploadCount = std::min<size_t>(blades.size(), GrassRenderer::kMaxBlades);
+    if (!grassRenderer_->setPopulation(blades.data(), uploadCount)) return;
+    grassUploadPending_ = false;
     // The build's centre, not where the player stands now: they may have
     // walked most of a rebuild step while the window generated, and measuring
     // future movement from here rather than from them is what keeps the
@@ -2898,7 +2979,7 @@ void Renderer::updateGrassPopulation() {
     grassWindowCenter_ = grassBuildCenter_;
     grassWindowValid_ = true;
     ++grassRebuilds_;
-    grassLastCount_ = blades.size();
+    grassLastCount_ = uploadCount;
 
     const double totalMs =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
@@ -2969,6 +3050,30 @@ void Renderer::renderWorld(game::World* world, game::GameHandler* gameHandler) {
     // Terrain, WMO, and M2 record on worker threads while main thread handles
     // sky, characters, water, and effects.  prepareRender() on main thread first
     // to handle thread-unsafe GPU allocations (descriptor pools, bone SSBOs).
+#ifdef WOWEE_PS4
+    if(camera) {
+        const glm::vec3 eye=camera->getPosition();
+        const glm::vec3 travel(currentFrameData.lightDir);
+        const glm::vec3 sun=glm::dot(travel,travel)>.0001f ? -glm::normalize(travel) : glm::vec3(0,0,1);
+        worldSun.update(eye,sun,lastDeltaTime_,[&] {
+            if (sun.z<=0.f) return false;
+            // Static mesh triangles for buildings, actual height field for cliffs.
+            if(wmoRenderer && !skipWMO && wmoRenderer->raycastBoundingBoxes(eye,sun,128.f)<127.98f)
+                return true;
+            if(terrainManager && terrainEnabled && !skipTerrain) {
+                bool above=false;
+                for(float t=.35f;t<=160.f;t+=std::clamp(t*.09f,.65f,4.f)) {
+                    const auto point=eye+t*sun;
+                    const auto z=terrainManager->getHeightAt(point.x,point.y);
+                    if(!z || terrainManager->isHoleAt(point.x,point.y))continue;
+                    if(point.z>*z+.04f)above=true;
+                    else if(above && point.z<*z-.08f)return true;
+                }
+            }
+            return false;
+        });
+    }
+#endif
     if (parallelRecordingEnabled_) {
         // --- Pre-compute state + GPU allocations on main thread (not thread-safe) ---
         if (m2Renderer && cameraController) {
@@ -2991,6 +3096,11 @@ void Renderer::renderWorld(game::World* world, game::GameHandler* gameHandler) {
 
         // --- Dispatch worker threads (terrain + WMO + M2) ---
         std::future<double> terrainFuture, wmoFuture, charFuture, m2Future, postFuture;
+        // the main pass defers the WMO and M2 blended passes (set before the workers start,
+        // cleared after they are joined; reflection and other passes keep the inline order).
+        if (wmoRenderer) wmoRenderer->setDeferBlendedPass(true);
+        if (m2Renderer) m2Renderer->setDeferBlendedPass(true);
+        if (characterRenderer) characterRenderer->setDeferBlendedPass(true); // 4.1504
 
         if (terrainRenderer && camera && terrainEnabled && !skipTerrain) {
             terrainFuture = core::ThreadPool::frameWorkers().submit([&]() -> double {
@@ -3018,6 +3128,11 @@ void Renderer::renderWorld(game::World* world, game::GameHandler* gameHandler) {
                 setSecondaryViewportScissor(cmd);
                 wmoRenderer->render(cmd, perFrameSet, *camera, &characterPosition);
                 vkEndCommandBuffer(cmd);
+                // the blended pass of the same culled draw lists, executed after all opaque geometry.
+                VkCommandBuffer blendCmd = beginSecondary(SEC_WMO_BLEND);
+                setSecondaryViewportScissor(blendCmd);
+                wmoRenderer->renderBlendedPass(blendCmd, perFrameSet);
+                vkEndCommandBuffer(blendCmd);
                 return std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - t0).count();
             });
@@ -3029,10 +3144,15 @@ void Renderer::renderWorld(game::World* world, game::GameHandler* gameHandler) {
                 VkCommandBuffer cmd = beginSecondary(SEC_M2);
                 setSecondaryViewportScissor(cmd);
                 m2Renderer->render(cmd, perFrameSet, *camera);
-                m2Renderer->renderSmokeParticles(cmd, perFrameSet);
-                m2Renderer->renderM2Particles(cmd, perFrameSet);
-                m2Renderer->renderM2Ribbons(cmd, perFrameSet);
                 vkEndCommandBuffer(cmd);
+                // pass 2, the glow cards, smoke, particles and ribbons: executed after all opaque geometry.
+                VkCommandBuffer blendCmd = beginSecondary(SEC_M2_BLEND);
+                setSecondaryViewportScissor(blendCmd);
+                m2Renderer->renderBlendedPass(blendCmd, perFrameSet);
+                m2Renderer->renderSmokeParticles(blendCmd, perFrameSet);
+                m2Renderer->renderM2Particles(blendCmd, perFrameSet);
+                m2Renderer->renderM2Ribbons(blendCmd, perFrameSet);
+                vkEndCommandBuffer(blendCmd);
                 return std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - t0).count();
             });
@@ -3082,6 +3202,13 @@ void Renderer::renderWorld(game::World* world, game::GameHandler* gameHandler) {
                 characterRenderer->render(cmd, perFrameSet, *camera);
             }
             vkEndCommandBuffer(cmd);
+            // the same instances' blended batches, executed in the frame-wide transparent pass.
+            VkCommandBuffer blendCmd = beginSecondary(SEC_CHAR_BLEND);
+            setSecondaryViewportScissor(blendCmd);
+            if (characterRenderer && camera && !skipChars) {
+                characterRenderer->renderBlendedPass(blendCmd, perFrameSet, *camera);
+            }
+            vkEndCommandBuffer(blendCmd);
             return std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - t0).count();
         });
@@ -3099,6 +3226,7 @@ void Renderer::renderWorld(game::World* world, game::GameHandler* gameHandler) {
             }
             if (weather && camera) weather->render(cmd, perFrameSet);
             if (lightning && camera && lightning->isEnabled()) lightning->render(cmd, perFrameSet);
+            if (channelBeams && camera) channelBeams->render(cmd, perFrameSet); // P19
             if (swimEffects && camera && !swimEffectsDrawWithWater_) {
                 swimEffects->render(cmd, perFrameSet);
             }
@@ -3132,6 +3260,9 @@ void Renderer::renderWorld(game::World* world, game::GameHandler* gameHandler) {
         catch (const std::exception& e) { LOG_ERROR("Character render worker: ", e.what()); }
         try { if (postFuture.valid()) lastPostRenderMs = postFuture.get(); }
         catch (const std::exception& e) { LOG_ERROR("Post render worker: ", e.what()); }
+        if (wmoRenderer) wmoRenderer->setDeferBlendedPass(false); // 4.1500
+        if (m2Renderer) m2Renderer->setDeferBlendedPass(false);
+        if (characterRenderer) characterRenderer->setDeferBlendedPass(false); // 4.1504
         lastPrepareMs = prepWmoMs + prepM2Ms + prepCharMs;
 
         // prepareRender() does the GPU allocations that are not thread-safe, so it runs
@@ -3194,6 +3325,15 @@ void Renderer::renderWorld(game::World* world, game::GameHandler* gameHandler) {
         validCmds[numCmds++] = secondaryCmds_[SEC_CHARS][frameIdx];
         if (m2Renderer && camera && !skipM2)
             validCmds[numCmds++] = secondaryCmds_[SEC_M2][frameIdx];
+        // the blended passes after every renderer's opaque geometry (sky, terrain, WMO,
+        // characters, M2), before water and the post-world effects. Each renderer sorts its own
+        // blended draws back to front; WMO and M2 blended draws are not interleaved with each other.
+        if (wmoRenderer && camera && !skipWMO)
+            validCmds[numCmds++] = secondaryCmds_[SEC_WMO_BLEND][frameIdx];
+        // always recorded (empty when no character draws), like SEC_CHARS.
+        validCmds[numCmds++] = secondaryCmds_[SEC_CHAR_BLEND][frameIdx];
+        if (m2Renderer && camera && !skipM2)
+            validCmds[numCmds++] = secondaryCmds_[SEC_M2_BLEND][frameIdx];
         validCmds[numCmds++] = secondaryCmds_[SEC_POST][frameIdx];
 
         vkCmdExecuteCommands(currentCmd, numCmds, validCmds);
@@ -3217,6 +3357,17 @@ void Renderer::renderWorld(game::World* world, game::GameHandler* gameHandler) {
             skySystem->renderAtmosphere(currentCmd, perFrameSet, *camera, skyParams);
         }
 
+#ifdef WOWEE_PS4
+        struct RetireVisibility { ~RetireVisibility(){ worldVisibility.end(); } } retireVisibility;
+        worldVisibility.projectionScale=std::abs(projection[1][1]);
+        double maskMs=0;
+        if (wmoRenderer && camera && !skipWMO) {
+            const auto start=std::chrono::steady_clock::now();
+            wmoRenderer->prepareRender();
+            wmoRenderer->prepareVisibility(*camera,&characterPosition,true);
+            maskMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+        }
+#endif
         if (terrainRenderer && camera && terrainEnabled && !skipTerrain) {
             auto terrainStart = std::chrono::steady_clock::now();
             terrainRenderer->render(currentCmd, perFrameSet, *camera);
@@ -3233,9 +3384,13 @@ void Renderer::renderWorld(game::World* world, game::GameHandler* gameHandler) {
         }
 
         if (wmoRenderer && camera && !skipWMO) {
+#ifndef WOWEE_PS4
             wmoRenderer->prepareRender();
+#endif
             auto wmoStart = std::chrono::steady_clock::now();
+            wmoRenderer->setDeferBlendedPass(true); // 4.1500 blended pass after all opaque geometry (below)
             wmoRenderer->render(currentCmd, perFrameSet, *camera, &characterPosition);
+            wmoRenderer->setDeferBlendedPass(false);
             if (vkCtx) vkCtx->gpuMark(currentCmd, "wmo");
             lastWMORenderMs = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - wmoStart).count();
@@ -3250,6 +3405,7 @@ void Renderer::renderWorld(game::World* world, game::GameHandler* gameHandler) {
 
         if (characterRenderer && camera && !skipChars) {
             characterRenderer->prepareRender(frameIdx);
+            characterRenderer->setDeferBlendedPass(true); // 4.1504 blended batches in the transparent pass below
             characterRenderer->render(currentCmd, perFrameSet, *camera);
             if (vkCtx) vkCtx->gpuMark(currentCmd, "characters");
         }
@@ -3261,13 +3417,46 @@ void Renderer::renderWorld(game::World* world, game::GameHandler* gameHandler) {
             }
             m2Renderer->prepareRender(frameIdx, *camera);
             auto m2Start = std::chrono::steady_clock::now();
+            m2Renderer->setDeferBlendedPass(true); // 4.1500 blended pass below, after all opaque geometry
             m2Renderer->render(currentCmd, perFrameSet, *camera);
-            m2Renderer->renderSmokeParticles(currentCmd, perFrameSet);
-            m2Renderer->renderM2Particles(currentCmd, perFrameSet);
-            m2Renderer->renderM2Ribbons(currentCmd, perFrameSet);
+            m2Renderer->setDeferBlendedPass(false);
             if (vkCtx) vkCtx->gpuMark(currentCmd, "m2");
             lastM2RenderMs = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - m2Start).count();
+        }
+
+#ifdef WOWEE_PS4
+        lastWMORenderMs+=maskMs;
+        if (worldVisibility.owner) {
+            static unsigned samples=0;
+            if ((samples++%120)==0)
+                LOG_INFO("[WORLD_VISIBILITY] prepareMs=",maskMs," blockersTested=",worldVisibility.tested,
+                    " coveredCells=",worldVisibility.cells," skippedRanges=",worldVisibility.rejectedRanges,
+                    " skippedChunks=",worldVisibility.rejectedChunks);
+        }
+#endif
+        // frame-wide transparent pass: every renderer's opaque geometry is down, now the
+        // WMO alpha-blended batches and the M2 transparent pass with its glow, smoke, particles and
+        // ribbons (the same order as the parallel path's SEC_WMO_BLEND, SEC_M2_BLEND).
+        if (wmoRenderer && camera && !skipWMO) {
+            wmoRenderer->renderBlendedPass(currentCmd, perFrameSet);
+            if (vkCtx) vkCtx->gpuMark(currentCmd, "wmo blended");
+        }
+        // the characters' blended batches (the parallel path's SEC_CHAR_BLEND).
+        if (characterRenderer && camera && !skipChars) {
+            characterRenderer->renderBlendedPass(currentCmd, perFrameSet, *camera);
+            characterRenderer->setDeferBlendedPass(false);
+            if (vkCtx) vkCtx->gpuMark(currentCmd, "characters blended");
+        }
+        if (m2Renderer && camera && !skipM2) {
+            auto m2BlendStart = std::chrono::steady_clock::now();
+            m2Renderer->renderBlendedPass(currentCmd, perFrameSet);
+            m2Renderer->renderSmokeParticles(currentCmd, perFrameSet);
+            m2Renderer->renderM2Particles(currentCmd, perFrameSet);
+            m2Renderer->renderM2Ribbons(currentCmd, perFrameSet);
+            if (vkCtx) vkCtx->gpuMark(currentCmd, "m2 blended");
+            lastM2RenderMs += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - m2BlendStart).count();
         }
 
         if (waterRenderer && camera && !waterDrawsInContinuePass()) {
@@ -3277,6 +3466,7 @@ void Renderer::renderWorld(game::World* world, game::GameHandler* gameHandler) {
         }
         if (weather && camera) weather->render(currentCmd, perFrameSet);
         if (lightning && camera && lightning->isEnabled()) lightning->render(currentCmd, perFrameSet);
+        if (channelBeams && camera) channelBeams->render(currentCmd, perFrameSet); // P19
         if (swimEffects && camera && !swimEffectsDrawWithWater_) {
             swimEffects->render(currentCmd, perFrameSet);
         }
@@ -3582,6 +3772,16 @@ void Renderer::setActiveMapName(const std::string& name) {
     if (minimap) minimap->setMapName(name);
     if (worldMap) worldMap->setMapName(name);
     if (wmoRenderer) wmoRenderer->setMapName(name);
+    // The map's WDL far terrain (World\\Maps\\<map>\\<map>.wdl); maps without one
+    // (most instances) simply have none.
+    if (terrainRenderer) {
+        pipeline::WDLTerrain wdl;
+        if (cachedAssetManager && !name.empty()) {
+            const auto bytes = cachedAssetManager->readFileOptional("World\\Maps\\" + name + "\\" + name + ".wdl");
+            if (!bytes.empty()) wdl = pipeline::WDLLoader::load(bytes);
+        }
+        terrainRenderer->setDistantTerrain(wdl);
+    }
 }
 
 bool Renderer::initializeRenderers(pipeline::AssetManager* assetManager, const std::string& mapName) {
@@ -4063,7 +4263,11 @@ glm::mat4 Renderer::computeLightSpaceMatrix() {
     const float aspect = camera ? camera->getAspectRatio() : (16.0f / 9.0f);
     const float camNear = camera ? camera->getNearPlane() : 1.0f;
     const ShadowFrustumFit fit =
+#ifdef WOWEE_PS4
+        fitRadialShadow(camPos, camFwd, fovY, aspect, camNear, shadowDistance_);
+#else
         fitShadowFrustum(camPos, camFwd, fovY, aspect, camNear, shadowDistance_);
+#endif
 
     glm::vec3 center = fit.center;
     float halfExtent = fit.radius;
@@ -4191,6 +4395,19 @@ bool Renderer::createSecondaryCommandResources() {
         for (uint32_t f = 0; f < MAX_FRAMES; ++f) {
             if (vkAllocateCommandBuffers(device, &allocInfo, &secondaryCmds_[workerSecondaries[w]][f]) != VK_SUCCESS) {
                 LOG_ERROR("Failed to allocate worker secondary buffer w=", w, " f=", f);
+                return false;
+            }
+        }
+    }
+
+    // the blended-pass secondaries come from the pool of the worker that records them
+    // right after its opaque secondary (WMO: worker 1, M2: worker 3).
+    const std::pair<uint32_t, uint32_t> blendSecondaries[] = { {SEC_WMO_BLEND, 1u}, {SEC_CHAR_BLEND, 2u}, {SEC_M2_BLEND, 3u} }; // 4.1504 characters: worker 2
+    for (const auto& [idx, worker] : blendSecondaries) {
+        allocInfo.commandPool = workerCmdPools_[worker];
+        for (uint32_t f = 0; f < MAX_FRAMES; ++f) {
+            if (vkAllocateCommandBuffers(device, &allocInfo, &secondaryCmds_[idx][f]) != VK_SUCCESS) {
+                LOG_ERROR("Failed to allocate blend secondary buffer idx=", idx, " f=", f);
                 return false;
             }
         }

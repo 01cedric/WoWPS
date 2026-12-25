@@ -58,7 +58,7 @@ struct LocalVehicleView {
 inline LocalVehicleView localVehicleView(game::LocalRealm* realm) {
     LocalVehicleView v;v.realm=realm;v.player=realm?realm->localPlayer():nullptr;
     if(v.player && v.player->vehicleGuid)for(const auto& n:realm->npcs())
-        if(n.guid==v.player->vehicleGuid){v.hull=&n;v.kit=realm->content().vehicleKit(n.vehicleId);break;}
+        if(n.guid==v.player->vehicleGuid){v.hull=&n;v.kit=realm->content().vehicleKitFor(n.vehicleId,localVehicleBarEntry(n));break;}
     if(v.active()) {
         const auto casts=realm->vehicleCasts();
         v.pendingCast=std::any_of(casts.begin(),casts.end(),[&](const auto& cast){

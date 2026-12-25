@@ -17,5 +17,5 @@ PY
 SAN_FLAGS=()
 if [ "${SANITIZE:-0}" = 1 ]; then SAN_FLAGS=(-fsanitize=address,undefined -fno-omit-frame-pointer); fi
 "${CXX:-c++}" -std=c++20 -O1 -g "${SAN_FLAGS[@]}" -I"$ROOT/include" -I"$ROOT/extern/glm" -I"$TEST_DIR" \
- "$ROOT/tools/tests/visual_state_test.cpp" "$ROOT/src/network/packet.cpp" -o "$TEST_DIR/visual_test"
+ "$ROOT/tools/tests/visual_state_test.cpp" "$ROOT/src/network/packet.cpp" "$ROOT/src/game/notice_packets.cpp" -lz -o "$TEST_DIR/visual_test"
 "$TEST_DIR/visual_test"

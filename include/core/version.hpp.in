@@ -7,6 +7,7 @@ namespace wowee {
 namespace core {
 
 inline constexpr const char* kVersion = "@WOWEE_GIT_VERSION@";
+inline constexpr const char* kMenuVersion = "WoWPS @WOWEE_GIT_VERSION@";
 inline constexpr const char* kBuildDate = "@WOWEE_BUILD_DATE@";
 
 // Release version and build date shown by the client.

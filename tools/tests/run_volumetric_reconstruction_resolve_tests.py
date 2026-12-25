@@ -7,7 +7,7 @@ def read(name,start):
     s=(root/'assets/shaders'/name).read_text(); return s[s.index(start):]
 common=read('volumetric.frag.glsl','bool clipAxis(')
 common=common[:common.index('void main()')]
-other=read('volumetric_composite.frag.glsl','bool clipAxis(')
+other=read('volumetric_resolve.frag.glsl','bool clipAxis(')
 assert other[:other.index('// Scene material fog')]==common, 'march/fallback physics must be identical'
 march=read('volumetric.frag.glsl','void main()').replace('void main()','void march()')
 comp=read('volumetric_composite.frag.glsl','float volumeDisplayScale(').replace('void main()','void composite()')

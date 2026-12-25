@@ -29,7 +29,16 @@ int main() {
     };
     const auto current=roundtrip(p);
     auto noAuras=p;noAuras.statAuras.clear();
-    assert(current.size()==roundtrip(noAuras).size()+49);
+    // Save53 appended caster level (u8) and effect modifier (u16). The old
+    // 49-byte expectation describes Save52, not the current aura row.
+    const auto emptyBytes=roundtrip(noAuras);
+    assert(current.size()==emptyBytes.size()+60);
+    Writer at52,emptyAt52;writeProgress(at52,p,52);writeProgress(emptyAt52,noAuras,52);
+    assert(at52.bytes.size()==emptyAt52.bytes.size()+49);
+    assert(current.size()-emptyBytes.size()==at52.bytes.size()-emptyAt52.bytes.size()+11);
+    Writer at54,emptyAt54;writeProgress(at54,p,54);writeProgress(emptyAt54,noAuras,54);
+    assert(at54.bytes.size()==emptyAt54.bytes.size()+52);
+    assert(current.size()-emptyBytes.size()==at54.bytes.size()-emptyAt54.bytes.size()+8);
     for(uint16_t chance:{uint16_t(0),uint16_t(1),uint16_t(10000)}) {
         auto boundary=p;boundary.statAuras[0].reflectChanceBasisPointsSnapshot=chance;roundtrip(boundary);
     }

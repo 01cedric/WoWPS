@@ -1,11 +1,14 @@
 // lua_social_api.cpp - Chat, guild, friends, ignore, gossip, party management, and emotes Lua API bindings.
 // Extracted from lua_engine.cpp as part of §5.1 (Tame LuaEngine).
+#include "game/raid_roster.hpp"
 #include <iterator>
 #include <vector>
 #include "addons/lua_api_helpers.hpp"
 #include "game/reputation_standing.hpp"
+#include "game/language_skills.hpp"
 #include "rendering/animation_controller.hpp"
 
+static wowee::game::RaidRosterSelection gRaidRosterSelection;   // 4.1895
 namespace wowee::addons {
 
 // The languages a character can speak: their racial one, plus the faction
@@ -79,6 +82,18 @@ static void collectKnownLanguages(uint8_t raceId, std::vector<LanguageEntry>& ou
     if (out.empty() || out[0].id != faction.id) out.push_back(faction);
 }
 
+/// 4.1937 then every further language whose skill line the character holds (game/language_skills.hpp) - a language
+/// learned later, the one LANGUAGE_LIST_CHANGED announces.
+static void collectKnownLanguages(const game::GameHandler& gh, std::vector<LanguageEntry>& out) {
+    collectKnownLanguages(gh.getPlayerRace(), out);
+    for (const auto& lang : game::kLanguageSkills) {
+        if (!gh.getPlayerSkills().count(lang.skillLine)) continue;
+        bool listed = false;
+        for (const auto& e : out) listed = listed || e.id == static_cast<int>(lang.languageId);
+        if (!listed) out.push_back({lang.name, static_cast<int>(lang.languageId)});
+    }
+}
+
 /// Whether the player's guild rank holds one right. Shared by the nine Can*
 /// queries, which differ only in which bit they ask about.
 static int luaGuildRight(lua_State* L, uint32_t bit) {
@@ -90,7 +105,7 @@ static int luaGuildRight(lua_State* L, uint32_t bit) {
 static int lua_GetNumLanguages(lua_State* L) {
     auto* gh = getGameHandler(L);
     std::vector<LanguageEntry> langs;
-    if (gh) collectKnownLanguages(gh->getPlayerRace(), langs);
+    if (gh) collectKnownLanguages(*gh, langs);
     if (langs.empty()) langs.push_back({"Common", 7});
     lua_pushnumber(L, static_cast<double>(langs.size()));
     return 1;
@@ -99,7 +114,7 @@ static int lua_GetNumLanguages(lua_State* L) {
 static int lua_GetLanguageByIndex(lua_State* L) {
     auto* gh = getGameHandler(L);
     std::vector<LanguageEntry> langs;
-    if (gh) collectKnownLanguages(gh->getPlayerRace(), langs);
+    if (gh) collectKnownLanguages(*gh, langs);
     if (langs.empty()) langs.push_back({"Common", 7});
 
     const int idx = static_cast<int>(luaL_optnumber(L, 1, 1));
@@ -1067,6 +1082,15 @@ static int lua_SignPetition(lua_State* L) {
     return 0;
 }
 
+// TurnInPetition() → hand the shown, fully signed charter to the
+// registrar (CMSG_TURN_IN_PETITION); the server answers with
+// SMSG_TURN_IN_PETITION_RESULTS, which the social handler already reads.
+static int lua_TurnInPetition(lua_State* L) {
+    auto* gh = getGameHandler(L);
+    if (const auto* info = shownPetition(L); gh && info) gh->turnInPetition(info->petitionGuid);
+    return 0;
+}
+
 // OfferPetition() → hand the charter to the current target to sign.
 //
 // The interface offers this only to the originator, which matches the server:
@@ -1234,6 +1258,7 @@ void registerSocialLuaAPI(lua_State* L) {
                 {"GetNumPetitionNames", lua_GetNumPetitionNames},
                 {"GetPetitionNameInfo", lua_GetPetitionNameInfo},
                 {"SignPetition",        lua_SignPetition},
+                {"TurnInPetition",      lua_TurnInPetition},
                 {"OfferPetition",       lua_OfferPetition},
                 {"ClosePetition",       lua_ClosePetition},
                 // GMResponseResolve() - the "close this reply" button on a GM
@@ -1791,8 +1816,23 @@ void registerSocialLuaAPI(lua_State* L) {
             if (gh) gh->castSpell(7355);
             return 0;
         }},
-                {"GMReportLag", [](lua_State* L) -> int { (void)L; return 0; }},
+                // GMReportLag(lagType): HelpFrame's lag report (loot, auction house, mail, chat, movement,
+                // spells), sent as CMSG_GM_REPORT_LAG with the player's map and position.
+                {"GMReportLag", [](lua_State* L) -> int {
+            if (auto* gh = getGameHandler(L)) gh->reportGmLag(static_cast<uint32_t>(luaL_optnumber(L, 1, 0)));
+            return 0;
+        }},
                 {"GMResponseNeedMoreHelp", [](lua_State* L) -> int { (void)L; return 0; }},
+                // P20 GMSubmitBug(text) / GMSubmitSuggestion(text): the help frame's bug and suggestion forms, sent as
+                // CMSG_BUG (AzerothCore HandleBugOpcode files it in the bugreport table).
+                {"GMSubmitBug", [](lua_State* L) -> int {
+            if (auto* gh = getGameHandler(L)) gh->submitBugReport(false, luaL_optstring(L, 1, ""));
+            return 0;
+        }},
+                {"GMSubmitSuggestion", [](lua_State* L) -> int {
+            if (auto* gh = getGameHandler(L)) gh->submitBugReport(true, luaL_optstring(L, 1, ""));
+            return 0;
+        }},
                 // GetGMStatus() - ask whether the ticket queue is open.
                 //
                 // A request, not a getter: the answer comes back as
@@ -2127,33 +2167,41 @@ void registerSocialLuaAPI(lua_State* L) {
                 // that function then rejects, and every other group land one
                 // short. The wire is zero-based; the conversion is just already
                 // done a layer down.
+                // checked with game::RaidRoster the way AzerothCore's
+                // HandleGroupChangeSubGroupOpcode / HandleGroupSwapSubGroupOpcode check
+                // (leader or assistant, group 1..8 with a free slot, a raid for swaps):
+                // a move the server ignores is not sent.
                 {"SetRaidSubgroup", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
             const int idx   = static_cast<int>(luaL_optnumber(L, 1, 0));
             const int group = static_cast<int>(luaL_optnumber(L, 2, 0));
-            if (!gh || idx < 1) return 0;
-            const auto& members = gh->getPartyData().members;
-            if (idx > static_cast<int>(members.size())) return 0;
-            gh->setRaidSubgroup(members[static_cast<size_t>(idx) - 1].name,
-                                static_cast<uint8_t>(group));
+            if (!gh) return 0;
+            const auto& pd = gh->getPartyData();
+            if (!game::RaidRoster(pd).canMove(gh->getPlayerGuid(), idx, group)) return 0;
+            gh->setRaidSubgroup(pd.members[static_cast<size_t>(idx) - 1].name, static_cast<uint8_t>(group));
             return 0;
         }},
                 {"SwapRaidSubgroup", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
             const int a = static_cast<int>(luaL_optnumber(L, 1, 0));
             const int b = static_cast<int>(luaL_optnumber(L, 2, 0));
-            if (!gh || a < 1 || b < 1) return 0;
-            const auto& members = gh->getPartyData().members;
-            const int n = static_cast<int>(members.size());
-            if (a > n || b > n) return 0;
-            gh->swapRaidSubgroup(members[static_cast<size_t>(a) - 1].name,
-                                 members[static_cast<size_t>(b) - 1].name);
+            if (!gh) return 0;
+            const auto& pd = gh->getPartyData();
+            if (!game::RaidRoster(pd).canSwap(gh->getPlayerGuid(), a, b)) return 0;
+            gh->swapRaidSubgroup(pd.members[static_cast<size_t>(a) - 1].name,
+                                 pd.members[static_cast<size_t>(b) - 1].name);
             return 0;
         }},
-                // Which row the raid roster has highlighted. Purely local -
-                // the raid UI reads it back through its own frames, and
+                // Which row the raid roster has highlighted. Purely local:
                 // nothing is sent for it.
-                {"SetRaidRosterSelection", [](lua_State* L) -> int { (void)L; return 0; }},
+                {"SetRaidRosterSelection", [](lua_State* L) -> int {
+            gRaidRosterSelection.index = static_cast<int>(luaL_optnumber(L, 1, 0));
+            return 0;
+        }},
+                {"GetRaidRosterSelection", [](lua_State* L) -> int {
+            lua_pushnumber(L, gRaidRosterSelection.index);
+            return 1;
+        }},
                 // Voice chat again: there is none, so nobody is muted or
                 // silenced and asking to mute them does nothing.
                 {"IsMuted",             luaReturnFalse},
@@ -2350,6 +2398,12 @@ void registerSocialLuaAPI(lua_State* L) {
             if (!gh || !token) return 0;
             std::string name(token);
             toLowerInPlace(name);
+            // 4.1508 /mountspecial (DoEmote("MOUNTSPECIAL")) while mounted is CMSG_MOUNTSPECIAL_ANIM, no text emote:
+            // AzerothCore's HandleMountSpecialAnimOpcode broadcasts SMSG_MOUNTSPECIAL_ANIM with the player's guid.
+            if (name == "mountspecial") {
+                if (gh->isMounted()) gh->sendMountSpecialAnim();
+                return 0;
+            }
             const uint32_t emoteId = rendering::AnimationController::getEmoteDbcId(name);
             if (emoteId == 0) return 0;
             // The second argument is whoever the emote is aimed at, and it was
@@ -2904,7 +2958,31 @@ void registerSocialLuaAPI(lua_State* L) {
         }},
                 {"UninviteUnit", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
-            if (gh) gh->uninvitePlayer(luaL_checkstring(L, 1));
+            if (!gh) return 0;
+            // a unit token (party1, raid5, target) is the member's guid: the 3.3.5a client sends
+            // CMSG_GROUP_UNINVITE_GUID (guid + reason) for it and CMSG_GROUP_UNINVITE only for a typed name.
+            std::string u(luaL_checkstring(L, 1));
+            std::string lower = u;
+            toLowerInPlace(lower);
+            const bool token = lower == "target" || lower == "focus" || lower == "mouseover" ||
+                               lower.rfind("party", 0) == 0 || lower.rfind("raid", 0) == 0;
+            if (token && !gh->isLocalExploration()) {
+                if (const uint64_t guid = resolveUnitGuid(gh, lower)) {
+                    gh->sendUninviteGuid(guid, luaL_optstring(L, 2, ""));
+                    return 0;
+                }
+            }
+            // a member's name with a reason: VOTE_BOOT_REASON_REQUIRED's answer (UninviteUnit(name, reason)) to
+            // AzerothCore's ERR_VOTE_KICK_REASON_NEEDED. Only CMSG_GROUP_UNINVITE_GUID carries a reason.
+            const std::string reason = luaL_optstring(L, 2, "");
+            if (!token && !reason.empty() && !gh->isLocalExploration()) {
+                for (const auto& m : gh->getPartyData().members) {
+                    std::string name = m.name;
+                    toLowerInPlace(name);
+                    if (m.guid && name == lower) { gh->sendUninviteGuid(m.guid, reason); return 0; }
+                }
+            }
+            gh->uninvitePlayer(u);
             return 0;
         }},
                 {"LeaveParty", [](lua_State* L) -> int {
@@ -3082,7 +3160,23 @@ void registerSocialLuaAPI(lua_State* L) {
             setGroupAssistantByName(L, false);
             return 0;
         }},
-                {"GrantLevel",                [](lua_State* L) -> int { (void)L; return 0; }},
+                // Recruit-A-Friend: GrantLevel(unit) asks the server (CMSG_GRANT_LEVEL), and the recruit's
+                // LEVEL_GRANT_PROPOSED popup answers with AcceptLevelGrant / DeclineLevelGrant (the decline has
+                // no packet in 3.3.5a: the offer simply lapses).
+                {"GrantLevel", [](lua_State* L) -> int {
+            auto* gh = getGameHandler(L);
+            const char* uid = luaL_optstring(L, 1, "target");
+            if (gh && uid) { std::string u(uid); toLowerInPlace(u); gh->sendGrantLevel(resolveUnitGuid(gh, u)); }
+            return 0;
+        }},
+                {"AcceptLevelGrant", [](lua_State* L) -> int {
+            if (auto* gh = getGameHandler(L)) gh->acceptLevelGrant();
+            return 0;
+        }},
+                {"DeclineLevelGrant", [](lua_State* L) -> int {
+            if (auto* gh = getGameHandler(L)) gh->declineLevelGrant();
+            return 0;
+        }},
                 // Whether the player passes on every loot roll. The setter
                 // accepted and forgot, and the getter beside it answered a
                 // flat false - so the unit menu's "Opt out of loot" entry
@@ -3460,8 +3554,24 @@ void registerSocialLuaAPI(lua_State* L) {
                 gh->channelModeration(game::Opcode::CMSG_CHANNEL_UNBAN, ch, who);
             return 0;
         }},
-                {"ChannelToggleAnnouncements", [](lua_State* L) -> int { (void)L; return 0; }},
-                {"DisplayChannelOwner",      [](lua_State* L) -> int { (void)L; return 0; }},
+                // the channel requests that carry the name alone (ChannelHandler.cpp of AzerothCore):
+                // /announce, /moderate, /owner (asking who), and declining an invitation.
+                {"ChannelToggleAnnouncements", [](lua_State* L) -> int {
+            if (auto* gh = getGameHandler(L)) gh->sendChannelNameRequest(game::Opcode::CMSG_CHANNEL_ANNOUNCEMENTS, luaL_optstring(L, 1, ""));
+            return 0;
+        }},
+                {"ChannelModerate", [](lua_State* L) -> int {
+            if (auto* gh = getGameHandler(L)) gh->sendChannelNameRequest(game::Opcode::CMSG_CHANNEL_MODERATE, luaL_optstring(L, 1, ""));
+            return 0;
+        }},
+                {"DisplayChannelOwner", [](lua_State* L) -> int {
+            if (auto* gh = getGameHandler(L)) gh->sendChannelNameRequest(game::Opcode::CMSG_CHANNEL_OWNER, luaL_optstring(L, 1, ""));
+            return 0;
+        }},
+                {"DeclineChannelInvite", [](lua_State* L) -> int {
+            if (auto* gh = getGameHandler(L)) gh->sendChannelNameRequest(game::Opcode::CMSG_DECLINE_CHANNEL_INVITE, luaL_optstring(L, 1, ""));
+            return 0;
+        }},
                 {"ListChannels", [](lua_State* L) -> int {
                     // /chatlist. The client knows exactly this - which channels
                     // it is in and what number each one has - and answered
@@ -3507,6 +3617,28 @@ void registerSocialLuaAPI(lua_State* L) {
                 // The first argument is the team's position in the list, which
                 // is how the interface counts the three bracket sizes; the wire
                 // is addressed by the team's own id.
+                {"CreateArenaTeam", [](lua_State* L) -> int {
+            auto* gh=getGameHandler(L);
+            const int type=static_cast<int>(luaL_optnumber(L,1,0));
+            const char* name=luaL_optstring(L,2,"");
+            if(gh&&type>0&&type<=255&&name&&*name)
+                gh->createArenaTeam(static_cast<uint8_t>(type),name);
+            return 0;
+        }},
+                {"AcceptArenaTeamInvite", [](lua_State* L) -> int {
+            if(auto* gh=getGameHandler(L))gh->acceptArenaTeamInvite();
+            return 0;
+        }},
+                {"DeclineArenaTeamInvite", [](lua_State* L) -> int {
+            if(auto* gh=getGameHandler(L))gh->declineArenaTeamInvite();
+            return 0;
+        }},
+                {"DisbandArenaTeam", [](lua_State* L) -> int {
+            auto* gh=getGameHandler(L);
+            const uint32_t id=arenaTeamIdAtIndex(gh,static_cast<int>(luaL_optnumber(L,1,0)));
+            if(gh&&id)gh->disbandArenaTeam(id);
+            return 0;
+        }},
                 {"ArenaTeamInviteByName", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
             const uint32_t id = arenaTeamIdAtIndex(gh, static_cast<int>(luaL_optnumber(L, 1, 0)));
@@ -3574,7 +3706,12 @@ void registerSocialLuaAPI(lua_State* L) {
                     return setAllAddOnsEnabled(L, true);
                 }},
                 {"SetTaxiBenchmarkMode",     [](lua_State* L) -> int { (void)L; return 0; }},
-                {"StopMacro",                [](lua_State* L) -> int { (void)L; return 0; }},
+                // 4.1947 /stopmacro through FrameXML (ChatFrame.lua's SlashCmdList.STOPMACRO) ends the macro the
+                // chat panel is running line by line through EXECUTE_CHAT_LINE.
+                {"StopMacro",                [](lua_State* L) -> int {
+                    if (auto* svc = getLuaServices(L); svc && svc->stopMacro) svc->stopMacro();
+                    return 0;
+                }},
                 // The targeting variants this client has no equivalent for.
                 // targetEnemy and targetFriend do not filter to players, and
                 // one last-target is tracked rather than one per side - so

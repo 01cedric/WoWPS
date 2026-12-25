@@ -27,7 +27,9 @@ enum class AuthState {
     AUTHENTICATED,
     REALM_LIST_REQUESTED,
     REALM_LIST_RECEIVED,
-    FAILED
+    FAILED,
+    RECONNECT_CHALLENGE_SENT,  // 4.1969 AUTH_RECONNECT_CHALLENGE
+    RECONNECT_PROOF_SENT,      // 4.1969 AUTH_RECONNECT_PROOF
 };
 
 // Authentication callbacks
@@ -52,6 +54,11 @@ public:
     void authenticateWithHash(const std::string& username, const std::vector<uint8_t>& authHash, const std::string& pin);
     // Generic continuation for PIN / authenticator-required servers.
     void submitSecurityCode(const std::string& code);
+    /// 4.1969 the 3.3.5a client's logon reconnect: with the session key K of the last login, AzerothCore's
+    /// AuthSession::HandleReconnectChallenge / HandleReconnectProof authenticate again without the password
+    /// (R2 = SHA1(login, R1, reconnectProof, K)). Requires a connected socket; ends AUTHENTICATED or FAILED.
+    void reconnect(const std::string& username, const std::vector<uint8_t>& sessionKey);
+    [[nodiscard]] bool reconnectAttempted() const { return reconnecting_; }
 
     // Set client version info (call before authenticate)
     void setClientInfo(const ClientInfo& info) { clientInfo = info; }
@@ -86,6 +93,8 @@ private:
     void handleLogonProofResponse(network::Packet& packet);
     void sendRealmListRequest();
     void handleRealmListResponse(network::Packet& packet);
+    void handleReconnectChallengeResponse(network::Packet& packet);
+    void handleReconnectProofResponse(network::Packet& packet);
     void handlePacket(network::Packet& packet);
 
     void setState(AuthState newState);
@@ -110,6 +119,7 @@ private:
 
     std::vector<uint8_t> sessionKey;
     std::vector<Realm> realms;
+    bool reconnecting_ = false;  // 4.1969 the current attempt is a logon reconnect
 
     // Callbacks
     AuthSuccessCallback onSuccess;

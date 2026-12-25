@@ -64,7 +64,7 @@ bool Window::initialize() {
 
 #ifdef WOWEE_PS4
     // No piglet, no EGL: ps4_vulkan is a real Vulkan 1.0 ICD over GNM/VideoOut
-    // (see docs/ps4.md and ps4/third_party/ps4_vulkan/NOTICE.md), so
+    // (see ps4/third_party/ps4_vulkan/NOTICE.md), so
     // VkContext::initialize() below does the entire "window" setup itself
     // (instance/device/swapchain) - there is nothing to bootstrap first, at
     // the fixed 1080p VideoOut owns.
@@ -82,6 +82,7 @@ bool Window::initialize() {
     }
 
     vkContext = std::make_unique<rendering::VkContext>();
+    vsync = true;
     vkContext->setVsync(vsync);
     if (!vkContext->initialize(nullptr)) {
         LOG_ERROR("Failed to initialize Vulkan context");
@@ -341,12 +342,22 @@ void Window::setFullscreen(bool enable) {
 }
 
 void Window::setVsync(bool enable) {
+#ifdef WOWEE_PS4
+    // VideoOut always uses FIFO. Restoring settings after edition selection
+    // must keep the active scanout buffers, even for a desktop "off" setting.
+    (void)enable;
+    vsync = true;
+    if (vkContext) vkContext->setVsync(true);
+    LOG_INFO("PS4 VideoOut: fixed VSync, keeping the active display");
+#else
+    if (vsync == enable && (!vkContext || vkContext->isVsyncEnabled() == enable)) return;
     vsync = enable;
     if (vkContext) {
         vkContext->setVsync(enable);
         vkContext->markSwapchainDirty();
     }
     LOG_INFO("VSync ", enable ? "enabled" : "disabled");
+#endif
 }
 
 void Window::applyResolution(int w, int h) {

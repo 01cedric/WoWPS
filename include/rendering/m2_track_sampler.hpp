@@ -34,7 +34,7 @@ inline SampleTime resolveTime(const pipeline::M2AnimationTrack& track,
 inline size_t lowerKeyIndex(const std::vector<uint32_t>& timestamps,
                             size_t keyCount, float timeMs) {
     keyCount = std::min(keyCount, timestamps.size());
-    if (keyCount <= 1 || timeMs <= static_cast<float>(timestamps[0])) return 0;
+    if (keyCount <= 1 || !std::isfinite(timeMs) || timeMs < static_cast<float>(timestamps[0])) return 0;
     const auto end = timestamps.begin() + static_cast<std::ptrdiff_t>(keyCount);
     const auto upper = std::upper_bound(
         timestamps.begin(), end, timeMs,
@@ -51,7 +51,7 @@ inline float interpolationFraction(const pipeline::M2AnimationTrack& track,
     // Type 0 is discrete. The loader currently stores values but not the tangent
     // pairs required by Hermite/Bezier tracks, so types 1-3 use the stable linear
     // fallback that the renderers historically used.
-    if (track.interpolationType == 0 || lower + 1 >= keyCount) return 0.0f;
+    if (track.interpolationType == 0 || !std::isfinite(timeMs) || lower + 1 >= keyCount) return 0.0f;
     const float t0 = static_cast<float>(timestamps[lower]);
     const float t1 = static_cast<float>(timestamps[lower + 1]);
     return t1 > t0 ? glm::clamp((timeMs - t0) / (t1 - t0), 0.0f, 1.0f) : 0.0f;
@@ -62,6 +62,7 @@ inline float sampleFloat(const pipeline::M2AnimationTrack& track,
                          float globalTimeMs,
                          const std::vector<uint32_t>& globalSequenceDurations,
                          float defaultValue) {
+    if (track.sequences.empty()) return defaultValue;
     const auto sampleTime = resolveTime(track, animationSequenceIndex,
                                         animationTimeMs, globalTimeMs,
                                         globalSequenceDurations);
@@ -85,6 +86,7 @@ inline glm::vec3 sampleVec3(const pipeline::M2AnimationTrack& track,
                             float globalTimeMs,
                             const std::vector<uint32_t>& globalSequenceDurations,
                             const glm::vec3& defaultValue) {
+    if (track.sequences.empty()) return defaultValue;
     const auto sampleTime = resolveTime(track, animationSequenceIndex,
                                         animationTimeMs, globalTimeMs,
                                         globalSequenceDurations);
@@ -102,7 +104,7 @@ inline glm::vec3 sampleVec3(const pipeline::M2AnimationTrack& track,
     const size_t lower = lowerKeyIndex(keys.timestamps, count, sampleTime.timeMs);
     const float fraction = interpolationFraction(track, keys.timestamps, lower,
                                                  count, sampleTime.timeMs);
-    return lower + 1 < count
+    return fraction > 0.f && lower + 1 < count
         ? safe(glm::mix(safe(keys.vec3Values[lower]), safe(keys.vec3Values[lower + 1]), fraction))
         : safe(keys.vec3Values[lower]);
 }
@@ -112,6 +114,7 @@ inline glm::quat sampleQuat(const pipeline::M2AnimationTrack& track,
                             float globalTimeMs,
                             const std::vector<uint32_t>& globalSequenceDurations) {
     const glm::quat identity(1.0f, 0.0f, 0.0f, 0.0f);
+    if (track.sequences.empty()) return identity;
     const auto sampleTime = resolveTime(track, animationSequenceIndex,
                                         animationTimeMs, globalTimeMs,
                                         globalSequenceDurations);
@@ -130,7 +133,7 @@ inline glm::quat sampleQuat(const pipeline::M2AnimationTrack& track,
     const size_t lower = lowerKeyIndex(keys.timestamps, count, sampleTime.timeMs);
     const float fraction = interpolationFraction(track, keys.timestamps, lower,
                                                  count, sampleTime.timeMs);
-    return lower + 1 < count
+    return fraction > 0.f && lower + 1 < count
         ? glm::normalize(glm::slerp(safe(keys.quatValues[lower]),
                                    safe(keys.quatValues[lower + 1]), fraction))
         : safe(keys.quatValues[lower]);

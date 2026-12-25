@@ -31,6 +31,9 @@ int main(int argc,char** argv){
     detail::importClientTalents(imported,get("Talent"),get("TalentTab"),get("Spell"),get("SpellRange"),get("SpellCastTimes"),
         get("SpellDuration"),get("SpellIcon"),get("SpellRuneCost"),get("SpellRadius"));
     LocalWorldContent c;c.spells=std::move(imported.spells);
+    // 4.1738 Player::CanDualWield (4.38): a warrior wields the offhand only with the trainer's Dual Wield (674,
+    // SPELL_EFFECT_DUAL_WIELD), which this talent-only fixture never imported. Carry it as the known passive it is.
+    {LocalSpellDefinition dual;dual.id=674;dual.name="Dual Wield";dual.passive=true;dual.passiveCanDualWield=true;c.spells.push_back(dual);}
     std::sort(c.spells.begin(),c.spells.end(),[](const auto& a,const auto& b){return a.id<b.id;});
     uint32_t main=0,off=0,rating=0;
     for(uint32_t id=1;id<60000&&(!main||!off||!rating);++id)if(const auto* source=localMeleeItem(id);source&&!source->scaling){
@@ -45,6 +48,7 @@ int main(int argc,char** argv){
         LocalRealmPlayer p;p.guid=123;p.classId=clazz;p.race=clazz==1?1:2;p.level=80;p.mapId=1;p.instanceId=2;
         p.equipment[15]=main;p.equipment[16]=off;p.equipment[0]=rating;p.inventory={{main,1},{off,1},{rating,1}};
         if(clazz==7)p.knownSpells.push_back(30798);
+        if(clazz==1)p.knownSpells.push_back(674); // 4.1738 the warrior's trainer Dual Wield (level 20)
         // Component fixture selects the current allocation directly; this is
         // not evidence that the earlier unsupported talent tiers are reachable.
         const uint32_t talent=clazz==1?156:602;p.talents={{talent,rank}};

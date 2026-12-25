@@ -1,4 +1,6 @@
 #include "game/local_bots.hpp"
+#include "game/local_chat.hpp"
+#include <cmath>
 #include <cassert>
 #include <iostream>
 #include <limits>
@@ -37,7 +39,8 @@ int main(){
  // A virtual buyer needs only one slot when there is no prior bidder.
  assert(d.restoreAuctions({listing(6,2)},error));assert(d.restoreDeliveries(full));
  for(int i=0;i<80 && !d.auctions().empty();++i)d.tick(1,world,players);
- assert(d.auctions().empty() && d.deliveries().size()==1024 && d.deliveries().back().money==500);
+ // 4.976 the proceeds are bid + deposit - cut (AuctionHouseMgr::SendAuctionSuccessfulMail): 500 - 25 here.
+ assert(d.auctions().empty() && d.deliveries().size()==1024 && d.deliveries().back().money==localAuctionProfit(listing(6,2),500) && d.deliveries().back().money==475);
  // An expired bid with two required deliveries cannot be bought virtually
  // while only one entry is free; its bid escrow stays intact.
  a=listing(7,2);a.remainingSeconds=0;a.highestBid=100;a.highestBidder=1;
@@ -55,7 +58,26 @@ int main(){
  LocalBotDirector bots;bots.setEnabled(true);bots.setBotCount(1);buyer.instanceId=42;bots.populate(world,buyer,players);assert(players.empty());buyer.instanceId=0;bots.populate(world,buyer,players);assert(players.size()==1);
  players[0].inventory={{800001,20}};
  for(int mode=0;mode<5;++mode){auto& p=players[0];p.dead=mode==0;p.attackTarget=mode==1?42:0;p.castingSpellId=mode==2?1:0;p.flight.active=mode==3;p.instanceId=mode==4?42:0;auto old=p;bots.tick(300,world,players);assert(p.inventory==old.inventory && p.x==old.x && p.y==old.y && bots.auctions().empty());}
- auto& p=players[0];p.instanceId=0;p.inventory={{800001,20}};bots.tick(300,world,players);assert(bots.auctions().size()==1);
+ auto& p=players[0];p.instanceId=0;p.inventory={{800001,20}};
+ // 4.1899 no auctioneer of its own house within reach: nothing is sold where it stands.
+ const uint8_t ownHouse=localChatTeam(p.race)==2?kLocalAuctionHouseHorde:kLocalAuctionHouseAlliance;
+ const uint8_t otherHouse=ownHouse==kLocalAuctionHouseHorde?kLocalAuctionHouseAlliance:kLocalAuctionHouseHorde;
+ bots.setAuctioneers({{p.mapId,p.x+30,p.y,p.z,otherHouse},{p.mapId,p.x+kLocalBotSellRange+10,p.y,p.z,ownHouse},{p.mapId+1,p.x+5,p.y,p.z,ownHouse}});
+ bots.tick(300,world,players);assert(bots.auctions().empty()&&!bots.bots()[0].selling&&p.inventory[0].count==20);
+ // One of its own house in reach: it walks the listing there (Selling) and posts it on arrival, then heads home.
+ bots.setAuctioneers({{p.mapId,p.x+30,p.y,p.z,otherHouse},{p.mapId,p.x+60,p.y+20,p.z,ownHouse}});
+ const float startX=p.x,startY=p.y;
+ bots.tick(300,world,players);assert(bots.bots()[0].selling&&bots.bots()[0].activity==LocalBotActivity::Selling&&bots.auctions().empty());
+ bots.tick(1,world,players);assert(bots.auctions().empty()&&p.x>startX);   // on the way at walking pace
+ for(int i=0;i<60&&bots.auctions().empty();++i)bots.tick(1,world,players);
+ assert(bots.auctions().size()==1&&bots.auctions()[0].houseId==ownHouse&&!bots.bots()[0].selling);
+ assert(std::hypot(p.x-(startX+60),p.y-(startY+20))<=kLocalBotSellReach);
+ // Combat on the way stops the walk, which resumes after it.
+ p.inventory={{800001,20}};bots.setAuctioneers({{p.mapId,p.x+150,p.y,p.z,ownHouse}});
+ for(int i=0;i<400&&!bots.bots()[0].selling;++i)bots.tick(1,world,players);assert(bots.bots()[0].selling);
+ p.attackTarget=42;auto beforeFight=p;bots.tick(5,world,players);assert(p.x==beforeFight.x&&bots.bots()[0].activity==LocalBotActivity::Fighting);p.attackTarget=0;
+ for(int i=0;i<120&&bots.bots()[0].selling;++i)bots.tick(1,world,players);assert(!bots.bots()[0].selling&&bots.auctions().size()==2);
+ bots.setAuctioneers({});
  // A simulated board already at MaxMarketAuctions leaves the bot nothing to
  // add, and the 32 places that difference reserves stay open for the player.
  constexpr unsigned Simulated=unsigned(LocalBotDirector::MaxMarketAuctions),Reserved=unsigned(LocalBotDirector::MaxAuctions-LocalBotDirector::MaxMarketAuctions);
@@ -63,5 +85,5 @@ int main(){
  std::vector<LocalAuction> board;for(unsigned i=1;i<=Simulated;++i){auto v=listing(i,i%2?virtualSeller:p.guid);v.remainingSeconds=170000;board.push_back(v);}assert(bots.restoreAuctions(board,error));p.inventory={{800001,20}};bots.tick(300,world,players);assert(bots.auctions().size()==Simulated && p.inventory[0].count==20);
  buyer.inventory.assign(2,{800001,20});assert(bots.listStacksPriced(buyer,800001,1,uint16_t(Reserved/2),100,0,720,world,error));assert(bots.listStacksPriced(buyer,800001,1,uint16_t(Reserved/2),100,0,720,world,error));assert(bots.auctions().size()==LocalBotDirector::MaxAuctions);
  bots.setEnabled(false);bots.clear(players);assert(players.empty() && bots.auctions().size()==LocalBotDirector::MaxAuctions);
- std::cout<<"PASS walking bots: no dungeon spawn, no movement/listing during dead/combat/cast/flight/instance states, a full simulated board preserves the 32 reserved human slots, disable retains market\n";
+ std::cout<<"PASS walking bots: no dungeon spawn, no movement/listing during dead/combat/cast/flight/instance states, listings walked to an own-house auctioneer in reach, a full simulated board preserves the 32 reserved human slots, disable retains market\n";
 }

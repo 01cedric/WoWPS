@@ -1,0 +1,28 @@
+{
+ "spawnsWithMotion": 82824,
+ "idle": 59698,
+ "random": 76324,
+ "waypoint": 6500,
+ "waypointWithoutPath": 23,
+ "pathsCarried": 6657,
+ "pathsScripted": 332,
+ "pathsDropped": [
+  833750,
+  833770,
+  1386800,
+  1386810,
+  1388660,
+  1388670
+ ],
+ "nodes": 138517,
+ "nodesWithDelay": 3026,
+ "nodesWithAction": 704,
+ "nodesWithVelocity": 101,
+ "moveTypes": {
+  "0": 124648,
+  "1": 10536,
+  "2": 3171,
+  "3": 162
+ },
+ "fingerprint": 502061871
+}

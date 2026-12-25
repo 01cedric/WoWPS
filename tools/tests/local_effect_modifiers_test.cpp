@@ -1,3 +1,4 @@
+// 4.1747 LocalPassiveCastModifier gained anyDirection (4.281): the aggregate rows carry false there.
 #include "game/local_spell_amount.hpp"
 #include "game/local_spell_import.hpp"
 #include <cassert>
@@ -21,10 +22,10 @@ void amountRules() {
     LocalSpellDefinition cast;cast.spellFamily=7;cast.spellFamilyFlags={4096,0,0};
     cast.directEffectSlot=2;cast.periodicEffectSlot=1;
     auto all=talent(1001),slot=talent(1002),damage=talent(1003),periodic=talent(1004);
-    all.passiveCastModifiers={{{8,true,true,20,{4096,0,0}},{8,false,true,10,{4096,0,0}},{}}};
-    slot.passiveCastModifiers={{{23,true,true,20,{4096,0,0}},{23,true,true,30,{4096,0,0}},{23,false,true,5,{4096,0,0}}}};
-    damage.passiveCastModifiers={{{0,true,true,20,{4096,0,0}},{0,true,true,30,{4096,0,0}},{0,false,true,10,{4096,0,0}}}};
-    periodic.passiveCastModifiers={{{22,true,true,20,{4096,0,0}},{22,true,true,30,{4096,0,0}},{22,false,true,10,{4096,0,0}}}};
+    all.passiveCastModifiers={{{8,true,true,false,20,{4096,0,0}},{8,false,true,false,10,{4096,0,0}},{}}};
+    slot.passiveCastModifiers={{{23,true,true,false,20,{4096,0,0}},{23,true,true,false,30,{4096,0,0}},{23,false,true,false,5,{4096,0,0}}}};
+    damage.passiveCastModifiers={{{0,true,true,false,20,{4096,0,0}},{0,true,true,false,30,{4096,0,0}},{0,false,true,false,10,{4096,0,0}}}};
+    periodic.passiveCastModifiers={{{22,true,true,false,20,{4096,0,0}},{22,true,true,false,30,{4096,0,0}},{22,false,true,false,10,{4096,0,0}}}};
     c.spells={all,slot,damage,periodic};p.talents={{1001,1},{1002,1},{1003,1},{1004,1}};
     // Source: ALL_EFFECTS 100*1.2+10=130; EFFECT3 130*1.5+5=200.
     assert(localSpellEffectAmountAfterTalents(p,c,cast,100,false)==200);
@@ -80,7 +81,9 @@ int main(int argc,char** argv) {
         get("SpellRuneCost"),get("SpellRadius"));
     unsigned checked=0,aggregates=0;
     for(const auto& d:imported.spells) {
-        if(!d.unsupportedReason.empty()||d.triggeredOnly||d.passive)continue;
+        // 3.44 a creature's copy (npcOnly) keeps its own slots from the creature
+        // decoder (persistent areas, periodic triggers); this checks a character's.
+        if(!d.unsupportedReason.empty()||d.triggeredOnly||d.passive||d.npcOnly)continue;
         uint32_t row=0;while(row<get("Spell")->getRecordCount()&&get("Spell")->getUInt32(row,0)!=d.id)++row;
         assert(row<get("Spell")->getRecordCount());
         unsigned count=0;uint8_t direct=255,periodic=255;
@@ -90,7 +93,11 @@ int main(int argc,char** argv) {
             // 17, respectively. Both retain their actual first effect slot.
             const bool rangedWeapon=(d.id==75&&d.rangedAutoProfile==1&&type==58)||
                                     (d.id==5019&&d.rangedAutoProfile==2&&type==17);
-            if(type==2||type==10||rangedWeapon||(d.comboProfile&&(type==58||type==121))) {
+            // 3.41 a next-swing attack's WEAPON_DAMAGE is its direct slot too.
+            // 3.58 so is a weapon strike's fixed-bonus effect (WEAPON_DAMAGE,
+            // WEAPON_DAMAGE_NOSCHOOL, NORMALIZED_WEAPON_DMG).
+            const bool strike=d.weaponStrike&&(type==17||type==58||type==121);
+            if(type==2||type==10||rangedWeapon||(d.comboProfile&&(type==58||type==121))||(d.nextSwing&&type==58)||strike) {
                 direct=++count==1?uint8_t(e):255;
             }
             if(type==6&&(aura==3||aura==8))periodic=uint8_t(e);

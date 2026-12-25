@@ -385,13 +385,8 @@ inline bool localCollisionIntersectTriangle(const LocalCollisionTriangle& tri,
 /// StaticMapTree::getTileFileName writes (MapTree.cpp:76-84). A pack tile is one
 /// ADT tile, so a pack tile and a vmap tile cover the same ground.
 ///
-/// Deliberately, this file offers no world-coordinate-to-tile-index function.
-/// The reference has two of them with different conventions (Map::LoadMapTile's
-/// grid coordinates and the vmap tile name's) and neither could be checked here
-/// against real data, so the runtime never derives a tile from a position: every
-/// tile carries its own world bounding box in the manifest and the ray test asks
-/// the boxes. A transposed convention would then be a missing tile, not a wrong
-/// answer - and there is nothing in this sandbox that could have caught one.
+/// Each tile supplies its world bounds. Match rays against those bounds
+/// to avoid mixing ADT grid coordinates with the VMAP file naming order.
 inline constexpr float kLocalCollisionTileSize = 533.33333f;
 
 /// One tile of baked, world-space collision: the vertices, the triangles and the

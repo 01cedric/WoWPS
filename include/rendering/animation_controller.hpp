@@ -73,6 +73,7 @@ public:
                                            const std::string& senderName,
                                            const std::string* targetName = nullptr);
     static uint32_t getEmoteAnimByEmotesId(uint32_t emoteId);
+    static uint32_t getEmoteRefByDbcId(uint32_t textEmoteId); // P20 EmotesText.dbc's EmoteRef
     /// True if the Emotes.dbc entry is a persistent STATE_ emote (loops until
     /// cleared) rather than a one-shot.
     static bool isStateEmoteById(uint32_t emoteId);

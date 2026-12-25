@@ -326,6 +326,11 @@ bool AuthChallengeParser::parse(network::Packet& packet, AuthChallengeData& data
         // WotLK format (40+ bytes): unknown1 + serverSeed + 32 bytes encryption seeds
         data.unknown1 = packet.readUInt32();
         data.serverSeed = packet.readUInt32();
+        // AC WorldSocket::SendAuthChallenge ends with 32 random bytes (the "new encryption seeds"); nothing
+        // uses them, but they were left on the wire. Read past them.
+        if (packet.hasRemaining(32)) {
+            for (int i = 0; i < 8; ++i) (void)packet.readUInt32();
+        }
         LOG_INFO("SMSG_AUTH_CHALLENGE: WotLK format (", packet.getSize(), " bytes)");
         LOG_DEBUG("  Unknown1: 0x", std::hex, data.unknown1, std::dec);
     }
@@ -409,7 +414,7 @@ const char* getAuthResultString(AuthResult result) {
 // Character Creation
 // ============================================================
 
-network::Packet CharCreatePacket::build(const CharCreateData& data) {
+network::Packet CharCreatePacket::build(const CharCreateData& data, bool classicTrailer) {
     network::Packet packet(wireOpcode(Opcode::CMSG_CHAR_CREATE));
 
     // Convert nonbinary gender to server-compatible value (servers only support male/female)
@@ -427,7 +432,8 @@ network::Packet CharCreatePacket::build(const CharCreateData& data) {
     packet.writeUInt8(0);  // outfitId, always 0
     // Turtle WoW / 1.12.1 clients send 4 extra zero bytes after outfitId.
     // Servers may validate packet length and silently drop undersized packets.
-    packet.writeUInt32(0);
+    // 4.1878: not on WotLK - AzerothCore HandleCharCreateOpcode reads up to OutfitId and nothing after it.
+    if (classicTrailer) packet.writeUInt32(0);
 
     LOG_DEBUG("Built CMSG_CHAR_CREATE: name=", data.name,
               " race=", static_cast<int>(data.race),
@@ -444,6 +450,43 @@ network::Packet CharCreatePacket::build(const CharCreateData& data) {
     LOG_DEBUG("CMSG_CHAR_CREATE full dump: ",
               core::toHexString(packet.getData().data(), packet.getData().size(), true));
 
+    return packet;
+}
+
+// AzerothCore CharacterHandler.cpp HandleCharRenameOpcode: renameInfo->Guid >> renameInfo->Name.
+network::Packet CharRenamePacket::build(uint64_t guid, const std::string& newName) {
+    network::Packet packet(wireOpcode(Opcode::CMSG_CHAR_RENAME));
+    packet.writeUInt64(guid);
+    packet.writeString(newName);
+    return packet;
+}
+
+// AzerothCore CharacterHandler.cpp HandleCharCustomize: Guid, then Name >> Gender >> Skin >> HairColor
+// >> HairStyle >> FacialHair >> Face.
+network::Packet CharCustomizePacket::build(uint64_t guid, const CharCustomizeData& data) {
+    network::Packet packet(wireOpcode(Opcode::CMSG_CHAR_CUSTOMIZE));
+    packet.writeUInt64(guid);
+    packet.writeString(data.name);
+    packet.writeUInt8(data.gender);
+    packet.writeUInt8(data.skin);
+    packet.writeUInt8(data.hairColor);
+    packet.writeUInt8(data.hairStyle);
+    packet.writeUInt8(data.facialHair);
+    packet.writeUInt8(data.face);
+    return packet;
+}
+
+network::Packet CharFactionChangePacket::build(uint64_t guid, const CharCustomizeData& data, uint8_t race, bool factionChange) {
+    network::Packet packet(wireOpcode(factionChange ? Opcode::CMSG_CHAR_FACTION_CHANGE : Opcode::CMSG_CHAR_RACE_CHANGE));
+    packet.writeUInt64(guid);
+    packet.writeString(data.name);
+    packet.writeUInt8(data.gender);
+    packet.writeUInt8(data.skin);
+    packet.writeUInt8(data.hairColor);
+    packet.writeUInt8(data.hairStyle);
+    packet.writeUInt8(data.facialHair);
+    packet.writeUInt8(data.face);
+    packet.writeUInt8(race);
     return packet;
 }
 
@@ -675,7 +718,7 @@ bool CharEnumParser::parse(network::Packet& packet, CharEnumResponse& response) 
         if (!packet.hasRemaining(4)) {
             // Customization missing, skip unknown
         } else {
-            packet.readUInt32();  // Customization
+            character.customizeFlags = packet.readUInt32();  // Customization (CHAR_CUSTOMIZE_FLAG_*)
             if (!packet.hasRemaining(1)) {
                 // Unknown missing
             } else {
@@ -785,12 +828,17 @@ bool AccountDataTimesParser::parse(network::Packet& packet, AccountDataTimesData
     LOG_DEBUG("  Unknown: ", static_cast<int>(data.unknown));
     LOG_DEBUG("  Mask: 0x", std::hex, mask, std::dec, " slotsInPacket=", slotWords);
 
-    for (size_t i = 0; i < slotWords; ++i) {
-        data.accountDataTimes[i] = packet.readUInt32();
-        if (data.accountDataTimes[i] != 0 || ((mask & (1u << i)) != 0)) {
-            LOG_DEBUG("  Data slot ", i, ": ", data.accountDataTimes[i]);
-        }
+    // WorldSession::SendAccountDataTimes writes one time for each set mask bit, in slot order, and nothing
+    // for the others: the n-th time belongs to the n-th set bit, not to slot n (GLOBAL_CACHE_MASK 0x15 carries
+    // slots 0, 2 and 4). Reading them by position put the bindings time in the config-cache slot.
+    size_t word = 0;
+    for (size_t slot = 0; slot < 8 && word < slotWords; ++slot) {
+        if ((mask & (1u << slot)) == 0) continue;
+        data.accountDataTimes[slot] = packet.readUInt32();
+        ++word;
+        LOG_DEBUG("  Data slot ", slot, ": ", data.accountDataTimes[slot]);
     }
+    data.mask = mask & 0xFFu;
     if (packet.getReadPos() != packet.getSize()) {
         LOG_DEBUG("  AccountDataTimes trailing bytes: ", packet.getRemainingSize());
         packet.skipAll();
@@ -1168,6 +1216,22 @@ bool UpdateObjectParser::parseMovementBlock(network::Packet& packet, UpdateBlock
         LOG_DEBUG("  STATIONARY: (", block.x, ", ", block.y, ", ", block.z, "), o=", block.orientation);
     }
 
+    // AzerothCore 4e80596 Object::BuildMovementUpdate writes UPDATEFLAG_UNKNOWN (0x0008, uint32 0) and
+    // UPDATEFLAG_LOWGUID (0x0010, uint32) right after the position, BEFORE the target, transport time, vehicle and
+    // rotation. They were read last, so a game object's packed rotation and a transport's path time came out of
+    // the low guid word (same total length, so nothing failed). The constants below keep their old names:
+    // 0x0008 is AC's UPDATEFLAG_UNKNOWN, 0x0010 its UPDATEFLAG_LOWGUID.
+    if (updateFlags & UPDATEFLAG_LOWGUID) {
+        if (rem() < 4) return false;
+        /*uint32_t lowGuid =*/ packet.readUInt32();
+    }
+
+    // High GUID
+    if (updateFlags & UPDATEFLAG_HIGHGUID) {
+        if (rem() < 4) return false;
+        /*uint32_t highGuid =*/ packet.readUInt32();
+    }
+
     // Target GUID (for units with target)
     if (updateFlags & UPDATEFLAG_HAS_TARGET) {
         if (rem() < 1) return false;
@@ -1183,7 +1247,7 @@ bool UpdateObjectParser::parseMovementBlock(network::Packet& packet, UpdateBlock
     // Vehicle
     if (updateFlags & UPDATEFLAG_VEHICLE) {
         if (rem() < 8) return false;
-        /*uint32_t vehicleId =*/ packet.readUInt32();
+        block.vehicleId = packet.readUInt32();   // 4.1896 kept for the battlefield map's vehicles
         /*float vehicleOrientation =*/ packet.readFloat();
     }
 
@@ -1191,18 +1255,6 @@ bool UpdateObjectParser::parseMovementBlock(network::Packet& packet, UpdateBlock
     if (updateFlags & UPDATEFLAG_ROTATION) {
         if (rem() < 8) return false;
         /*int64_t rotation =*/ packet.readUInt64();
-    }
-
-    // Low GUID
-    if (updateFlags & UPDATEFLAG_LOWGUID) {
-        if (rem() < 4) return false;
-        /*uint32_t lowGuid =*/ packet.readUInt32();
-    }
-
-    // High GUID
-    if (updateFlags & UPDATEFLAG_HIGHGUID) {
-        if (rem() < 4) return false;
-        /*uint32_t highGuid =*/ packet.readUInt32();
     }
 
     return true;

@@ -1,4 +1,6 @@
 #include "game/local_bots.hpp"
+#include <chrono>
+#include <random>
 #define private public
 #include "game/local_realm.hpp"
 #undef private
@@ -49,7 +51,7 @@ static std::vector<std::vector<uint8_t>> drain(socket_t socket){
     return packets;
 }
 static void deliver(LocalRealm::Impl& g,const std::vector<uint8_t>& bytes){
-    Reader r(bytes.data(),bytes.size());assert(r.u32()==WireMagic && r.u8()==Version);const auto type=Message(r.u8());assert(r.u16()==bytes.size());
+    Reader r(bytes.data(),bytes.size());assert(r.u32()==WireMagic && r.u8()==WireByte);const auto type=Message(r.u8());assert(r.u16()==bytes.size());
     const auto seq=r.u32();const auto token=r.u64();g.handleClient(type,r,g.host,token,seq);
 }
 int main(int argc,char** argv) {
@@ -107,6 +109,72 @@ int main(int argc,char** argv) {
         assert(actor(f.game,51).health==910 && actor(f.game,52).health==1000 && f.game.vehicleProjectiles().empty());
     }
     std::cout<<"PASS launch-only resource spend, delayed nearest impact, hull caster/threat identity, exact gravity and swept fast-shell collision\n";
+    {
+        // P14 a ground impact (kLocalVehicleGroundImpactAbility, Blight Bomb's shape): the shell lands no direct hit; its zone at
+        // the landing point ticks the damage on the enemies inside every amplitude for the duration, then ends. (The authority
+        // advances at most 250 ms a frame; the struck creature is held in place, as it would chase the hull.)
+        auto j=nlohmann::json::parse(std::ifstream(path));
+        for(auto& a:j["vehicleKits"][0]["abilities"])if(a["slot"]==1){a["areaRadius"]=3;a["groundTickMs"]=1000;a["groundDurationMs"]=3000;}
+        const auto groundPath=(std::filesystem::temp_directory_path()/"vehicle_ground_impact_world.json").string();
+        std::ofstream(groundPath)<<j.dump();
+        Fixture f(groundPath.c_str());
+        const auto& kit=*f.game.content().vehicleKitFor(700,50);
+        assert(kit.abilities[0].hitEntry==kLocalVehicleGroundImpactAbility&&localVehicleGroundTickMs(kit.abilities[0].creditEntry)==1000&&
+               localVehicleGroundDurationMs(kit.abilities[0].creditEntry)==3000);
+        assert(f.execute(shot(f.hull)));
+        for(int i=0;i<3;++i)f.tick(.25f);
+        assert(f.game.vehicleProjectiles().empty()&&actor(f.game,51).health==1000);
+        std::vector<uint32_t> health;
+        for(int i=0;i<16;++i){actor(f.game,51).x=12;actor(f.game,51).y=0;f.tick(.25f);health.push_back(actor(f.game,51).health);}
+        if(!(health[2]==1000&&health[3]==910&&health[7]==820&&health[11]==730&&health[15]==730))
+            for(auto h:health)std::cerr<<"ground tick health "<<h<<"\n";
+        assert(health[2]==1000&&health[3]==910&&health[6]==910&&health[7]==820&&health[11]==730&&health[15]==730);
+        assert(actor(f.game,52).health==1000);
+        std::filesystem::remove(groundPath);
+    }
+    {
+        // P14 the zone at the hull without a missile (PERSISTENT_AREA_AURA at TARGET_SRC_CASTER, Stormhoof's 56897): it stays where
+        // the hull stood at the cast and ticks on the enemies inside.
+        auto j=nlohmann::json::parse(std::ifstream(path));
+        for(auto& a:j["vehicleKits"][0]["abilities"])if(a["slot"]==5){a["areaRadius"]=3;a["groundTickMs"]=1000;a["groundDurationMs"]=2000;}
+        const auto groundPath=(std::filesystem::temp_directory_path()/"vehicle_ground_zone_world.json").string();
+        std::ofstream(groundPath)<<j.dump();
+        Fixture f(groundPath.c_str());actor(f.game,51).x=2;
+        assert(f.execute(shot(f.hull,4)));
+        assert(actor(f.game,51).health==1000&&actor(f.game,50).vehiclePower==90&&actor(f.game,50).vehicleCooldownMs[4]==2000);
+        std::vector<uint32_t> health;
+        for(int i=0;i<12;++i){actor(f.game,51).x=2;actor(f.game,51).y=0;f.tick(.25f);health.push_back(actor(f.game,51).health);}
+        if(!(health[2]==1000&&health[3]==910&&health[7]==820&&health[11]==820))for(auto h:health)std::cerr<<"hull zone health "<<h<<"\n";
+        assert(health[2]==1000&&health[3]==910&&health[6]==910&&health[7]==820&&health[11]==820);
+        std::filesystem::remove(groundPath);
+    }
+    std::cout<<"PASS P14 vehicle ground impact: no direct hit, the landing zone's ticks on the enemies inside for its duration\n";
+    {
+        // P14 the Salvaged Chopper's First Aid Kit (scripted ability 20): OBS_MOD_HEALTH 30 % a second for 4 s on the character in
+        // the rear seat (TARGET_UNIT_PASSENGER_1); kept when that character leaves the seat; nobody there: no target.
+        auto j=nlohmann::json::parse(std::ifstream(path));
+        for(auto& a:j["vehicleKits"][0]["abilities"])if(a["slot"]==5){a["damage"]=0;a["scriptedAbility"]=20;}
+        const auto kitPath=(std::filesystem::temp_directory_path()/"vehicle_first_aid_world.json").string();
+        std::ofstream(kitPath)<<j.dump();
+        Fixture f(kitPath.c_str());
+        LocalRealmPlayer rear;rear.guid=2;rear.name="Rear";f.game.initializePlayer(rear,true);
+        const std::vector<LocalRealmPlayer*> both{&f.driver,&rear};
+        assert(!f.game.execute(f.driver,shot(f.hull,4),both,f.error)); // nobody in the rear seat
+        assert(f.game.execute(rear,{LocalAction::EnterVehicle,f.hull,1},both,f.error)&&rear.vehicleSeat==1);
+        rear.health=rear.maxHealth/10;const uint32_t start=rear.health,tick=uint32_t(uint64_t(rear.maxHealth)*30/100);
+        assert(f.game.execute(f.driver,shot(f.hull,4),both,f.error));
+        // the heals as combat events (the character's own regeneration also raises its health between them)
+        uint64_t seen=0;unsigned heals=0;uint32_t healed=0;
+        const auto step=[&]{f.game.tick(.25f,both);for(const auto& e:f.game.combatEvents())if(e.sequence>seen){seen=e.sequence;
+            if(e.spell==9105&&e.target==rear.guid&&e.kind==LocalCombatEventKind::DirectHeal){++heals;healed=e.attempted;}}};
+        step();step();step();assert(heals==0&&rear.health<start+tick);
+        step();assert(heals==1&&healed==tick&&rear.health>=start+tick);
+        assert(f.game.execute(rear,{LocalAction::ExitVehicle},both,f.error)&&!rear.vehicleGuid); // the aura stays on the character
+        for(int i=0;i<4;++i)step();assert(heals==2);
+        for(int i=0;i<12;++i)step();assert(heals==4); // four ticks in 4 s, then gone
+        std::filesystem::remove(kitPath);
+    }
+    std::cout<<"PASS P14 First Aid Kit: the rear passenger's 30 % heals each second for 4 s, kept off the seat, no target without one\n";
 
     {
         Fixture f(path);assert(f.execute(shot(f.hull)));f.tick(.25f);
@@ -172,8 +240,10 @@ int main(int argc,char** argv) {
     {
         Fixture f(path);assert(f.execute({LocalAction::ExitVehicle}));
         assert(f.execute({LocalAction::AcceptQuest,f.hull,1}));assert(f.execute({LocalAction::EnterVehicle,f.hull,0}));
-        actor(f.game,51).health=80;assert(f.execute(shot(f.hull)));f.tick(.25f);f.tick(.25f);f.tick(.1f);
-        assert(actor(f.game,51).dead && f.driver.xp==80 && f.driver.quests[0].status==LocalQuestStatus::Complete && f.driver.quests[0].progress[0]==1);
+        // 2.39 IsDamageEnoughForLootingAndReward: the shot must deal half the max health.
+        actor(f.game,51).health=actor(f.game,51).maxHealth=80;assert(f.execute(shot(f.hull)));f.tick(.25f);f.tick(.25f);f.tick(.1f);
+        // 4.1014 KillRewarder::_InitXP: no XP while the killer is on a vehicle - the kill credit alone.
+        assert(actor(f.game,51).dead && f.driver.xp==0 && f.driver.quests[0].status==LocalQuestStatus::Complete && f.driver.quests[0].progress[0]==1);
     }
     std::cout<<"PASS exit/death/disconnect/phase/travel/hull-epoch cancellation, seat change preserves flight and projectile kill quest credit\n";
 

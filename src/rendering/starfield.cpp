@@ -167,10 +167,10 @@ void StarField::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet,
     StarPushConstants push{.time = twinkleTime, .intensity = intensity,
         .viewportHeight = static_cast<float>(vkCtx->getSwapchainExtent().height)};
 
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    countedCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
 
     // Bind per-frame descriptor set (set 0 - camera UBO with view/projection)
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout,
+    countedCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout,
         0, 1, &perFrameSet, 0, nullptr);
 
     vkCmdPushConstants(cmd, pipelineLayout,
@@ -182,7 +182,7 @@ void StarField::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet,
     vkCmdBindVertexBuffers(cmd, 0, 1, &vertexBuffer, &offset);
 
     // Draw all stars as individual points
-    vkCmdDraw(cmd, static_cast<uint32_t>(starCount), 1, 0, 0);
+    countedCmdDraw(cmd, static_cast<uint32_t>(starCount), 1, 0, 0);
 }
 
 void StarField::update(float deltaTime) {
@@ -265,7 +265,7 @@ void StarField::createStarBuffers() {
 
 void StarField::destroyStarBuffers() {
     if (vkCtx && vertexBuffer != VK_NULL_HANDLE) {
-        vmaDestroyBuffer(vkCtx->getAllocator(), vertexBuffer, vertexAlloc);
+        trackedVmaDestroyBuffer(vkCtx->getAllocator(), vertexBuffer, vertexAlloc);
         vertexBuffer = VK_NULL_HANDLE;
         vertexAlloc  = VK_NULL_HANDLE;
     }

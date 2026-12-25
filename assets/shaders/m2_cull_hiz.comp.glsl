@@ -57,8 +57,10 @@ const float SCREEN_EDGE_MARGIN = 0.02;
 const float HIZ_SPHERE_INFLATE = 1.5;
 
 // Depth bias - push nearest depth closer to camera so only objects
-// significantly behind occluders are culled.
-const float HIZ_DEPTH_BIAS = 0.02;
+// clearly behind occluders are culled. In 0..1 perspective depth: about
+// 1 yd of separation at 70 yd with a 0.5 yd near plane, far less further out
+// (the sphere is already inflated by 50 %).
+const float HIZ_DEPTH_BIAS = 0.0001;
 
 // Minimum screen-space size (pixels) for HiZ to engage.
 const float HIZ_MIN_SCREEN_PX = 6.0;
@@ -159,16 +161,30 @@ void main() {
                     float pz3 = textureLod(hizPyramid, uvMax, mipLevel).r;
                     float pyramidDepth = max(max(pz0, pz1), max(pz2, pz3));
 
-                    // Nearest depth: project sphere center's NDC-Z then subtract
-                    // the sphere's depth range.  The depth span uses the Z-row
-                    // length of VP (same Cauchy-Schwarz reasoning as X/Y), giving
-                    // the correct NDC-Z extent regardless of camera orientation.
-                    float rowLenZ = length(vec3(prevViewProj[0][2],
-                                                prevViewProj[1][2],
-                                                prevViewProj[2][2]));
-                    float depthSpan = hizRadius * rowLenZ / clipCenter.w;
-                    float centerDepth = ndc.z;
-                    float nearestDepth = centerDepth - depthSpan - HIZ_DEPTH_BIAS;
+                    // Nearest depth over the whole (inflated) sphere. For a
+                    // perspective projection times a view matrix the clip-Z row is
+                    // parallel to the clip-W row, so depth is exactly
+                    //   z/w = alpha + beta / w,
+                    // and w varies over the sphere by at most R*|row_w(VP)|. The
+                    // smallest depth is at one end of that w range. Perspective
+                    // depth falls with 1/w, so the former linear span R*|Zr|/w was
+                    // far too wide: it only culled behind occluders within a few
+                    // yards of the camera. A sphere reaching w <= 0 is never culled.
+                    vec3 rowZ = vec3(prevViewProj[0][2], prevViewProj[1][2], prevViewProj[2][2]);
+                    vec3 rowW = vec3(prevViewProj[0][3], prevViewProj[1][3], prevViewProj[2][3]);
+                    float wLenSq = dot(rowW, rowW);
+                    float nearestDepth = -1.0;
+                    if (wLenSq > 0.0) {
+                        float alpha = dot(rowZ, rowW) / wLenSq;
+                        float beta  = prevViewProj[3][2] - alpha * prevViewProj[3][3];
+                        float wSpan = hizRadius * sqrt(wLenSq);
+                        float wNear = clipCenter.w - wSpan;
+                        float wFar  = clipCenter.w + wSpan;
+                        // Off-axis rows (not a plain perspective) fall back to drawing.
+                        bool parallel = length(rowZ - alpha * rowW) <= 1e-4 * length(rowZ);
+                        if (parallel && wNear > 0.0)
+                            nearestDepth = min(alpha + beta / wNear, alpha + beta / wFar) - HIZ_DEPTH_BIAS;
+                    }
 
                     if (nearestDepth > pyramidDepth && pyramidDepth < 1.0) {
                         visibility[id] = 0u;

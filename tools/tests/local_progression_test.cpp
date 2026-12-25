@@ -1,10 +1,13 @@
 #include "game/local_bots.hpp"
+#include <chrono>
+#include <random>
 #define private public
 #include "game/local_realm.hpp"
 #undef private
 #include "../../src/game/local_realm.cpp"
 #include "game/local_spell_import.hpp"
 #include "local_group_rewards_fixture.hpp"
+#include "game/local_trainers.hpp"
 #include <cassert>
 #include <iostream>
 using namespace wowee::game;
@@ -75,7 +78,7 @@ static void lanSave(){
     assert(h.openSocket(0) && g.openSocket(0));g.host=loopback(h.port);g.session=987;
     LocalRealm::Impl::Peer peer;peer.guid=2;peer.identity={2,22};peer.address=loopback(g.port);peer.session=g.session;peer.loading=false;h.peers.push_back(peer);
     h.gameplay.setRemoteNpcs({trainer()});g.gameplay.setRemoteNpcs({trainer()});h.refreshPlayers();g.players=h.players;auto& member=h.saved[1].player;const auto goodDirectory=h.directory;
-    auto receive=[&]{for(;;){std::array<uint8_t,MaxPacket+1> b{};auto n=::recvfrom(g.socket,reinterpret_cast<char*>(b.data()),b.size(),net::datagramFlags(),nullptr,nullptr);if(n<0){assert(net::isWouldBlock(net::lastError()));break;}Reader r(b.data(),n);assert(r.u32()==WireMagic && r.u8()==Version);auto type=Message(r.u8());assert(r.u16()==n);auto seq=r.u32();auto token=r.u64();g.handleClient(type,r,g.host,token,seq);}};
+    auto receive=[&]{for(;;){std::array<uint8_t,MaxPacket+1> b{};auto n=::recvfrom(g.socket,reinterpret_cast<char*>(b.data()),b.size(),net::datagramFlags(),nullptr,nullptr);if(n<0){assert(net::isWouldBlock(net::lastError()));break;}Reader r(b.data(),n);assert(r.u32()==WireMagic && r.u8()==WireByte);auto type=Message(r.u8());assert(r.u16()==n);auto seq=r.u32();auto token=r.u64();g.handleClient(type,r,g.host,token,seq);}};
     auto command=[&](LocalRealmCommand cmd){assert(guest.command(cmd));guest.update(.21f);h.receive();h.history(h.peers[0]);receive();assert(g.pendingCommands.empty());};
     auto replay=[&](LocalRealmCommand cmd){Writer w;w.u32(h.peers[0].lastCommand);w.u8(uint8_t(cmd.action));w.u64(cmd.target);w.u32(cmd.id);w.u32(0);w.u32(0);w.u32(0);w.u64(cmd.serviceNpcGuid);g.send(Message::Command,g.session,w,g.host);h.receive();receive();};
     LocalRealmCommand mount{LocalAction::UseItem,0,5655};h.directory+="/missing/mount";command(mount);assert(count(member,5655)==1 && member.knownSpells.empty() && count(g.self,5655)==1);
@@ -86,4 +89,77 @@ static void lanSave(){
     host.stop();guest.stop();std::filesystem::remove_all(dir);
     std::cout<<"PASS progression LAN/save: host and guest atomic mount learning, crafting/tools/skill gain and class training, failed writes, replay and save12 reload\n";
 }
-int main(){importer();authority();lanSave();}
+// 3.38 Trainer::GetSpellState / TeachSpell at a reference trainer: Smith Argus
+// (514, trainer 60) teaches Apprentice Blacksmith (2020: 10 copper, level 5),
+// Journeyman (2021: 500, skill 50, level 10, Apprentice known) and Expert
+// (3539: 5000, skill 125, level 20), and his own recipes at their MoneyCost
+// within their ReqSkillRank - a client recipe of the skill that is not on his
+// list is never offered. GetReputationPriceDiscount: 5 % per rank above
+// neutral, the product truncated to copper.
+static void referenceTrainer(){
+    auto c=fixture();
+    auto recipe=[](uint32_t id,const char* name){LocalRecipe r;r.spellId=id;r.skillId=164;r.name=name;r.createdItemId=118;r.reagents={{117,1}};return r;};
+    c->recipes={recipe(301,"Not on the list"),recipe(2662,"Copper Chain Pants"),recipe(2737,"Copper Mace")};
+    LocalGameplay game;game.useContent(c);
+    auto argus=trainer();argus.entry=514;argus.classTrainer=false;argus.trainerClass=0;game.setRemoteNpcs({argus});
+    assert(localReferenceTrainer(514)==60&&!localReferenceTrainer(50));
+    auto p=player(1);p.professions.clear();p.knownRecipes.clear();p.level=4;p.money=100000;
+    std::vector<LocalRealmPlayer*> ps{&p};std::string result;
+    auto offer=game.trainerRankOffer(p,argus.guid,164);
+    assert(offer&&offer->reference&&offer->spellId==2020&&offer->cost==10&&offer->level==5&&offer->cap==75&&!offer->available);
+    LocalRealmCommand learn{LocalAction::LearnProfession,0,164};learn.serviceNpcGuid=argus.guid;
+    assert(!game.execute(p,learn,ps,result)&&result=="Requires level 5"&&p.professions.empty());
+    p.level=10;assert(game.execute(p,learn,ps,result));
+    assert(p.professions.size()==1&&p.professions[0].current==1&&p.professions[0].max==75&&p.money==100000-10);
+    auto offers=game.trainerRecipeOffers(p,argus.guid);
+    assert(offers.size()==1&&offers[0].spellId==2662&&offers[0].cost==50&&offers[0].requiredSkill==1);
+    p.professions[0].current=15;offers=game.trainerRecipeOffers(p,argus.guid);
+    assert(offers.size()==2&&offers[1].spellId==2737&&offers[1].cost==50&&offers[1].requiredSkill==15);
+    LocalRealmCommand buy{LocalAction::LearnRecipe,0,2737};buy.serviceNpcGuid=argus.guid;
+    assert(game.execute(p,buy,ps,result)&&p.knownRecipes==std::vector<uint32_t>{2737}&&p.money==100000-60);
+    buy.id=301;assert(!game.execute(p,buy,ps,result)&&p.money==100000-60);
+    LocalRealmCommand rank{LocalAction::TrainProfessionRank,0,164};rank.serviceNpcGuid=argus.guid;
+    assert(!game.execute(p,rank,ps,result)&&result=="Requires skill 50");
+    p.professions[0].current=50;assert(game.execute(p,rank,ps,result)&&p.professions[0].max==150&&p.money==100000-560);
+    offer=game.trainerRankOffer(p,argus.guid,164);
+    assert(offer&&offer->spellId==3539&&offer->cost==5000&&offer->requiredSkill==125&&offer->level==20&&offer->cap==225&&!offer->available);
+    // The Journeyman row asks for Apprentice Blacksmith (2018): a rank spell
+    // counts as known while the skill's cap has reached its step.
+    assert(localPlayerHasSpell(p,2018)&&localPlayerHasSpell(p,3100)&&!localPlayerHasSpell(p,3538));
+    assert(localTrainerMoneyCost(100,3)==100&&localTrainerMoneyCost(100,4)==95&&localTrainerMoneyCost(333,5)==299&&localTrainerMoneyCost(500,7)==400);
+    std::cout<<"PASS reference trainer: Smith Argus's ranks by level, skill and price; his recipe list only, at its MoneyCost; the reputation discount\n";
+}
+// 3.39 a reference class trainer: Jennea Cannon (5497, trainer 16, mage)
+// teaches Fireball rank 2 (143: 100 copper, level 6, rank 1 known) and rank 3
+// (145: 600, level 12, rank 2 known) - each rank after the one before, never a
+// rank the character skipped to; a non-mage, and an NPC whose class disagrees
+// with the reference trainer (the local rule), are unchanged.
+static void referenceClassTrainer(){
+    auto c=fixture();
+    auto fireball=[](uint32_t id,uint32_t level){LocalSpellDefinition d;d.id=id;d.name="Fireball";d.clientSpell=true;d.baseLevel=level;d.allowableClasses=1u<<7;d.damage=10;return d;};
+    for(auto d:{fireball(133,1),fireball(143,6),fireball(145,12)})c->spells.push_back(d);
+    std::sort(c->spells.begin(),c->spells.end(),[](const auto& a,const auto& b){return a.id<b.id;});
+    LocalGameplay game;game.useContent(c);
+    auto jennea=trainer();jennea.entry=5497;jennea.professionTrainer=false;jennea.trainerSkill=0;jennea.trainerClass=8;game.setRemoteNpcs({jennea});
+    assert(localReferenceClassTrainer(5497,8)==16&&!localReferenceClassTrainer(5497,1)&&!localReferenceTrainer(5497));
+    auto p=player(1);p.classId=8;p.race=1;p.professions.clear();p.knownRecipes.clear();p.knownSpells={133};p.level=5;p.money=10000;
+    std::vector<LocalRealmPlayer*> ps{&p};std::string result;
+    assert(game.trainerSpellOffers(p,jennea.guid).empty());
+    p.level=12;auto offers=game.trainerSpellOffers(p,jennea.guid);
+    assert(offers.size()==1&&offers[0].spellId==143&&offers[0].cost==100&&offers[0].level==6);  // not rank 3 yet
+    LocalRealmCommand learn{LocalAction::LearnSpell,0,145};learn.serviceNpcGuid=jennea.guid;
+    assert(!game.execute(p,learn,ps,result)&&p.money==10000);
+    learn.id=143;assert(game.execute(p,learn,ps,result)&&p.money==9900);
+    offers=game.trainerSpellOffers(p,jennea.guid);
+    assert(offers.size()==1&&offers[0].spellId==145&&offers[0].cost==600&&offers[0].level==12);
+    learn.id=145;assert(game.execute(p,learn,ps,result)&&p.money==9300&&game.trainerSpellOffers(p,jennea.guid).empty());
+    // Rank 1 counts as known once a later rank replaced it in the spellbook.
+    auto later=p;later.knownSpells={145};assert(localPlayerHasSpell(later,133)&&localPlayerHasSpell(later,143));
+    auto warrior=player(2);warrior.classId=1;assert(game.trainerSpellOffers(warrior,jennea.guid).empty());
+    // An NPC whose class disagrees with its reference trainer keeps the local rule.
+    auto odd=jennea;odd.trainerClass=1;game.setRemoteNpcs({odd});
+    auto fighter=player(3);fighter.classId=1;fighter.knownSpells.clear();fighter.level=80;
+    assert(game.trainerSpellOffers(fighter,odd.guid).size()==game.trainableSpells(fighter,odd.guid).size());
+    std::cout<<"PASS reference class trainer: Jennea Cannon's Fireball ranks one after the other, at their level and price; the local rule elsewhere\n";
+}
+int main(){importer();authority();referenceTrainer();referenceClassTrainer();lanSave();}

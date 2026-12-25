@@ -26,6 +26,9 @@ struct VertexAttribute {
     uint32_t componentCount = 0;
     /// Bytes from the start of the vertex.
     uint32_t offset = 0;
+    /// Four unsigned bytes read as 0..1 (R8G8B8A8_UNORM) instead of floats;
+    /// only with componentCount 4.
+    bool unorm8 = false;
 };
 
 }  // namespace rendering

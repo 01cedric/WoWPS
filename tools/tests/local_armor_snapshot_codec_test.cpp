@@ -19,10 +19,13 @@ int main(){
     p.statAuras={aura};
     Writer current;writeProgress(current,p);LocalRealmPlayer q=p;q.statAuras.clear();
     auto transient=p;transient.statAuras[0].applicationGeneration=123456789;
+    transient.statAuras[0].runeEffectTokens={7,8,9}; // 4.63 session-only effect identity
     transient.rangedAutoSpellId=75;transient.rangedTarget=123;transient.rangedRemainingMs=2100;
     Writer runtimeOnly;writeProgress(runtimeOnly,transient);assert(runtimeOnly.bytes==current.bytes);
     Reader read(current.bytes.data(),current.bytes.size());assert(readProgress(read,q)&&read.done());
     assert(q.statAuras==p.statAuras&&q.money==p.money&&q.knownSpells==p.knownSpells);
+    q=transient;Reader reused(current.bytes.data(),current.bytes.size());
+    assert(readProgress(reused,q)&&reused.done()&&q.statAuras==p.statAuras);
     // Every later format adds to this per-player block. Measure the delta
     // against the codec instead of pinning a literal that goes stale each
     // checkpoint: what this suite asserts is that the legacy block is a

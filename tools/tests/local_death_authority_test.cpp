@@ -1,5 +1,6 @@
 // Exercise real gameplay authority plus save and LAN codecs.
 #include "../../src/game/local_realm.cpp"
+#include "local_network_vitals_offsets_fixture.hpp"
 #include "local_party_instances_fixture.hpp"
 #include <iostream>
 int main(int argc,char** argv) {
@@ -26,7 +27,8 @@ int main(int argc,char** argv) {
  }
  Writer w;writeNetworkVitals(w,p);Reader r(w.bytes.data(),w.bytes.size());LocalRealmPlayer remote;
  readNetworkVitals(r,remote);assert(r.done()&&remote.ghost&&remote.corpseZ==40);
- auto corrupt=w.bytes;corrupt[corrupt.size()-30]=2;Reader bad(corrupt.data(),corrupt.size());readNetworkVitals(bad,remote);assert(!bad.valid);
+ const auto offsets=localNetworkVitalsTestOffsets(p,w.bytes);
+ auto corrupt=w.bytes;corrupt[offsets.ghost]=2;Reader bad(corrupt.data(),corrupt.size());readNetworkVitals(bad,remote);assert(!bad.valid);
  p.x=30;p.y=30;p.z=40;assert(localCanReclaimCorpse(p));
  p.x=30.1f;assert(!localCanReclaimCorpse(p));p.x=20;
  p.z=51;assert(!localCanReclaimCorpse(p));p.z=40;

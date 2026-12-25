@@ -81,7 +81,11 @@ struct M2ModelGPU {
         int32_t materialUnlit = 0;
         float materialColorKeyThreshold = 0.08f;
         uint16_t submeshLevel = 0; // LOD level: 0=base, 1=LOD1, 2=LOD2, 3=LOD3
-        uint8_t textureUnit = 0;  // UV set index (0=texCoords[0], 1=texCoords[1])
+        // the skin batch's draw order keys (M2Batch priorityPlane, materialLayer):
+        // the batch list is stable-sorted by them at upload, as CharacterRenderer does.
+        int8_t priorityPlane = 0;
+        uint16_t materialLayer = 0;
+        uint8_t textureUnit = 0;  // texCoordSet: 0 / 1 = UV set, 2 = sphere environment map
         uint8_t texFlags = 0;     // M2Texture.flags (bit0=WrapS, bit1=WrapT)
         bool lanternGlowHint = false; // Texture/model hints this batch is a glow-card billboard
         bool glowCardLike = false; // Batch likely is a flat emissive card that should be sprite-replaced
@@ -211,11 +215,15 @@ struct M2ModelGPU {
 
     // Particle emitter data (kept from M2Model)
     std::vector<pipeline::M2ParticleEmitter> particleEmitters;
+    std::vector<pipeline::M2Light> lights;  // authored M2Light records (m2_light.hpp)
     std::vector<VkTexture*> particleTextures;    // Resolved Vulkan textures per emitter
     std::vector<VkDescriptorSet> particleTexSets; // Pre-allocated descriptor sets per emitter (stable, avoids per-frame alloc)
 
     // Ribbon emitter data (kept from M2Model)
     std::vector<pipeline::M2RibbonEmitter> ribbonEmitters;
+    // each ribbon's M2Material blend mode (model.materials[materialIndex]), resolved at
+    // upload. The ribbon's materialIndex names an M2Material, not a skin batch.
+    std::vector<uint16_t> ribbonBlendModes;
     std::vector<VkTexture*> ribbonTextures;       // Resolved texture per ribbon emitter
     std::vector<VkDescriptorSet> ribbonTexSets;   // Descriptor sets per ribbon emitter
 
@@ -438,6 +446,14 @@ public:
     /** Dispatch GPU frustum culling compute shader on primary cmd before render pass. */
     void dispatchCullCompute(VkCommandBuffer cmd, uint32_t frameIndex, const Camera& camera);
     void render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const Camera& camera);
+    /// 4.1500 frame-wide transparent order: with the blended pass deferred, render() records the
+    /// opaque pass only and renderBlendedPass() records pass 2 (the back-to-front transparent and
+    /// additive batches) and the glow cards later in the frame, after every renderer's opaque
+    /// geometry. Off by default (the sky model renderer keeps its inline order).
+    void setDeferBlendedPass(bool defer) { deferBlendedPass_ = defer; }
+    void renderBlendedPass(VkCommandBuffer cmd, VkDescriptorSet perFrameSet) {
+        recordBlendedPass(cmd, perFrameSet, true);
+    }
 
     /** Gather the nearest authored glow cards as inexpensive scene point lights. */
     uint32_t gatherLocalLights(const glm::vec3& cameraPos,
@@ -873,10 +889,21 @@ private:
         std::unique_ptr<VkTexture> texture;
         size_t approxBytes = 0;
         uint64_t lastUse = 0;
+        uint64_t createdSerial = 0;   // 4.1617 textureCacheCounter_ when uploaded
         bool hasAlpha = true;
         bool colorKeyBlack = false;
     };
     std::unordered_map<std::string, TextureCacheEntry> textureCache;
+    // package 2: budget-pressure eviction (texture_cache_eviction.hpp).
+    // Textures used after textureProtectAbove_ belong to the model load in
+    // progress; textures created after textureUploadedWatermark_ may still be
+    // in an upload batch that has not been observed complete.
+    uint64_t textureProtectAbove_ = UINT64_MAX;
+    uint64_t textureUploadedWatermark_ = 0;
+    void collectReferencedTextures(std::unordered_set<VkTexture*>& out) const;
+    std::unordered_map<std::string, TextureCacheEntry>::iterator
+        retireTextureEntry(std::unordered_map<std::string, TextureCacheEntry>::iterator it);
+    bool evictOrphanTexturesFor(size_t needBytes);
     struct TextureProperties {
         bool hasAlpha = false;
         bool colorKeyBlack = false;
@@ -937,6 +964,12 @@ private:
         float size;
     };
     std::vector<GlowSprite> glowSprites_;  // Reused each frame
+    // the deferred blended pass: what pass 2 needs from the render() that culled for it.
+    bool deferBlendedPass_ = false;
+    bool blendedPassPending_ = false;
+    uint32_t blendedPassFrame_ = 0;
+    float blendedPassLavaSeconds_ = 0.0f;
+    void recordBlendedPass(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, bool rebindSets);
 
     uint32_t shadowPerfFrames_ = 0;
     ShadowInstanceOrder shadowInstanceOrder_;

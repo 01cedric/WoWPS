@@ -77,11 +77,11 @@ bool PostProcessPipeline::initBloomResources() {
     VkDescriptorPoolSize sizes[2]{{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,6},{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,6}};
     VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     pool.maxSets=6; pool.poolSizeCount=2; pool.pPoolSizes=sizes;
-    if(vkCreateDescriptorPool(device,&pool,nullptr,&b.pool)!=VK_SUCCESS) return false;
+    if(trackedVkCreateDescriptorPool(device,&pool,nullptr,&b.pool)!=VK_SUCCESS) return false;
     VkDescriptorSetLayout layouts[6]{b.setLayout,b.setLayout,b.setLayout,b.setLayout,b.setLayout,b.setLayout};
     VkDescriptorSetAllocateInfo alloc{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     alloc.descriptorPool=b.pool; alloc.descriptorSetCount=6; alloc.pSetLayouts=layouts;
-    if(vkAllocateDescriptorSets(device,&alloc,b.sets)!=VK_SUCCESS) return false;
+    if(trackedVkAllocateDescriptorSets(device,&alloc,b.sets)!=VK_SUCCESS) return false;
     for(uint32_t f=0;f<b.frames;++f) {
         for(uint32_t p=0;p<2;++p) {
             b.images[f][p]=createImage(device,allocator,b.extent.width,b.extent.height,
@@ -203,10 +203,10 @@ void PostProcessPipeline::renderBloom() {
         viewport.height=float(rp.renderArea.extent.height);viewport.maxDepth=1.0f;
         VkRect2D scissor{{0,0},rp.renderArea.extent};
         vkCmdSetViewport(currentCmd_,0,1,&viewport);vkCmdSetScissor(currentCmd_,0,1,&scissor);
-        vkCmdBindPipeline(currentCmd_,VK_PIPELINE_BIND_POINT_GRAPHICS,p==2 ? b.compositePipeline : b.blurPipeline);
-        vkCmdBindDescriptorSets(currentCmd_,VK_PIPELINE_BIND_POINT_GRAPHICS,b.pipelineLayout,
+        countedCmdBindPipeline(currentCmd_,VK_PIPELINE_BIND_POINT_GRAPHICS,p==2 ? b.compositePipeline : b.blurPipeline);
+        countedCmdBindDescriptorSets(currentCmd_,VK_PIPELINE_BIND_POINT_GRAPHICS,b.pipelineLayout,
             0,1,&b.sets[f*3+p],0,nullptr);
-        vkCmdDraw(currentCmd_,3,1,0,0);
+        countedCmdDraw(currentCmd_,3,1,0,0);
         vkCmdEndRenderPass(currentCmd_);
     }
     b.rendered=true;b.status="rendered";

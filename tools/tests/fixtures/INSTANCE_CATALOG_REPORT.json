@@ -1,0 +1,79 @@
+{
+  "accessRequirements": 6,
+  "accessTemplates": 74,
+  "blockingDoors": 224,
+  "bossLootNone": 8,
+  "bossLootReferences": 649,
+  "bossLootTables": 412,
+  "bosses": 420,
+  "conditionedRows": 536,
+  "emptyReferencesDropped": 63,
+  "encounters": 612,
+  "encountersByDifficulty": {
+    "0": 428,
+    "1": 174,
+    "2": 5,
+    "3": 5
+  },
+  "fingerprint": 1164988795,
+  "gameplayVerified": 0,
+  "instanceBindCreatures": 177,
+  "instanceChests": 1760,
+  "instanceChestsLootless": 1,
+  "instanceChestsLootlessCarried": 90,
+  "instanceChestsPooledOut": 343,
+  "instanceChestsRefused": 2,
+  "instanceChestsRefusedSpawns": [
+    [
+      65564,
+      190586
+    ],
+    [
+      151790,
+      193996
+    ]
+  ],
+  "instanceObjectKinds": {
+    "button": 262,
+    "chest": 1760,
+    "decorative": 2577,
+    "door": 583,
+    "goober": 632,
+    "questgiver": 113
+  },
+  "instanceObjects": 5927,
+  "instanceObjectsByMode": 45,
+  "instanceObjectsRefused": 1,
+  "instanceObjectsRefusedSpawns": [
+    [
+      15066,
+      184304,
+      "lootless"
+    ]
+  ],
+  "instanceObjectsTilted": 175,
+  "instanceQuestGivers": 113,
+  "instanceQuestGiversHidden": 8,
+  "instanceQuestGiversRefused": 1,
+  "instanceSharedLootTables": 5,
+  "instanceSpawnRespawns": 20901,
+  "killEncountersWithCatalogCreatureByDifficulty": {
+    "0": 411,
+    "1": 158,
+    "2": 4,
+    "3": 4
+  },
+  "mapRules": 86,
+  "normalKillEncountersWithCatalogCreature": 411,
+  "resettingMaps": 23,
+  "scriptBossesWithoutEncounter": [
+    16179,
+    16180,
+    16181
+  ],
+  "scriptedObjectsSkillLocked": 1,
+  "scriptedObjectsUsable": 649,
+  "spellCreditEncounters": 34,
+  "usableInstanceObjects": 2409,
+  "worldScriptObjects": 1483
+}

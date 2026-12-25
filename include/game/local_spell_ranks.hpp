@@ -69,6 +69,14 @@ inline uint32_t localSpellRankNext(uint32_t id) {
     }
     return 0;
 }
+/// The previous rank (ChainEntry->prev), or 0 for the first rank and for a
+/// spell that is not ranked.
+inline uint32_t localSpellRankPrev(uint32_t id) {
+    const auto* row=localSpellRankRow(id);
+    if(!row||row==kLocalSpellRanks)return 0;
+    const auto& prev=*(row-1);
+    return prev.first==row->first&&prev.rank+1==row->rank?prev.id:0;
+}
 /// SpellInfo::GetFirstRankSpell() for a spell the table knows, else 0.
 inline uint32_t localSpellRankFirst(uint32_t id) {
     const auto* row=localSpellRankRow(id);return row?row->first:0;
@@ -183,6 +191,29 @@ inline LocalSpellGroupStackRule localSpellGroupStackRule(uint32_t firstA,uint32_
         if(rule!=LocalSpellGroupStackRule::Default)break;
     }
     return rule;
+}
+
+// SpellMgr::LoadSpellGroupStackRules' guessed aura types of every
+// EXCLUSIVE_SAME_EFFECT group (tools/local_realm/generate_spell_same_effect_types.py):
+// {group, aura, tied}; a tied group's choice is unspecified in the reference.
+struct LocalSpellSameEffectType { uint32_t group=0, aura=0, tied=0; };
+inline constexpr LocalSpellSameEffectType kLocalSpellSameEffectTypes[]={
+#include "game/local_spell_same_effect_types_generated.inc"
+};
+inline constexpr uint32_t kLocalSameEffectUnspecified=0xffffffffu;
+/// SpellMgr::AddSameEffectStackRuleSpellGroups: the first of the first rank's
+/// EXCLUSIVE_SAME_EFFECT groups whose guessed types hold `aura`, in the order
+/// the reference's unordered_multimap yields them - LoadSpellGroups inserts
+/// them ascending and libstdc++ puts each new equal key first, so descending.
+/// 0: none (the amount joins the multiplier as usual); kLocalSameEffectUnspecified:
+/// a tied group that may hold the aura comes first.
+inline uint32_t localSameEffectGroupFor(uint32_t first,uint32_t aura) {
+    const auto groups=localSpellGroupsOf(first);
+    for(auto it=groups.rbegin();it!=groups.rend();++it) {
+        if(localSpellGroupRule(*it)!=LocalSpellGroupStackRule::ExclusiveSameEffect)continue;
+        for(const auto& t:kLocalSpellSameEffectTypes)if(t.group==*it&&t.aura==aura)return t.tied?kLocalSameEffectUnspecified:*it;
+    }
+    return 0;
 }
 
 // --- SpellSpecificType ----------------------------------------------------------
@@ -394,6 +425,24 @@ inline bool localExclusiveHighestBounce(const LocalSpellDefinition& fresh,int64_
     int64_t diff=(freshAmount<0?-freshAmount:freshAmount)-(existingAmount<0?-existingAmount:existingAmount);
     if(!diff)diff=int64_t(freshEffects)-int64_t(existingEffects);
     return diff<0;
+}
+/// 3.46 SpellInfo::GetAuraRankForLevel (SpellInfo.cpp) for a character's
+/// aura on another character: this rank or the nearest earlier one whose
+/// SpellLevel is at most the target's level + 10, nullptr when none is (the
+/// target Spell::AddUnitTarget drops). A rank whose Effect columns differ from
+/// the cast rank's gives way to the cast rank (Spell::DoSpellHitOnUnit); an
+/// earlier rank this content does not carry or support ends the walk at the
+/// last one it does.
+inline const LocalSpellDefinition* localAuraRankForLevel(const LocalWorldContent& c,const LocalSpellDefinition& d,uint8_t level) {
+    const LocalSpellDefinition* rank=&d;
+    while(rank) {
+        if(unsigned(level)+10>=rank->spellLevel)return rank->sourceEffect==d.sourceEffect?rank:&d;
+        const auto prev=localSpellRankPrev(rank->id);
+        const auto* earlier=prev?c.spell(prev):nullptr;
+        if(!earlier||!earlier->unsupportedReason.empty())return nullptr;
+        rank=earlier;
+    }
+    return nullptr;
 }
 /// The effect count Unit::IsHighestExclusiveAuraEffect's tie-break reads: the
 /// populated effect slots of the definition (its effect mask).

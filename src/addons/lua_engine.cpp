@@ -2,6 +2,7 @@
 #include "platform/ps4/ps4_platform.hpp"
 #endif
 #include "addons/lua_engine.hpp"
+#include "addons/lua_all_events.hpp"
 #include "ui/link_hit.hpp"
 #include "ui/text_markup.hpp"
 #include "ui/plural_escape.hpp"
@@ -31,6 +32,8 @@
 #include <imgui.h>
 #include <fstream>
 #include "core/app_clock.hpp"
+#include "game/local_realm.hpp" // 4.1071 the tabard designer
+#include "game/local_social.hpp"
 #include "core/config_paths.hpp"
 #include <filesystem>
 
@@ -196,8 +199,24 @@ static int lua_Frame_RegisterEvent(lua_State* L) {
 /// a single UnregisterEvent takes, so the global dispatch list is cleaned the
 /// way it already knows how rather than by a second copy of that logic.
 static int lua_Frame_UnregisterEvent(lua_State* L);
+// RegisterAllEvents (EventTraceFrame, Blizzard_DebugTools): addons/lua_all_events.hpp.
+static int lua_Frame_RegisterAllEvents(lua_State* L) {
+    luaL_checktype(L, 1, LUA_TTABLE);
+    wowee::addons::luaRegisterAllEvents(L, 1);
+    return 0;
+}
+
+// debugprofilestart() / debugprofilestop(): milliseconds on the steady clock.
+static wowee::addons::DebugProfiler gDebugProfiler;
+static double debugNowMs() {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+static int lua_debugprofilestart(lua_State* L) { (void)L; gDebugProfiler.start(debugNowMs()); return 0; }
+static int lua_debugprofilestop(lua_State* L) { lua_pushnumber(L, gDebugProfiler.stop(debugNowMs())); return 1; }
+
 static int lua_Frame_UnregisterAllEvents(lua_State* L) {
     luaL_checktype(L, 1, LUA_TTABLE);
+    wowee::addons::luaUnregisterAllEvents(L, 1);   // 4.1895 off the all-events list too
     lua_getfield(L, 1, "__events");
     if (!lua_istable(L, -1)) { lua_pop(L, 1); return 0; }
     // Collected first: unregistering rewrites this table, and a traversal that
@@ -371,8 +390,8 @@ wowee::ui::Widget* widgetOf(lua_State* L, int index) {
 ///
 /// Named rather than written out at each site because there are twenty of them
 /// and the twenty-first is the one that will be forgotten.
-void markTreeDirty(lua_State* L) {
-    if (auto* tree = wowee::addons::getWidgetTree(L)) tree->markLayoutDirty();
+void markTreeDirty(lua_State* L, int line = WOWEE_DIRTY_SITE_LINE) {
+    if (auto* tree = wowee::addons::getWidgetTree(L)) tree->markLayoutDirty(nullptr, __FILE__, line);
 }
 
 /// The same widget, with its rect resolved first.
@@ -3062,8 +3081,10 @@ int lua_Tooltip_SetGuildBankItem(lua_State* L) {
 
 int lua_Tooltip_ClearLines(lua_State* L) {
     if (auto* w = widgetOf(L, 1)) {
-        w->tooltipLines.clear();
-        markTreeDirty(L);
+        if (!w->tooltipLines.empty()) {
+            w->tooltipLines.clear();
+            markTreeDirty(L);
+        }
     }
     // GameTooltip declares OnTooltipCleared and nothing fired it. What it runs
     // is GameTooltip_ClearMoney, so a tooltip that had shown a price kept its
@@ -3162,6 +3183,72 @@ int lua_Minimap_GetZoomLevels(lua_State* L) {
 /// centre, and turning them into a world position needs the map's view radius
 /// and the camera bearing - neither of which Lua can reach. So the request is
 /// parked on the widget and the frame loop, which has both, converts it.
+// TabardModel (TabardFrame.xml): the design the tabard designer edits - emblem style, emblem colour, border
+// style, border colour, background colour (CycleVariation's ids 1-5) - its texture names under
+// Textures\GuildEmblems (the halves TU upper, TL lower) and the save (MSG_SAVE_GUILD_EMBLEM).
+namespace {
+std::string tabardTexture(const std::array<uint8_t,5>& d, int part, bool upper) {
+    char buf[128];
+    const char* half = upper ? "TU" : "TL";
+    if (part == 0) std::snprintf(buf, sizeof(buf), "Textures\\GuildEmblems\\Background_%02u_%s_U", unsigned(d[4]), half);
+    else if (part == 1) std::snprintf(buf, sizeof(buf), "Textures\\GuildEmblems\\Emblem_%02u_%02u_%s_U", unsigned(d[0]), unsigned(d[1]), half);
+    else std::snprintf(buf, sizeof(buf), "Textures\\GuildEmblems\\Border_%02u_%02u_%s_U", unsigned(d[2]), unsigned(d[3]), half);
+    return buf;
+}
+int tabardSetTexture(lua_State* L, bool upper) {
+    auto* gh = getGameHandler(L);
+    if (!gh || !lua_istable(L, 2)) return 0;
+    const auto path = tabardTexture(gh->tabardDesign(), 1, upper);
+    lua_getfield(L, 2, "SetTexture");
+    if (!lua_isfunction(L, -1)) { lua_pop(L, 1); return 0; }
+    lua_pushvalue(L, 2); lua_pushstring(L, path.c_str());
+    if (lua_pcall(L, 2, 0, 0) != 0) lua_pop(L, 1);
+    return 0;
+}
+int lua_Tabard_GetUpperEmblemTexture(lua_State* L) { return tabardSetTexture(L, true); }
+int lua_Tabard_GetLowerEmblemTexture(lua_State* L) { return tabardSetTexture(L, false); }
+int tabardFileName(lua_State* L, int part, bool upper) {
+    auto* gh = getGameHandler(L);
+    if (!gh) return 0;
+    lua_pushstring(L, tabardTexture(gh->tabardDesign(), part, upper).c_str());
+    return 1;
+}
+int lua_Tabard_GetUpperBackgroundFileName(lua_State* L) { return tabardFileName(L, 0, true); }
+int lua_Tabard_GetLowerBackgroundFileName(lua_State* L) { return tabardFileName(L, 0, false); }
+int lua_Tabard_GetUpperEmblemFileName(lua_State* L) { return tabardFileName(L, 1, true); }
+int lua_Tabard_GetLowerEmblemFileName(lua_State* L) { return tabardFileName(L, 1, false); }
+int lua_Tabard_InitializeTabardColors(lua_State* L) {
+    auto* gh = getGameHandler(L);
+    if (gh) { std::array<uint8_t,5> emblem{}; gh->tabardDesign() = gh->localGuildEmblem(emblem) ? emblem : std::array<uint8_t,5>{}; }
+    return 0;
+}
+// CycleVariation(id, delta): id 1 emblem, 2 emblem colour, 3 border, 4 border colour, 5 background; each wraps.
+int lua_Tabard_CycleVariation(lua_State* L) {
+    auto* gh = getGameHandler(L);
+    if (!gh) return 0;
+    const int id = static_cast<int>(luaL_optnumber(L, 2, 0)), delta = luaL_optnumber(L, 3, 1) < 0 ? -1 : 1;
+    auto& d = gh->tabardDesign();
+    static constexpr int kSlot[6] = {-1, 0, 1, 2, 3, 4};
+    if (id < 1 || id > 5) return 0;
+    const int slot = kSlot[id];
+    const int count = slot == 0 ? 170 : slot == 1 ? 17 : slot == 2 ? 10 : slot == 3 ? (d[2] <= 5 ? 17 : 4) : 51;
+    d[slot] = uint8_t((int(d[slot]) + delta + count) % count);
+    const int borderColors = d[2] <= 5 ? 17 : 4;
+    if (d[3] >= borderColors) d[3] = uint8_t(borderColors - 1);
+    return 0;
+}
+int lua_Tabard_CanSaveTabardNow(lua_State* L) {
+    // an external realm's designer as well (GameHandler::canSaveTabardNow), not only the local realm's.
+    auto* gh = getGameHandler(L);
+    lua_pushboolean(L, gh && gh->canSaveTabardNow());
+    return 1;
+}
+int lua_Tabard_Save(lua_State* L) {
+    if (auto* gh = getGameHandler(L)) gh->saveTabardDesign();
+    return 0;
+}
+} // namespace
+
 int lua_Minimap_PingLocation(lua_State* L) {
     if (auto* w = widgetOf(L, 1)) {
         w->pingX = static_cast<float>(luaL_optnumber(L, 2, 0));
@@ -3464,11 +3551,10 @@ int lua_Region_SetAlpha(lua_State* L) {
     if (auto* w = widgetOf(L, 1)) {
         const float a = static_cast<float>(luaL_optnumber(L, 2, 1.0));
         if (a != w->alpha) {
+            // Draw reads alpha live. Only crossing the draw threshold
+            // changes membership, even for an animation running every frame.
+            if ((w->alpha <= .001f) != (a <= .001f)) markTreeDirty(L);
             w->alpha = a;
-            // Alpha decides membership of the draw order, which the solve
-            // gathers - so a frame faded to nothing and back is a layout
-            // change here even though nothing moved.
-            markTreeDirty(L);
         }
     }
     return 0;
@@ -3777,8 +3863,11 @@ int lua_FontString_SetFont(lua_State* L) {
         // A label with no width of its own is as wide as its own text in its
         // own face at its own size, and all three of those are settled before
         // the solve by a pass the layout gate skips with it.
-        markTreeDirty(L);
-        if (lua_isstring(L, 2)) w->fontFace = lua_tostring(L, 2);
+        const char* face = lua_isstring(L, 2) ? lua_tostring(L, 2) : nullptr;
+        const double h = luaL_optnumber(L, 3, 0.0);
+        if ((face && w->fontFace != face) || (h > 0 && w->fontHeight != float(h)))
+            markTreeDirty(L);
+        if (face) w->fontFace = face;
         // The flags argument, where "OUTLINE" and "THICKOUTLINE" arrive.
         if (const char* flags = lua_isstring(L, 4) ? lua_tostring(L, 4) : nullptr) {
             const std::string f(flags);
@@ -3788,7 +3877,6 @@ int lua_FontString_SetFont(lua_State* L) {
         }
         // (path, height, flags). Only the height is honoured for now; the path
         // needs a font atlas rebuild, which cannot happen mid-frame.
-        const double h = luaL_optnumber(L, 3, 0.0);
         if (h > 0.0) w->fontHeight = static_cast<float>(h);
     }
     return 0;
@@ -3861,15 +3949,21 @@ static void applyFontObject(lua_State* L, int fontIndex, wowee::ui::Widget* w) {
     if (lua_istable(L, -1)) {
         // Same reason as SetFont: a font object carries the face and the size
         // a label is measured in.
-        markTreeDirty(L);
         lua_getfield(L, -1, "height");
-        if (lua_isnumber(L, -1)) w->fontHeight = static_cast<float>(lua_tonumber(L, -1));
+        if (lua_isnumber(L, -1)) {
+            const float height = static_cast<float>(lua_tonumber(L, -1));
+            if (height != w->fontHeight) markTreeDirty(L);
+            w->fontHeight = height;
+        }
         lua_pop(L, 1);
         // Which typeface, not only how big. FrameXML sets its headings in
         // MORPHEUS and its damage numbers in SKURRI, and a font object is
         // where it says so.
         lua_getfield(L, -1, "font");
-        if (lua_isstring(L, -1)) w->fontFace = lua_tostring(L, -1);
+        if (lua_isstring(L, -1) && w->fontFace != lua_tostring(L, -1)) {
+            w->fontFace = lua_tostring(L, -1);
+            markTreeDirty(L);
+        }
         lua_pop(L, 1);
         lua_getfield(L, -1, "outline");
         if (lua_isstring(L, -1)) w->fontOutline = lua_tostring(L, -1);
@@ -4003,6 +4097,16 @@ int lua_Region_GetVertexColor(lua_State* L) {
     const auto* w = widgetOf(L, 1);
     for (int i = 0; i < 4; ++i) lua_pushnumber(L, w ? w->color[i] : 1.0);
     return 4;
+}
+
+int lua_Frame_GetNormalFontObject(lua_State* L) {
+    lua_getfield(L, 1, "__fontString");
+    const auto* label = lua_istable(L, -1) ? widgetOf(L, lua_gettop(L)) : nullptr;
+    lua_pop(L, 1);
+    if (!label) return lua_FontString_GetFontObject(L);
+    if (label->fontObjectName.empty()) lua_pushnil(L);
+    else lua_getglobal(L, label->fontObjectName.c_str());
+    return 1;
 }
 
 /// Button:SetNormalFontObject(font) - the font its label is drawn in.
@@ -4304,11 +4408,12 @@ int lua_Frame_SetHitRectInsets(lua_State* L) {
         // The hit rect is derived during the solve, so a frame told to stop
         // answering clicks over part of itself keeps answering them until the
         // next pass.
-        markTreeDirty(L);
+        const auto old = std::array{w->hitInsetLeft, w->hitInsetRight, w->hitInsetTop, w->hitInsetBottom};
         w->hitInsetLeft   = static_cast<float>(luaL_optnumber(L, 2, 0.0));
         w->hitInsetRight  = static_cast<float>(luaL_optnumber(L, 3, 0.0));
         w->hitInsetTop    = static_cast<float>(luaL_optnumber(L, 4, 0.0));
         w->hitInsetBottom = static_cast<float>(luaL_optnumber(L, 5, 0.0));
+        if (old != std::array{w->hitInsetLeft, w->hitInsetRight, w->hitInsetTop, w->hitInsetBottom}) markTreeDirty(L);
     }
     return 0;
 }
@@ -5713,6 +5818,12 @@ void LuaEngine::shutdown(bool reportErrors) {
         // client's own windows can ask what FrameXML is carrying, and calling
         // through it after the close would be reading a freed state.
         ui::frameXmlResetSession();
+        // A client key held for an override's press is let go with the UI
+        // that bound it, or the character would walk on through a reload.
+        for (const auto& [key, held] : pressedBindings_)
+            if (!held.second) runBindingCommand(L_, held.first, false, false);
+        pressedBindings_.clear();
+        resetOverrideBindings();
         lua_close(L_);
         L_ = nullptr;
         LOG_INFO("[LUA_MEMORY] peakKiB=", luaMemory_.peak / 1024,
@@ -5827,6 +5938,7 @@ void LuaEngine::registerCoreAPI() {
     registerActionLuaAPI(L_);
     registerLfgLuaAPI(L_);
     registerSocketLuaAPI(L_);
+    registerUiCompletionLuaAPI(L_);  // 4.1618 last: binds only free globals
 
     // WoW aliases
     lua_getglobal(L_, "string");
@@ -5960,6 +6072,7 @@ void LuaEngine::registerCoreAPI() {
         {"IsEventRegistered", lua_Frame_IsEventRegistered},
         {"UnregisterEvent", lua_Frame_UnregisterEvent},
         {"UnregisterAllEvents", lua_Frame_UnregisterAllEvents},
+        {"RegisterAllEvents", lua_Frame_RegisterAllEvents},
         {"SetScript",       lua_Frame_SetScript},
         {"GetScript",       lua_Frame_GetScript},
         {"GetName",         lua_Frame_GetName},
@@ -6108,6 +6221,17 @@ void LuaEngine::registerCoreAPI() {
         {"GetZoom",         lua_Minimap_GetZoom},
         {"GetZoomLevels",   lua_Minimap_GetZoomLevels},
         {"PingLocation",    lua_Minimap_PingLocation},
+        // TabardModel
+        {"GetUpperEmblemTexture", lua_Tabard_GetUpperEmblemTexture},
+        {"GetLowerEmblemTexture", lua_Tabard_GetLowerEmblemTexture},
+        {"GetUpperBackgroundFileName", lua_Tabard_GetUpperBackgroundFileName},
+        {"GetLowerBackgroundFileName", lua_Tabard_GetLowerBackgroundFileName},
+        {"GetUpperEmblemFileName", lua_Tabard_GetUpperEmblemFileName},
+        {"GetLowerEmblemFileName", lua_Tabard_GetLowerEmblemFileName},
+        {"InitializeTabardColors", lua_Tabard_InitializeTabardColors},
+        {"CycleVariation", lua_Tabard_CycleVariation},
+        {"CanSaveTabardNow", lua_Tabard_CanSaveTabardNow},
+        {"Save", lua_Tabard_Save},
         {"GetCenter",       lua_Region_GetCenter},
         {"SetAlpha",        lua_Region_SetAlpha},
         {"GetAlpha",        lua_Region_GetAlpha},
@@ -6117,6 +6241,7 @@ void LuaEngine::registerCoreAPI() {
         {"GetMotionScriptsWhileDisabled", lua_Frame_GetMotionScriptsWhileDisabled},
         {"IsMouseEnabled",  lua_Frame_IsMouseEnabled},
         {"SetNormalFontObject",   lua_Frame_SetNormalFontObject},
+        {"GetNormalFontObject",   lua_Frame_GetNormalFontObject},
         {"SetTextColor",          lua_FontString_SetTextColor},
         // And reading it back. The setter has been on this table since it was
         // written and the getter never was, so a frame could be coloured and
@@ -6951,7 +7076,7 @@ void LuaEngine::registerCoreAPI() {
         // "cannot describe it yet", and a name in it that works reads as a gap
         // that is not there, in the one place someone would check.
         "SetSocketGem=1,SetSocketedItem=1,SetExistingSocketGem=1,\n"
-        "SetScrollOffset=1,RegisterAllEvents=1,\n"
+        "SetScrollOffset=1,\n"
         "SetStatusBarTexture=1,SetTexCoord=1,SetText=1,\n"
         "SetTexture=1,SetToplevel=1,\n"
         "SetUIPanel=1,SetUnit=1,\n"
@@ -7117,6 +7242,10 @@ void LuaEngine::registerCoreAPI() {
     lua_setglobal(L_, "GetScreenHeight");
     lua_pushcfunction(L_, lua_GetFramerate);
     lua_setglobal(L_, "GetFramerate");
+    lua_pushcfunction(L_, lua_debugprofilestart);   // 4.1895
+    lua_setglobal(L_, "debugprofilestart");
+    lua_pushcfunction(L_, lua_debugprofilestop);
+    lua_setglobal(L_, "debugprofilestop");
 
     // Frame event dispatch table
     lua_newtable(L_);
@@ -7684,6 +7813,11 @@ void LuaEngine::registerCoreAPI() {
         "        self:_WoweeAppendEquippedEnchants(slot)\n"
         "    end\n"
         "    self:Show()\n"
+        // and, as the client's SetHyperlinkCompareItem does, SHOW_COMPARE_TOOLTIP(slot, index)
+        // (lua_action_api.cpp's __WoweeShowCompareTooltip): the worn item's paperdoll button (PaperDollFrame.lua:1208,
+        // registered only while the character frame is shown) answers by filling this shopping tooltip from its own
+        // slot - arg1 the inventory slot, arg2 which shopping tooltip.
+        "    __WoweeShowCompareTooltip(slot, index or 1)\n"
         "    return true\n"
         "end\n"
         "function __WoweeFrameMT:GetItem()\n"
@@ -8109,6 +8243,25 @@ void LuaEngine::registerCoreAPI() {
         "        -- Required level\n"
         "        if data.requiredLevel and data.requiredLevel > 1 then\n"
         "            self:AddLine('Requires Level '..data.requiredLevel, 1, 1, 1)\n"
+        "        end\n"
+        // the item set block, where the 3.3.5a tooltip puts it: a blank line, the set's name with the worn
+        // count (gold), each piece (worn ones light yellow, the rest grey), a blank line, then the bonuses - "Set: ..."
+        // green once reached, "(n) Set: ..." grey before.
+        "        local set = data.itemSetId and _WoweeItemSetInfo and _WoweeItemSetInfo(itemId)\n"
+        "        if set then\n"
+        "            self:AddLine(' ')\n"
+        "            self:AddLine(format('%s (%d/%d)', set.name, set.equipped, set.total), 1, 0.82, 0)\n"
+        "            for _, piece in ipairs(set.pieces) do\n"
+        "                if piece.name ~= '' then\n"
+        "                    if piece.equipped then self:AddLine('  '..piece.name, 1, 1, 0.6)\n"
+        "                    else self:AddLine('  '..piece.name, 0.5, 0.5, 0.5) end\n"
+        "                end\n"
+        "            end\n"
+        "            if #set.bonuses > 0 then self:AddLine(' ') end\n"
+        "            for _, b in ipairs(set.bonuses) do\n"
+        "                if b.active then self:AddLine('Set: '..b.text, 0, 1, 0, true)\n"
+        "                else self:AddLine('('..b.threshold..') Set: '..b.text, 0.5, 0.5, 0.5, true) end\n"
+        "            end\n"
         "        end\n"
         "        -- Flavor text\n"
         "        if data.description then self:AddLine('\"'..data.description..'\"', 1, 0.82, 0) end\n"
@@ -9046,6 +9199,28 @@ void LuaEngine::fireEvent(const std::string& eventName,
         lua_pop(L_, 1); // pop event frame list
     }
     lua_pop(L_, 1); // pop __WoweeFrameEvents
+
+    // frames that called RegisterAllEvents (EventTraceFrame) hear every event.
+    wowee::addons::luaDispatchAllEvents(L_, eventName, args, pushEventArg, [this](const std::string& err) {
+        LOG_ERROR("LuaEngine: all-events OnEvent error: ", err);
+        noteLuaError(err);
+        if (luaErrorCallback_) luaErrorCallback_(err);
+    });
+
+    // the events the 3.3.5a client raises together with these, for the stance bar (BonusActionBarFrame.lua:
+    // UPDATE_SHAPESHIFT_COOLDOWN / _USABLE) and the secure state driver's [stealth] (SecureStateDriver.lua:
+    // UPDATE_STEALTH, on a change of IsStealthed), and the gossip confirmation's GOSSIP_CONFIRM_CANCEL. Raised here so every source of the first event carries the second.
+    if (eventName == "SPELL_UPDATE_COOLDOWN") fireEvent("UPDATE_SHAPESHIFT_COOLDOWN", {});
+    else if (eventName == "ACTIONBAR_UPDATE_USABLE") fireEvent("UPDATE_SHAPESHIFT_USABLE", {});
+    else if (eventName == "GOSSIP_CLOSED") fireEvent("GOSSIP_CONFIRM_CANCEL", {});   // UIParent: the GOSSIP_CONFIRM popup goes with it
+    else if (eventName == "UNIT_AURA" && !args.empty() && args[0] == "player") {
+        lua_getglobal(L_, "IsStealthed");
+        if (lua_isfunction(L_, -1) && lua_pcall(L_, 0, 1, 0) == 0) {
+            const bool stealthed = lua_toboolean(L_, -1) != 0;
+            lua_pop(L_, 1);
+            if (stealthed != playerStealthed_) { playerStealthed_ = stealthed; fireEvent("UPDATE_STEALTH", {}); }
+        } else lua_pop(L_, 1);
+    }
 }
 
 namespace {
@@ -9243,11 +9418,10 @@ void LuaEngine::installMissingApiFallback() {
     // whole file is lost. That is exactly what took minimap.xml down the moment
     // the minimap started being built at all.
     //
-    // Thirty-seven of these are called across FrameXML with nothing behind
-    // them. Zero is the honest answer for a feature this client does not model
-    // - no titles, no companions, no arena teams - and where it does model one,
-    // a real implementation replaces the stub by simply existing: the loop
-    // below skips any name already defined.
+    // These are optional queries called across FrameXML without state behind
+    // them. Zero is honest only for a feature the current realm does not model;
+    // implemented local features bind their real getter before this fallback,
+    // and the loop below skips any name already defined.
     //
     // Recorded under a "count:" prefix so they stay in the missing-API report.
     // Defining them would otherwise hide them from it, which is the one thing
@@ -9804,7 +9978,20 @@ static std::string wowKeyName(int sym) {
         case 0x4000004F: return "RIGHT";
         case 0x40000052: return "UP";
         case 0x40000051: return "DOWN";
+        // The keypad, as Bindings.xml spells it. NUMPADMULTIPLY is the key a
+        // pad mapper sends for the controller's centre button (ConsolePort's
+        // CP_X_CENTER), so it has to reach the binding layer by that name.
+        case 0x40000053: return "NUMLOCK";
+        case 0x40000054: return "NUMPADDIVIDE";
+        case 0x40000055: return "NUMPADMULTIPLY";
+        case 0x40000056: return "NUMPADMINUS";
+        case 0x40000057: return "NUMPADPLUS";
+        case 0x40000062: return "NUMPAD0";
+        case 0x40000063: return "NUMPADDECIMAL";
         default: break;
+    }
+    if (sym >= 0x40000059 && sym <= 0x40000061) {
+        return "NUMPAD" + std::to_string(sym - 0x40000059 + 1);
     }
     // F1..F12 are contiguous in SDL's scancode-derived range.
     if (sym >= 0x4000003A && sym <= 0x40000045) {
@@ -9832,7 +10019,8 @@ std::string LuaEngine::bindingCommandFor(int sdlKeycode, bool shift, bool ctrl,
     lua_getglobal(L_, "GetBindingAction");
     if (!lua_isfunction(L_, -1)) { lua_pop(L_, 1); return ""; }
     lua_pushstring(L_, key.c_str());
-    if (lua_pcall(L_, 1, 1, 0) != 0) {
+    lua_pushboolean(L_, 1);   // overrides first, as a keypress sees them
+    if (lua_pcall(L_, 2, 1, 0) != 0) {
         LOG_WARNING("GetBindingAction(", key, ") failed: ",
                     luaL_optstring(L_, -1, "?"));
         lua_pop(L_, 1);
@@ -9847,25 +10035,36 @@ std::string LuaEngine::bindingCommandFor(int sdlKeycode, bool shift, bool ctrl,
 bool LuaEngine::dispatchBindingKey(int sdlKeycode, bool shift, bool ctrl,
                                    bool alt, bool down) {
     if (!L_) return false;
-    const std::string command = bindingCommandFor(sdlKeycode, shift, ctrl, alt);
-    if (command.empty()) return false;
-    // Left alone if the client performs it. Not "already handled, so skip the
-    // work" - running it as well would undo it.
-    if (clientActsOnBinding(command)) return false;
+    const std::string key = wowKeyName(sdlKeycode);
+    if (key.empty()) return false;
+    return dispatchBindingKeyName(key, shift, ctrl, alt, down);
+}
 
-    lua_getglobal(L_, "__WoweeBindingScripts");
-    if (!lua_istable(L_, -1)) { lua_pop(L_, 1); return false; }
-    lua_getfield(L_, -1, command.c_str());
-    if (!lua_isfunction(L_, -1)) { lua_pop(L_, 2); return false; }
-    lua_pushstring(L_, down ? "down" : "up");
-    if (lua_pcall(L_, 1, 0, 0) != 0) {
-        LOG_WARNING("Binding ", command, " failed: ",
-                    luaL_optstring(L_, -1, "?"));
-        lua_pop(L_, 1);
-        lua_pop(L_, 1);
-        return false;
+bool LuaEngine::dispatchBindingKeyName(const std::string& wowKey, bool shift, bool ctrl,
+                                       bool alt, bool down) {
+    if (!L_ || wowKey.empty()) return false;
+    if (!down) {
+        // The release belongs to whatever the press ran, even if a modifier
+        // let go in between (SHIFT-F11 down, F11 up is one press of SHIFT-F11).
+        const auto it = pressedBindings_.find(wowKey);
+        if (it == pressedBindings_.end()) return false;
+        const auto [command, clientKey] = it->second;
+        pressedBindings_.erase(it);
+        return runBindingCommand(L_, command, false, clientKey);
     }
-    lua_pop(L_, 1);
+    std::string key = wowKey;
+    if (shift) key = "SHIFT-" + key;
+    if (ctrl)  key = "CTRL-"  + key;
+    if (alt)   key = "ALT-"   + key;
+    bool viaOverride = false;
+    const std::string command = bindingCommandForKey(L_, key, true, &viaOverride);
+    if (command.empty()) return false;
+    // Through the key's own saved binding a command the client performs is
+    // left to the client (running it as well would undo it); through an
+    // override it is the client's key that is pressed - see runBindingCommand.
+    const bool clientKey = !viaOverride;
+    if (!runBindingCommand(L_, command, true, clientKey)) return false;
+    pressedBindings_[wowKey] = {command, clientKey};
     return true;
 }
 
@@ -10349,9 +10548,13 @@ void LuaEngine::updateVisibility() {
     // Taken and cleared before anything runs, the same way the text-change
     // queue is: a handler here is free to call Show, and that toggle belongs to
     // the next pass rather than to an extension of this one.
-    std::vector<uint32_t> toggled;
+    // swapped with persistent work buffers, so neither list regrows
+    // from zero every frame (thousands of visible widgets under FrameXML).
+    std::vector<uint32_t>& toggled = visToggledWork_;
+    toggled.clear();
     toggled.swap(visToggled_);
-    std::vector<uint32_t> wasReported;
+    std::vector<uint32_t>& wasReported = visReportedWork_;
+    wasReported.clear();
     wasReported.swap(visReported_);
     // Rebuilt from the walk rather than edited. Every widget that ends this
     // pass with reportedVisible set was assigned it from `visible`, and a
@@ -11370,6 +11573,7 @@ void LuaEngine::dispatchOnUpdate(float elapsed) {
     // Asked for by the check, and answered here because only this side can ask
     // the interface anything.
     if (ui::frameXmlTakeProbeRequest()) runInterfaceProbe();
+    if (L_) flushOverrideBindingEvents(L_);
 
     expireMessages(elapsed);
 
@@ -11775,7 +11979,8 @@ int luaTracebackHandler(lua_State* L) {
 
 /// Loads and runs a chunk with the traceback handler in place. Returns the
 /// same non-zero-on-error convention as luaL_dostring.
-int runChunk(lua_State* L, const char* chunk, size_t len, const char* name) {
+int runChunk(lua_State* L, const char* chunk, size_t len, const char* name,
+             const std::string& addonName = {}, int nresults = 0) {
     const int base = lua_gettop(L);
     lua_pushcfunction(L, luaTracebackHandler);
     if (luaL_loadbuffer(L, chunk, len, name) != 0) {
@@ -11784,7 +11989,29 @@ int runChunk(lua_State* L, const char* chunk, size_t len, const char* name) {
         lua_remove(L, base + 1);
         return 1;
     }
-    const int rc = lua_pcall(L, 0, 0, base + 1);
+    int nargs = 0;
+    if (!addonName.empty()) {
+        // An addon's files share one private table, kept in the registry so
+        // nothing in _G can reach or replace it.
+        lua_pushstring(L, addonName.c_str());
+        lua_getfield(L, LUA_REGISTRYINDEX, "wowee_addon_private");
+        if (!lua_istable(L, -1)) {
+            lua_pop(L, 1);
+            lua_newtable(L);
+            lua_pushvalue(L, -1);
+            lua_setfield(L, LUA_REGISTRYINDEX, "wowee_addon_private");
+        }
+        lua_getfield(L, -1, addonName.c_str());
+        if (!lua_istable(L, -1)) {
+            lua_pop(L, 1);
+            lua_newtable(L);
+            lua_pushvalue(L, -1);
+            lua_setfield(L, -3, addonName.c_str());
+        }
+        lua_remove(L, -2);
+        nargs = 2;
+    }
+    const int rc = lua_pcall(L, nargs, nresults, base + 1);
     lua_remove(L, base + 1);
     return rc;
 }
@@ -11922,7 +12149,8 @@ bool LuaEngine::evaluateBoolean(const std::string& expression) {
     const std::string chunk = "return (" + expression + ")";
     const int base = lua_gettop(L_);
     BudgetGuard guard(L_, chunkTimeoutMs_);
-    if (runChunk(L_, chunk.c_str(), chunk.size(), chunk.c_str()) != 0) {
+    // One result kept: with none the answer was discarded and the slot below read.
+    if (runChunk(L_, chunk.c_str(), chunk.size(), chunk.c_str(), {}, 1) != 0) {
         const char* err = lua_tostring(L_, -1);
         LOG_WARNING("LuaEngine: ", expression, " - ", err ? err : "(unknown)");
         // Recorded, not only logged. This answers questions the client asks
@@ -11945,11 +12173,12 @@ bool LuaEngine::executeString(const std::string& code) {
     return executeSource(code, code);
 }
 
-bool LuaEngine::executeSource(const std::string& code, const std::string& sourceName) {
+bool LuaEngine::executeSource(const std::string& code, const std::string& sourceName,
+                              const std::string& addonName) {
     if (!L_) return false;
 
     BudgetGuard guard(L_, chunkTimeoutMs_);
-    int err = runChunk(L_, code.c_str(), code.size(), sourceName.c_str());
+    int err = runChunk(L_, code.c_str(), code.size(), sourceName.c_str(), addonName);
     if (err != 0) {
         const char* errMsg = lua_tostring(L_, -1);
         std::string msg = errMsg ? errMsg : "(unknown error)";

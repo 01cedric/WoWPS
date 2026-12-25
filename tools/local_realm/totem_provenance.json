@@ -1,0 +1,16 @@
+{
+  "source_commit": "4e80596cdaa21fa31830522f6f2d7ed8750bfffd",
+  "inputs": {
+    "creature_template.sql": "7aa97ecb1db2dbc52e4af7215d41e057c81ed0d5781adb826cebd94cf5acbaa0",
+    "creature_template_spell.sql": "f894ae40d9a956c58510bc80ceb263bb71bb6ab8b6191a776a9e2ae67c39a4e8",
+    "player_totem_model.sql": "a477ff5eb7d33cf92d000c33b99a17901ffadc2d7da7f037f6fe523f9f110de4"
+  },
+  "totem_creatures": 261,
+  "totem_creatures_with_spell1": 15,
+  "totem_models": 20,
+  "outputs": {
+    "local_totem_creatures_generated.inc": "6cee26ef567276f0b8efa1a3ba5032c90c29986fdc9359fa5472a801bba82eba",
+    "local_totem_models_generated.inc": "17054f6a3220f4af7a37d31f9cdb7389a43c55482324b015d8af9e0adcdc5148"
+  },
+  "scope": "Generated metadata, not gameplay/console acceptance"
+}

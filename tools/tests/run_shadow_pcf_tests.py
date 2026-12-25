@@ -4,11 +4,15 @@ from pathlib import Path
 import os, re, subprocess, tempfile
 root=Path(__file__).resolve().parents[2]
 functions=[]
+def function(source,signature):
+    start=source.index(signature)
+    return source[start:source.index('\n}',start)+2]
 for name in ['terrain','m2','character','wmo']:
     source=(root/'assets/shaders'/f'{name}.frag.glsl').read_text()
-    start=source.index('float sampleShadowPCF(')
-    helper=source[start:source.index('\n}',start)+2]
-    assert helper.count('texture(smap,')==4, name
+    # The 2x2 receiver-plane filter: four plane-corrected comparisons (sampleShadowPlane), each at a texel centre
+    # mapped into the shadow atlas (shadowAtlasUV).
+    helper=''.join(function(source,s)+'\n' for s in ('vec2 shadowAtlasUV(','float sampleShadowPlane(','float sampleShadowPCF('))
+    assert helper.count('texture(smap,')==1 and helper.count('sampleShadowPlane(smap,')==4, name
     functions.append(helper)
 assert len(set(functions))==1, 'All four production helpers must be identical'
 # GLSL scalar literals are float; GLM needs explicit float suffixes. This is

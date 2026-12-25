@@ -46,7 +46,9 @@ EVENTS = {0: "updateIc", 1: "updateOoc", 2: "healthPct", 4: "aggro", 5: "kill", 
           19: "questAccept", 20: "questReward"}
 ACTIONS = {1: "talk", 25: "fleeForAssist"}
 MAX_TIMER_MS = 3600000
-TEXT_TYPES = {12: "say", 14: "yell", 16: "emote", 15: "whisper", 41: "bossEmote"}
+TEXT_TYPES = {12: "say", 14: "yell", 16: "emote", 15: "whisper", 41: "bossEmote", 42: "bossWhisper",  # 2.75: RAID_BOSS_WHISPER
+              11: "textEmote"}  # P14 CHAT_MSG_TEXT_EMOTE (CreatureTextMgr sends it at the say range; Khanok 32511)
+MAX_TEXT_BYTES = 1020  # 2.75: kLocalMaxCreatureTextBytes, sent as up to four chat messages
 FLAG_NOT_REPEATABLE, FLAG_DONT_RESET, FLAG_WHILE_CHARMED = 0x1, 0x100, 0x200
 TOKEN = re.compile(r"\$(\w)")
 GENDER = re.compile(r"\$[gG]\s*([^:;]*):([^;]*);")
@@ -67,12 +69,12 @@ def atomic_json(path, value):
 
 
 def _text_blocker(text):
-    if not text or len(text.encode()) > 255 or "\0" in text:
+    # 2.75: an empty line (no text, no broadcast text) is sent empty by
+    # CreatureTextMgr and shows nothing; the client prints a placeholder it does
+    # not expand ($s, $T, a gender token without ';') as written, and so does
+    # localExpandCreatureText; $B is a line break.
+    if text is None or len(text.encode()) > MAX_TEXT_BYTES or "\0" in text:
         return "unsupported text length"
-    rest = GENDER.sub("", text)
-    for token in TOKEN.findall(rest):
-        if token not in "nNrRcC":
-            return "unsupported text placeholder"
     return None
 
 
@@ -102,6 +104,23 @@ def load_pinned_sql_tables():
             with tarfile.open(path) as tar:
                 tar.extract(table + ".sql", directory, filter="data")
             tables[table] = list(sql_rows(Path(directory) / (table + ".sql"), table))
+    # 2.99: the translated C++ boss scripts' SmartAI rows (translate_boss_scripts.py).
+    from translate_boss_scripts import inject, OUTPUT
+    if OUTPUT.exists():
+        digest.update(b"boss_script_translations\0" + hashlib.sha256(OUTPUT.read_bytes()).digest())
+    ports = HERE / "creature_ports.json"
+    if ports.exists():
+        digest.update(b"creature_ports\0" + hashlib.sha256(ports.read_bytes()).digest())
+    # 3.04: CREATURE_FLAG_EXTRA_DONT_OVERRIDE_ENTRY_SAI - a guid script runs
+    # with its entry script (smart_owner_merge.py).
+    import smart_owner_merge
+    with tempfile.TemporaryDirectory() as directory:
+        path = HERE / "world_source_sql.tar.gz"
+        with tarfile.open(path) as tar:
+            tar.extract("creature_template.sql", directory, filter="data")
+        flagged = {r["entry"] for r in sql_rows(Path(directory) / "creature_template.sql", "creature_template")
+                   if r["flags_extra"] & smart_owner_merge.DONT_OVERRIDE_ENTRY_SAI}
+    tables, _ = smart_owner_merge.merge(inject(tables), flagged)
     return tables, digest.hexdigest()
 
 
@@ -121,6 +140,10 @@ def compile_talk_tables(tables, expected_commit, digest, summoned_entries=frozen
     # 2.38: creatures a script summons are reachable talkers as well.
     reachable_entries = set(spawned_entries) | set(summoned_entries) | \
         {row["action_param1"] for row in tables["smart_scripts"] if row["action_type"] == 12 and row["action_param1"]}
+    # 2.78: a creature with its own SmartAI script is a talker whenever it
+    # exists - also one the world table does not spawn (summoned by a quest,
+    # a spell script or an event), whose TALK rows the SmartAI family carries.
+    reachable_entries |= {row["entryorguid"] for row in tables["smart_scripts"] if row["source_type"] == 0 and row["entryorguid"] > 0}
     texts = defaultdict(list)
     for row in tables["creature_text"]:
         texts[(row["creatureid"], row["groupid"])].append(row)
@@ -195,6 +218,10 @@ def compile_talk_tables(tables, expected_commit, digest, summoned_entries=frozen
                     reasons.append(problem)
                     break
                 lines.append({"text": text["text"], "type": TEXT_TYPES[text["type"]], "weight": max(0.0, float(text["probability"]))})
+                if text.get("sound"):  # 4.1084 CreatureTextMgr::SendSound: the line's SoundEntries.dbc id
+                    lines[-1]["sound"] = int(text["sound"])
+                if text.get("emote"):  # 4.1085 CreatureTextMgr::SendEmote: the line's Emotes.dbc id
+                    lines[-1]["emote"] = int(text["emote"])
             if reasons:
                 blocked.append({"owner": owner, "id": row["id"], "event": row["event_type"], "reasons": sorted(set(reasons))})
                 continue
@@ -249,8 +276,18 @@ def compile_text_groups(tables, texts, spawns, spawned_entries):
     text the list names is carried. Lines follow the same text blockers as the
     companion rules."""
     wanted = set()
+    # 4.1247 SMART_ACTION_UPDATE_TEMPLATE (36) of a creature itself: Creature::UpdateEntry makes the new entry
+    # the talker (CreatureTextMgr reads the current entry), so the new entries speak the owner's and the lists' groups.
+    # 4.1682 or of another creature target (Thassarian's stored Talbot becomes Prince Valanar): the target speaks the new
+    # entry's groups, which the owner's and the lists' TALK rows at it name.
+    updated = {}
     for row in tables["smart_scripts"]:
-        if row["action_type"] != 1:
+        if row["action_type"] == 36 and row["target_type"] and row["source_type"] in (0, 9):
+            updated.setdefault((row["source_type"], row["entryorguid"]), set()).add(row["action_param1"])
+    list_targets = {e for (source, _), entries in updated.items() if source == 9 for e in entries}
+    for row in tables["smart_scripts"]:
+        # 2.66: SMART_ACTION_SIMPLE_TALK (84) names groups the same way.
+        if row["action_type"] not in (1, 84):
             continue
         group = row["action_param1"]
         if row["source_type"] == 0:
@@ -260,19 +297,59 @@ def compile_text_groups(tables, texts, spawns, spawned_entries):
                 entry = spawn["id1"] if spawn else None
             else:
                 entry = owner if owner in spawned_entries else None
-            talkers = {entry}
+            talkers = {entry} | updated.get((0, owner), set())
             if row["target_type"] in (9, 11, 19):
                 talkers.add(row["target_param1"])
             elif row["target_type"] == 10:
                 spawn = spawns.get(row["target_param1"])
                 talkers.add(spawn["id1"] if spawn else None)
         elif row["source_type"] == 9:
-            talkers = {entry for (entry, g) in texts if g == group and entry in spawned_entries}
+            talkers = {entry for (entry, g) in texts if g == group and (entry in spawned_entries or entry in list_targets)}
+            # 4.1677 a list row's creature target speaks the group itself (SmartScript TALK: the talker is the target
+            # creature) - also one no world spawn places (summoned by a script or a spell): 9539 in 9520's list,
+            # 28065 in 28061's, 30388 in The North Wind 30474's.
+            if row["target_type"] in (9, 11, 19):
+                talkers.add(row["target_param1"])
+            elif row["target_type"] == 10:
+                spawn = spawns.get(row["target_param1"])
+                talkers.add(spawn["id1"] if spawn else None)
         else:
             continue
         for talker in talkers:
             if talker is not None and (talker, group) in texts:
                 wanted.add((talker, group))
+    # 3.03: the groups the hand-ported C++ creature scripts say
+    # (creature_ports.json, include/game/local_creature_ports.inc).
+    ports = Path(__file__).resolve().parent / "creature_ports.json"
+    if ports.exists():
+        registry = json.loads(ports.read_text())
+        # 3.05: the creatures a ported InstanceScript part summons (the High
+        # Priestess of Thaurissan in Moira's place) are reachable talkers too.
+        reachable = set(spawned_entries)
+        for inst in registry.get("instances", []):
+            reachable.update(inst.get("summons", []))
+        # 4.1083 and the creatures a port summons (the Warden's waves, Skyriss, Millhouse).
+        for port in registry["ports"]:
+            reachable.update(port.get("summons", []))
+            # 4.1206 and a port a character's spell summons (the totem's spirit wolf, Khadgar's Servant).
+            if port.get("playerSummoned"):
+                reachable.add(port["entry"])
+            # 4.1468 and a port the battleground runtime spawns (local_alterac_valley_generated.inc's creatures: the Alterac
+            # Valley generals and captains are no world.json spawn).
+            if port.get("battlegroundSpawned"):
+                reachable.add(port["entry"])
+        for port in registry["ports"]:
+            for group in port.get("talk", []):
+                if (port["entry"], group) in texts and port["entry"] in reachable:
+                    wanted.add((port["entry"], group))
+            # 3.19: the creatures a port speaks through (O'mrogg's heads, the
+            # instance's stored DATA_OMROGG_LEFT/RIGHT_HEAD).
+            for talker in port.get("talkers", []):
+                # 4.1249 or the entry the port itself speaks as after Creature::SetEntry ("asEntry": the Lake Frog's maiden).
+                speaks = talker["entry"] in reachable or (talker.get("asEntry") and port["entry"] in reachable)
+                for group in talker["talk"]:
+                    if (talker["entry"], group) in texts and speaks:
+                        wanted.add((talker["entry"], group))
     installed, blocked = [], []
     for entry, group in sorted(wanted):
         reasons, lines = [], []
@@ -285,6 +362,10 @@ def compile_text_groups(tables, texts, spawns, spawned_entries):
                 reasons.append(problem)
                 break
             lines.append({"text": text["text"], "type": TEXT_TYPES[text["type"]], "weight": max(0.0, float(text["probability"]))})
+            if text.get("sound"):  # 4.1084 CreatureTextMgr::SendSound: the line's SoundEntries.dbc id
+                lines[-1]["sound"] = int(text["sound"])
+            if text.get("emote"):  # 4.1085 CreatureTextMgr::SendEmote: the line's Emotes.dbc id
+                lines[-1]["emote"] = int(text["emote"])
         if not lines:
             reasons.append("empty creature_text group")
         if group > 255:
@@ -303,8 +384,8 @@ def main():
                         help="compile only the captured regional rows instead of the full pinned SQL archives")
     parser.add_argument("--world", type=Path, default=PROJECT / "assets/local_realm/world.json")
     parser.add_argument("--output", type=Path, default=PROJECT / "assets/local_realm/creature_talk.json")
-    parser.add_argument("--report", type=Path, default=PROJECT / "docs/CREATURE_TALK_REPORT.json")
-    parser.add_argument("--summon-report", type=Path, default=PROJECT / "docs/NPC_SPELL_PROFILE_REPORT.json",
+    parser.add_argument("--report", type=Path, default=PROJECT / "tools/tests/fixtures/CREATURE_TALK_REPORT.json")
+    parser.add_argument("--summon-report", type=Path, default=PROJECT / "tools/tests/fixtures/NPC_SPELL_PROFILE_REPORT.json",
                         help="the SmartAI family report whose summonEntries are reachable talkers (2.38)")
     args = parser.parse_args()
     commit = json.loads(args.world.read_text())["provenance"]["commit"]

@@ -224,7 +224,13 @@ static void testLocalInterface() {
       assert(ContainerFrame1BackgroundTop.height==48 and ContainerFrame1BackgroundBottom.height==44)
       assert(#testBag.wowpsBackpackRows==6 and testBag.wowpsBackpackRows[1].height==41 and anchorUpdates==1)
       assert(ContainerFrame1MoneyFrame.point[5]==-298)
-      assert(GetContainerNumSlots(0)==24 and GetContainerNumFreeSlots(0)==23)
+      -- Save89 uses 16 backpack cells. The larger frame above exercises
+      -- legacy layout only. A real equipped bag starts at cell 17.
+      assert(GetContainerNumSlots(0)==16 and GetContainerNumFreeSlots(0)==15)
+      __WoWPSLocal.containers={[1]={slots=8,family=0}}
+      __WoWPSLocal.bags[17]={id=88,count=1}
+      assert(GetContainerItemID(0,17)==nil and GetContainerItemID(1,1)==88)
+      assert(GetContainerNumFreeSlots(1)==7 and GetContainerNumSlots(1)==8)
       assert(GetContainerItemID(0,1)==9 and select(2,GetContainerItemInfo(0,1))==2)
       -- Online mode is delegated, and does not get the local backpack resize.
       __WoWPSLocal=nil;ContainerFrame_GenerateFrame(testBag,16,0);assert(testBag.height==240)

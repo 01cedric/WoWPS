@@ -22,6 +22,8 @@ fixture=r'''
 #include <vector>
 #define WOWEE_PS4
 #define LOG_INFO(...) ((void)0)
+#include "rendering/texture_cache_eviction.hpp"
+using namespace wowee::rendering;
 std::set<int> destroyed;
 struct VkTexture {int id;~VkTexture(){destroyed.insert(id);}};
 struct Context {bool pending=true,open=false;unsigned polls=0,fences=0;
@@ -35,7 +37,7 @@ struct M2Renderer {
  struct Batch {VkTexture* texture=nullptr;};
  struct M2ModelGPU {std::vector<Batch> batches;std::vector<VkTexture*> particleTextures,ribbonTextures;};
  struct Instance {uint32_t modelId;};
- struct TextureCacheEntry {std::unique_ptr<VkTexture> texture;size_t approxBytes=4096;};
+ struct TextureCacheEntry {std::unique_ptr<VkTexture> texture;size_t approxBytes=4096;uint64_t lastUse=0,createdSerial=0;};
  struct Key {VkTexture* texture;bool operator<(const Key& k) const {return std::less<VkTexture*>{}(texture,k.texture);}};
  Context* vkCtx_;std::vector<Instance> instances;
  std::unordered_map<uint32_t,M2ModelGPU> models;
@@ -46,11 +48,16 @@ struct M2Renderer {
  std::unordered_map<VkTexture*,int> texturePropsByPtr_;
  std::map<Key,int> particleGroups_;
  size_t textureCacheBytes_=0;unsigned destroyedModels=0;
+ uint64_t textureCacheCounter_=0,textureUploadedWatermark_=0,textureProtectAbove_=UINT64_MAX;
+ size_t textureCacheBudgetBytes_=SIZE_MAX;
  void destroyModelGPU(M2ModelGPU&){++destroyedModels;}
  VkTexture* texture(int id){auto p=std::make_unique<VkTexture>();p->id=id;auto* raw=p.get();
-  textureCache.emplace(std::to_string(id),TextureCacheEntry{std::move(p),4096});textureCacheBytes_+=4096;
+  ++textureCacheCounter_;textureCache.emplace(std::to_string(id),TextureCacheEntry{std::move(p),4096,textureCacheCounter_,textureCacheCounter_});textureCacheBytes_+=4096;
   texturePropsByPtr_[raw]=1;particleGroups_[{raw}]=1;return raw;}
  void cleanupUnusedModels(const std::unordered_set<uint32_t>& preparing);
+ void collectReferencedTextures(std::unordered_set<VkTexture*>& out) const;
+ std::unordered_map<std::string,TextureCacheEntry>::iterator retireTextureEntry(std::unordered_map<std::string,TextureCacheEntry>::iterator it);
+ bool evictOrphanTexturesFor(size_t needBytes);
 };
 BODY
 int main(){
@@ -78,11 +85,28 @@ int main(){
  assert(!w.destroyedModels && destroyed.empty());
  ctx.signal(0);assert(!w.destroyedModels && destroyed.empty());ctx.signal(1);
  assert(w.destroyedModels==1 && destroyed==std::set<int>({2,7}));
+ // 4.1617 budget-pressure eviction: orphan 8 is older than the watermark set by
+ // the idle cleanup above; orphan 9 was created after it (upload not observed done);
+ // texture 10 belongs to the load in progress (lastUse above the protect floor).
+ {auto* t8=w.texture(8);(void)t8;w.textureUploadedWatermark_=w.textureCacheCounter_;
+  w.texture(9);w.textureProtectAbove_=w.textureCacheCounter_;w.texture(10);
+  w.textureUploadedWatermark_=w.textureCacheCounter_;   // 9 and 10 uploaded too
+  w.textureProtectAbove_=w.textureCacheCounter_-1;       // ...but 10 is the current load's
+  w.textureCacheBudgetBytes_=w.textureCacheBytes_;
+  const size_t before=w.textureCache.size();
+  assert(w.evictOrphanTexturesFor(4096));
+  assert(w.textureCache.size()==before-1 && !w.textureCache.count("8") && w.textureCache.count("9") && w.textureCache.count("10"));
+  w.textureCacheBudgetBytes_=w.textureCacheBytes_;      // full again
+  assert(w.evictOrphanTexturesFor(4096) && !w.textureCache.count("9") && w.textureCache.count("10"));
+  w.textureCacheBudgetBytes_=w.textureCacheBytes_;
+  assert(!w.evictOrphanTexturesFor(4096) && w.textureCache.count("10"));
+  for(const char* k:{"1","3","4","5","6"})assert(w.textureCache.count(k));   // referenced survive
+  ctx.signal(0);ctx.signal(1);assert(destroyed.count(8)&&destroyed.count(9)&&!destroyed.count(10));}
  w.vkCtx_=nullptr;w.cleanupUnusedModels(preparing);
- std::cout<<"PASS actual M2 cleanup: pending/open uploads preserve owners; active/pinned/preparing/particle/ribbon owners retained; retired model and textures await both frame fences\n";
+ std::cout<<"PASS actual M2 cleanup: pending/open uploads preserve owners; active/pinned/preparing/particle/ribbon owners retained; retired model and textures await both frame fences; budget eviction takes only uploaded, unprotected orphans oldest first\n";
 }
 '''.replace('BODY',body)
 with tempfile.TemporaryDirectory(prefix='wowps-m2-retire-') as tmp:
  cpp=Path(tmp)/'test.cpp';exe=Path(tmp)/'test';cpp.write_text(fixture)
- subprocess.run([os.environ.get('CXX','c++'),'-std=c++20','-O2',str(cpp),'-o',str(exe)],check=True)
+ subprocess.run([os.environ.get('CXX','c++'),'-std=c++20','-O2','-I'+str(root/'include'),str(cpp),'-o',str(exe)],check=True)
  subprocess.run([str(exe)],check=True)

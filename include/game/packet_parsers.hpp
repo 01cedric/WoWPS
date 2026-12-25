@@ -59,7 +59,7 @@ public:
     [[nodiscard]] virtual uint8_t movementFlags2Size() const { return 2; }
 
     // Wire-format movement flag that gates transport data in MSG_MOVE_* payloads.
-    // WotLK/TBC: 0x200, Classic/Turtle: 0x02000000.
+    // WotLK/TBC: 0x200, Classic: 0x02000000.
     [[nodiscard]] virtual uint32_t wireOnTransportFlag() const { return 0x00000200; }
 
     // --- Movement ---
@@ -263,7 +263,7 @@ public:
     [[nodiscard]] virtual uint8_t questLogStride() const { return 5; }
 
     /** Number of PLAYER_EXPLORED_ZONES uint32 fields in update-object blocks.
-     *  Classic/Vanilla/Turtle: 64 (bit-packs up to zone ID 2047).
+     *  Classic/Vanilla: 64 (bit-packs up to zone ID 2047).
      *  TBC/WotLK: 128 (covers Outland/Northrend zone IDs up to 4095). */
     [[nodiscard]] virtual uint8_t exploredZonesCount() const { return 128; }
 
@@ -535,26 +535,6 @@ public:
 };
 
 /**
- * Turtle WoW packet parsers.
- *
- * Turtle is Classic-based but not wire-identical to vanilla MaNGOS. It keeps
- * most Classic packet formats, while overriding the movement-bearing paths that
- * have proven to vary in live traffic:
- * - update-object movement blocks use a Turtle-specific hybrid layout
- * - update-object parsing falls back through Classic/TBC/WotLK movement layouts
- * - monster-move parsing falls back through Vanilla, TBC, and guarded WotLK layouts
- *
- * Everything else inherits the Classic parser behavior.
- */
-class TurtlePacketParsers : public ClassicPacketParsers {
-public:
-    [[nodiscard]] uint8_t movementFlags2Size() const override { return 0; }
-    bool parseUpdateObject(network::Packet& packet, UpdateObjectData& data) override;
-    bool parseMovementBlock(network::Packet& packet, UpdateBlock& block) override;
-    bool parseMonsterMove(network::Packet& packet, MonsterMoveData& data) override;
-};
-
-/**
  * The parser set for an expansion id, or null if there is not one.
  *
  * Null rather than a WotLK fallback. This used to end in WotLK's parsers for
@@ -568,7 +548,6 @@ public:
  */
 inline std::unique_ptr<PacketParsers> createPacketParsers(const std::string& expansionId) {
     if (expansionId == "classic") return std::make_unique<ClassicPacketParsers>();
-    if (expansionId == "turtle") return std::make_unique<TurtlePacketParsers>();
     if (expansionId == "tbc") return std::make_unique<TbcPacketParsers>();
     if (expansionId == "wotlk") return std::make_unique<WotlkPacketParsers>();
     return nullptr;

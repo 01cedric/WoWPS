@@ -49,6 +49,13 @@ public:
 
     // --- Public API (delegated from GameHandler) ---
     void castSpell(uint32_t spellId, uint64_t targetGuid = 0);
+    /// 4.1970 the driven vehicle's aim moved while its trajectory spell is being cast: CMSG_UPDATE_MISSILE_TRAJECTORY.
+    void onTrajectoryAimChanged();
+    /// P20 the driven vehicle's trajectory spell launched (SMSG_SPELL_GO): where its missile really meets the ground
+    /// now, sent as CMSG_UPDATE_PROJECTILE_POSITION when it is not the destination the cast named.
+    void checkProjectilePosition(const SpellGoData& go);
+    /// P20 SMSG_SET_PROJECTILE_POSITION: the impact kit of the caster's spell at the corrected hit point.
+    void handleSetProjectilePosition(network::Packet& packet);
 
     /// Spell.dbc EffectImplicitTargetA, or 0 when the spell is unknown. 21 means
     /// the spell has to be aimed at a friendly unit.
@@ -137,6 +144,15 @@ public:
     }
     void clearUnitCastStates() { unitCastStates_.clear(); }
     void removeUnitCastState(uint64_t guid) { unitCastStates_.erase(guid); }
+    // a local creature's cast or channel as the realm reports it (spellId 0: none), kept like
+    // SMSG_SPELL_START / MSG_CHANNEL_START keep another unit's, with the same addon events.
+    // `inferInterrupt`: read an early end as an interrupt (a character's record, which says Interrupted on its own); a
+    // creature's interrupts come explicitly (interruptLocalUnitCast).
+    void syncLocalUnitCast(uint64_t guid, uint32_t spellId, bool channel, float totalSeconds, float remainingSeconds,
+                           bool inferInterrupt = true);
+    // P20 LAN273 Spell::SendInterrupted of a local creature's cast: SMSG_SPELL_FAILURE then SMSG_SPELL_FAILED_OTHER, as
+    // handleSpellFailure / handleSpellFailedOther present them.
+    void interruptLocalUnitCast(uint64_t guid, uint32_t spellId);
 
     // Aura cache mutation (formerly accessed via friend)
     void clearUnitAurasCache() { unitAurasCache_.clear(); }
@@ -184,7 +200,14 @@ public:
         return (it != learnedTalents_[activeTalentSpec_].end()) ? it->second : 0;
     }
     void learnTalent(uint32_t talentId, uint32_t requestedRank);
-    void syncLocalTalents(const std::vector<std::pair<uint32_t,uint8_t>>& talents,uint8_t level);
+    /// 2.89: the local realm's talent groups (active and, with Dual Talent
+    /// Specialization, the other one) and both groups' glyph sockets.
+    void syncLocalTalents(const std::vector<std::pair<uint32_t,uint8_t>>& active,const std::vector<std::pair<uint32_t,uint8_t>>& inactive,
+                          const std::array<uint16_t,6>& activeGlyphs,const std::array<uint16_t,6>& inactiveGlyphs,
+                          uint8_t groupCount,uint8_t activeGroup,uint8_t level);
+    /// How many talent groups the character has bought (SMSG_TALENTS_INFO's
+    /// count, or the local realm's); 0 before either has said.
+    [[nodiscard]] uint8_t getTalentGroupCount() const { return talentGroupCount_; }
     void switchTalentSpec(uint8_t newSpec);
 
     // Talent DBC access
@@ -456,7 +479,15 @@ private:
     uint8_t castCount_ = 0;
     bool casting_ = false;
     bool castIsChannel_ = false;
+    /// 4.1498 Auto Shot / Shoot running (started here, stopped by SMSG_CANCEL_AUTO_REPEAT or a second press).
+    bool autoRepeatActive_ = false;
+public:
+    void autoRepeatStopped() { autoRepeatActive_ = false; }
+private:
     uint32_t currentCastSpellId_ = 0;
+    uint32_t trajectorySpellSent_ = 0;  // 4.1970 the last trajectory cast sent (castFlags 0x02)
+    std::array<float, 3> trajectoryDst_{};  // P20 its destination as last sent (server x, y, z)
+    std::unordered_map<uint64_t, std::pair<uint8_t, uint32_t>> lastSpellGoCast_;  // P20 caster -> castCount, spellId
     float castTimeRemaining_ = 0.0f;
     float castTimeTotal_ = 0.0f;
     bool restorationActive_ = false;
@@ -496,6 +527,7 @@ private:
 
     // Talents (dual-spec support)
     uint8_t activeTalentSpec_ = 0;
+    uint8_t talentGroupCount_ = 0;
     uint8_t unspentTalentPoints_[2] = {0, 0};
     std::unordered_map<uint32_t, uint8_t> learnedTalents_[2];
     std::array<std::array<uint16_t, MAX_GLYPH_SLOTS>, 2> learnedGlyphs_{};

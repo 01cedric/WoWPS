@@ -45,6 +45,7 @@ class Clouds;
 class LensFlare;
 class Weather;
 class Lightning;
+class ChannelBeams;
 class LightingManager;
 class SwimEffects;
 class MountDust;
@@ -142,6 +143,7 @@ public:
     LensFlare* getLensFlare() const { return skySystem ? skySystem->getLensFlare() : nullptr; }
     Weather* getWeather() const { return weather.get(); }
     Lightning* getLightning() const { return lightning.get(); }
+    ChannelBeams* getChannelBeams() const { return channelBeams.get(); } // P19
     CharacterRenderer* getCharacterRenderer() const { return characterRenderer.get(); }
     WMORenderer* getWMORenderer() const { return wmoRenderer.get(); }
     M2Renderer* getM2Renderer() const { return m2Renderer.get(); }
@@ -152,6 +154,9 @@ public:
     SkySystem* getSkySystem() const { return skySystem.get(); }
     const std::string& getCurrentZoneName() const;
     uint32_t getCurrentZoneId() const;
+    /// 2.78: the AreaTable id of the terrain chunk under the character (0 when
+    /// the chunk does not say); the local realm's spell_area phases read it.
+    uint32_t getCurrentAreaId() const;
     /// The area under the player, asked of AreaTable rather than resolved to a
     /// zone first - the world PvP flag is on the subzone. See ZoneManager.
     bool isOnOutdoorPvpObjective() const;
@@ -194,6 +199,8 @@ public:
     // CPU timing stats (milliseconds, last frame).
     double getLastUpdateMs() const { return lastUpdateMs; }
     double getLastRenderMs() const { return lastRenderMs; }
+    /// 4.1504 the last closed frame's recorded-command counts (render_frame_counters.hpp).
+    const RenderFrameCounters& getLastFrameCounters() const { return RenderFrameCounterSink::instance().lastFrame(); }
     double getLastCameraUpdateMs() const { return lastCameraUpdateMs; }
     double getLastTerrainRenderMs() const { return lastTerrainRenderMs; }
     double getLastWMORenderMs() const { return lastWMORenderMs; }
@@ -262,6 +269,7 @@ private:
     std::unique_ptr<LensFlare> lensFlare;
     std::unique_ptr<Weather> weather;
     std::unique_ptr<Lightning> lightning;
+    std::unique_ptr<ChannelBeams> channelBeams; // P19 the channels' beams (UNIT_FIELD_CHANNEL_OBJECT)
     std::unique_ptr<LightingManager> lightingManager;
     std::unique_ptr<SkySystem> skySystem;  // Coordinator for sky rendering
     std::unique_ptr<SwimEffects> swimEffects;
@@ -440,6 +448,8 @@ private:
     uint32_t resolvedWeatherType_ = 0;
     float resolvedWeatherIntensity_ = 0.0f;
     bool playerIndoors_ = false;  // Cached WMO inside state for macro conditionals
+    // the AreaTable area / zone last announced (ZONE_CHANGED, ZONE_CHANGED_NEW_AREA) and its map.
+    uint32_t announcedAreaId_ = 0, announcedZoneId_ = 0, announcedAreaMapId_ = UINT32_MAX;
     bool deferredWorldInitEnabled_ = true;
     bool deferredWorldInitPending_ = false;
     uint8_t deferredWorldInitStage_ = 0;
@@ -495,15 +505,24 @@ private:
 
     // ── Multithreaded secondary command buffer recording ──
     // Indices into secondaryCmds_ arrays
+    // numbered in execute order (frame-wide transparent pass): the WMO and M2 blended passes
+    // record into their own secondaries (from the worker pools of their opaque ones) and execute
+    // after all opaque geometry, before water and the post-world effects.
     static constexpr uint32_t SEC_SKY       = 0;  // sky (main thread)
     static constexpr uint32_t SEC_TERRAIN   = 1;  // terrain (worker 0)
-    static constexpr uint32_t SEC_WMO       = 2;  // WMO (worker 1)
+    static constexpr uint32_t SEC_WMO       = 2;  // WMO opaque, alpha-tested, glass (worker 1)
     static constexpr uint32_t SEC_SELECTION = 3;  // selection circle (main thread)
     static constexpr uint32_t SEC_CHARS     = 4;  // characters (worker 2)
-    static constexpr uint32_t SEC_M2        = 5;  // M2 + particles + glow (worker 3)
-    static constexpr uint32_t SEC_POST      = 6;  // water + weather + effects (worker 4)
-    static constexpr uint32_t SEC_IMGUI     = 7;  // ImGui (main thread, non-FSR only)
-    static constexpr uint32_t NUM_SECONDARIES = 8;
+    static constexpr uint32_t SEC_M2        = 5;  // M2 opaque (worker 3)
+    // the characters' blended batches join the transparent pass (SEC_CHAR_BLEND, worker 2):
+    // environment glass and leaves first, then the characters' hair and blended cloth, then the
+    // M2 effects (glow, smoke, particles, ribbons) on top.
+    static constexpr uint32_t SEC_WMO_BLEND = 6;  // WMO alpha-blended pass (worker 1)
+    static constexpr uint32_t SEC_CHAR_BLEND = 7; // character blended batches (worker 2)
+    static constexpr uint32_t SEC_M2_BLEND  = 8;  // M2 transparent pass, glow, particles, ribbons (worker 3)
+    static constexpr uint32_t SEC_POST      = 9;  // water + weather + effects (worker 4)
+    static constexpr uint32_t SEC_IMGUI     = 10; // ImGui (main thread, non-FSR only)
+    static constexpr uint32_t NUM_SECONDARIES = 11;
     static constexpr uint32_t NUM_WORKERS = 5;
 
     // Per-worker command pools (thread-safe: one pool per thread)
@@ -548,6 +567,8 @@ private:
     // reproduces every blade that is still in range rather than reshuffling.
     glm::vec3 grassWindowCenter_{0.0f};
     bool grassWindowValid_ = false;
+    bool grassUploadPending_ = false;
+    size_t grassUploadedProfileCount_ = 0;
     // The window being generated, a bounded number of lattice cells per
     // frame. Small windows still finish inside one; the ones the distance
     // slider allows take as many frames as they take, and upload when done.
@@ -568,6 +589,8 @@ public:
      * generation time on the main thread, and turning it off has to release
      * what it was holding rather than merely stop drawing. */
     void setGrassEnabled(bool enabled);
+    // Retire map/settings-local CPU state and hide the old GPU population.
+    void resetGrassPopulation();
 private:
     bool grassEnabled_ = false;
     float grassDensityScale_ = 1.0f;

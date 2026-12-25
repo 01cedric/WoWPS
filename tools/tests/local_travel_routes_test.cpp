@@ -1,4 +1,6 @@
 #include "game/local_bots.hpp"
+#include <chrono>
+#include <random>
 #define private public
 #include "game/local_realm.hpp"
 #undef private
@@ -16,7 +18,7 @@ static std::vector<std::vector<uint8_t>> drain(socket_t socket){
     return packets;
 }
 static void deliver(LocalRealm::Impl& guest,const std::vector<uint8_t>& bytes,uint64_t wrongToken=0){
-    Reader r(bytes.data(),bytes.size());assert(r.u32()==WireMagic && r.u8()==Version);const auto type=Message(r.u8());assert(r.u16()==bytes.size());
+    Reader r(bytes.data(),bytes.size());assert(r.u32()==WireMagic && r.u8()==WireByte);const auto type=Message(r.u8());assert(r.u16()==bytes.size());
     const auto seq=r.u32();const auto token=r.u64();guest.handleClient(type,r,guest.host,wrongToken?wrongToken:token,seq);
 }
 
@@ -57,8 +59,10 @@ static void transportCases(){
     std::cout<<"PASS transport transitions: malformed/repeated requests, cast/mount/fall reset, map seam retains attachment, 12 board/leave cycles, vanished route cleanup\n";
     auto inn=rewardNpc();inn.hostile=false;inn.innkeeper=true;inn.x=p.x;inn.y=p.y;inn.z=p.z;game.setRemoteNpcs({inn});
     LocalRealmCommand bind{LocalAction::SetHome};bind.serviceNpcGuid=inn.guid;p.flight.active=true;assert(!call(bind) && !p.hasHome);p.flight={};p.transportEntry=900001;assert(!call(bind) && !p.hasHome);p.transportEntry=0;assert(call(bind) && p.hasHome);
-    p.instanceId=7;p.hasInstanceReturn=true;p.returnMapId=0;p.returnInstanceId=0;p.returnX=12;p.returnY=13;p.returnZ=14;p.dead=true;p.health=0;p.deadTimer=4;assert(call({LocalAction::Respawn}));assert(p.x==12 && p.z==14 && !p.instanceId && result=="Revived at the instance entrance");
-    std::cout<<"PASS inn/revival: binding rejected while flying/aboard, stationary binding succeeds, instance revival returns to entrance with correct status\n";
+    p.instanceId=7;p.hasInstanceReturn=true;p.returnMapId=0;p.returnInstanceId=0;p.returnX=12;p.returnY=13;p.returnZ=14;p.dead=true;p.health=0;p.deadTimer=4;assert(call({LocalAction::Respawn}));
+    // 4.1669 the release follows Player::RepopAtGraveyard now (a ghost at the graveyard, the corpse kept), no longer a revival at the entrance.
+    assert(p.dead && p.ghost && p.corpseValid && result=="Return to your corpse and press Square to reclaim your body");
+    std::cout<<"PASS inn/revival: binding rejected while flying/aboard, stationary binding succeeds, instance release repops a ghost at the graveyard\n";
     char temp[]="/tmp/wowps-transport-0177-XXXXXX";auto* dir=mkdtemp(temp);assert(dir);LocalRealm host,guest;auto& h=*host.impl_;auto& g=*guest.impl_;
     h.state=LocalRealmState::Hosting;g.state=LocalRealmState::Connected;h.realmId=g.realmId=123;h.directory=dir;h.self=rewardPlayer(1);g.self=rewardPlayer(2);
     auto net=boatNetwork();h.gameplay.useContent(rewardContent());g.gameplay.useContent(rewardContent());h.gameplay.useTravelNetwork(net);g.gameplay.useTravelNetwork(net);h.gameplay.setTransportTime(0);g.gameplay.setTransportTime(0);
@@ -115,7 +119,7 @@ int main(int argc,char** argv) {
     // than the 14-per-page/10-page split that fitted an older NPC layout.
     constexpr size_t PerPage=NpcsPerPage,Actors=LocalGameplay::MaxNpcs;
     constexpr uint8_t Pages=uint8_t((Actors+PerPage-1)/PerPage);
-    static_assert(Pages<=MaxNpcPages && PerPage>=2);
+    static_assert(Pages<=MaxNpcPages && PerPage>=1); // 4.1669 LAN107 sends one creature a page
     std::vector<LocalRealmNpc> all;for(uint32_t i=1;i<=Actors;++i)all.push_back(scopedNpc(i,189,7));
     auto page=[&](uint32_t tick,size_t part){const auto begin=part*PerPage,end=std::min(begin+PerPage,all.size());return worldPage(tick,g.self,uint8_t(part),Pages,{all.begin()+begin,all.begin()+end});};
     feed(g,page(60,0));auto duplicate=std::vector<LocalRealmNpc>(all.begin(),all.begin()+PerPage);duplicate[0].health=1;
@@ -168,6 +172,11 @@ int main(int argc,char** argv) {
     h.directory=savedDirectory;assert(hostRealm.command({LocalAction::SetHome}));h.self.x=30;h.self.castingSpellId=1;h.self.mountSpellId=123;
     h.directory+="/missing/host-hearth";assert(!hostRealm.returnHome());assert(h.self.x==30 && h.self.castingSpellId==1 && h.self.mountSpellId==123 && h.self.hearthCooldown==0);
     h.directory=savedDirectory;assert(hostRealm.returnHome());assert(h.self.x==3 && !h.self.castingSpellId && !h.self.mountSpellId);
+    // 4.1665 HandleHearthAndResurrect: only Wintergrasp (zone 4197) sends the character home - no cooldown check, none set.
+    h.self.x=30;assert(!hostRealm.hearthAndResurrect() && h.self.x==30);
+    h.gameplay.setPlayerArea(h.self.guid,4197,4581);{const float cooldown=h.self.hearthCooldown;
+    assert(hostRealm.hearthAndResurrect() && h.self.x==3 && h.self.hearthCooldown==cooldown);}
+    h.gameplay.setPlayerArea(h.self.guid,0,0);
     LocalRealm::Impl loaded;instanceContent(loaded.gameplay,argv[1]);assert(loaded.parseSave(h.directory+"/realm.wprs"));
     assert(loaded.findSaved(1)->player.homeX==3 && loaded.findSaved(1)->player.x==3 && loaded.findSaved(1)->player.hearthCooldown>0);
     assert(loaded.findSaved(2)->player.homeX==3 && loaded.findSaved(2)->player.x==3 && loaded.findSaved(2)->player.hearthCooldown>0);

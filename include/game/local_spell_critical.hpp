@@ -43,7 +43,8 @@ inline uint32_t localSpellCriticalAmount(const LocalSpellDefinition* d,uint32_t 
 // previously (the source audit section 2.3, D6/D7).
 inline bool localMeleeClassSpellRoll(const LocalSpellDefinition& d) {
     return d.clientSpell&&d.sourceDamageClass==2&&!d.comboProfile&&!d.meleeSpecialProfile&&!d.stormstrikeProfile&&
-        !d.passive&&!d.triggeredOnly&&(d.damage||d.periodicDamage||d.snarePercent||d.controlProfile)&&!d.heal&&!d.periodicHeal;
+        !d.passive&&(!d.triggeredOnly||d.itemChanceOnHitChild)/* 4.1895 */&&(d.damage||d.periodicDamage||d.snarePercent||d.controlProfile||d.threatEffect||d.interruptCast||
+        localHasCharacterDebuff(d)||d.triggerDebuffSpell||d.weaponStrike||d.scriptMeleeSpell)&&!d.heal&&!d.periodicHeal; // 3.55 interrupts and hostile auras; 3.56 a triggered debuff; 3.58 a weapon strike; 3.76 a script's melee child
 }
 // Unit::MeleeSpellHitResult :3351 - a FULL block is rolled only for
 // SPELL_ATTR3_COMPLETELY_BLOCKED without the computed CU_DIRECT_DAMAGE. Every

@@ -41,7 +41,9 @@ def generate(sql,extra,dbcdir,out,report):
    lines.append('{'+str(cls)+','+str(level)+',{'+','.join(format(v,'.10g')+'f' if any(c in format(v,'.10g') for c in '.eE') else format(v,'.10g')+'.0f' for v in vals)+'}},')
  emit(out/'local_melee_ratios_generated.inc',lines)
  npcs=list(sql_rows(sql/'creature_template.sql','creature_template'))
- emit(out/'local_melee_npcs_generated.inc',['{'+str(r['entry'])+','+str(r['flags_extra'])+'u,'+str(r['type'])+','+str(r['rank'])+'},' for r in sorted(npcs,key=lambda r:r['entry'])])
+ # 3.13: creature_template.type_flags & CREATURE_TYPE_FLAG_BOSS_MOB (0x4) - Creature::isWorldBoss, whose
+ # getLevelForTarget is the target's level plus CONFIG_WORLD_BOSS_LEVEL_DIFF (3) in every level-based roll.
+ emit(out/'local_melee_npcs_generated.inc',['{'+str(r['entry'])+','+str(r['flags_extra'])+'u,'+str(r['type'])+','+str(r['rank'])+','+('1' if int(r['type_flags'])&0x4 else '0')+'},' for r in sorted(npcs,key=lambda r:r['entry'])])
  paths=[sql/'item_template.sql',sql/'creature_template.sql',extra/'player_class_stats.sql',extra/'player_race_stats.sql']+[dbcdir/(x+'.dbc') for x in ['gtChanceToMeleeCrit','gtChanceToMeleeCritBase','gtCombatRatings','gtOCTClassCombatRatingScalar']]
  report.write_text(json.dumps({'repository':REPOSITORY,'sqlCommit':PINNED_COMMIT,'items':len(items),'classLevelRecords':count,'raceRecords':len(races),'npcMetadataRecords':len(npcs),'ratingRecords':800,'sourceHashes':{p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in paths},'scope':'Source metadata, not gameplay acceptance'},indent=2)+'\n');print('Melee item records:',len(items),'class levels:',count)
 if __name__=='__main__':

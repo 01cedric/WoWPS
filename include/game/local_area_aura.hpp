@@ -28,18 +28,24 @@
 //
 // Scope is deliberately bounded and stated in the source audit:
 // this is the caster-anchored, fixed-radius, indefinite raid-aura shape only.
-// Persistent area auras (effect 27), totems, channels and effect 35 as a class
-// stay rejected and remain P08.
+// Persistent area auras (effect 27), channels and effect 35 as a class stay
+// rejected and remain P08. 3.82 adds the totems' own raid auras
+// (local_totem_import.hpp), whose emitter is the totem, not a player.
 namespace wowee::game {
 
 /// Bounds. An emitter is one active area aura the owner projects; a recipient
 /// holds one derived application per distinct source.
 inline constexpr size_t kLocalMaxAreaAuraEmitters = 4;
-inline constexpr size_t kLocalMaxAreaAuraApplications = 8;
+/// 3.82 sixteen: a shaman's four totems each add one per recipient beside the
+/// paladin auras (LAN120).
+inline constexpr size_t kLocalMaxAreaAuraApplications = 16;
 /// The reviewed shape carries three source effects at most.
 inline constexpr uint8_t kLocalAreaAuraEffectMaskAll = 0x7;
 /// SpellRadius.dbc records above this are not part of the reviewed shape.
 inline constexpr float kLocalAreaAuraMaxRadius = 100.0f;
+/// 3.82 a totem's own raid aura (its creature spell 0, local_totem_import.hpp):
+/// the totem is the emitter and it lives as long as the totem does.
+inline constexpr uint8_t kLocalAreaAuraProfileTotem = 5;
 /// Reconciliation cadence. The reference reconciles on every aura update; this
 /// ruleset recomputes on a fixed interval and on every emitter change.
 inline constexpr uint32_t kLocalAreaAuraReconcileMs = 500;
@@ -110,5 +116,80 @@ inline uint32_t localAreaAuraShieldAmount(const std::vector<LocalAreaAuraApplica
         if (a.effective && (a.effectMask & 1) && a.mapId == mapId && a.instanceId == instanceId)
             best = std::max(best, a.amount);
     return best;
+}
+
+/// 3.50 the effect-zero aura type an admitted emitter's applications carry:
+/// 15 (the damage shield), 22 (armor) or 143 (exclusive resistance); zero for
+/// anything else.
+inline uint8_t localAreaAuraType(const LocalSpellDefinition& d) {
+    return d.areaAuraProfile && (d.areaAuraEffectMask & 1) ? d.areaAuraTypes[0] : 0;
+}
+/// The application's own source is the recipient's position in the world: a
+/// derived row of another map or instance, or on a dead recipient, is nothing.
+inline bool localAreaAuraApplies(const LocalRealmPlayer& p, const LocalAreaAuraApplication& a) {
+    return !p.dead && a.effective && (a.effectMask & 1) && a.mapId == p.mapId && a.instanceId == p.instanceId;
+}
+/// AuraEffect::HandleAuraModResistance on armor (Devotion Aura: aura 22,
+/// EffectMiscValue 1): every effective application adds its amount to the
+/// armor's TOTAL_VALUE.
+inline int64_t localAreaAuraArmor(const LocalRealmPlayer& p, const LocalWorldContent& c) {
+    int64_t total = 0;
+    for (const auto& a : p.areaAuras)
+        if (localAreaAuraApplies(p, a))
+            if (const auto* d = c.spell(a.spellId); d && localAreaAuraType(*d) == 22 && d->areaAuraMiscValues[0] == 1)
+                total += a.amount;
+    return total;
+}
+/// AuraEffect::HandleAuraModResistanceExclusive (aura 143: the paladin
+/// resistance auras, Aspect of the Wild): the highest effective amount on each
+/// magic school of the mask, schools 1..6 at indices 0..5. The caller takes the
+/// highest across every exclusive source (Unit::GetMaxPositiveAuraModifierByMiscMask).
+inline std::array<int64_t, 6> localAreaAuraExclusiveResistances(const LocalRealmPlayer& p, const LocalWorldContent& c) {
+    std::array<int64_t, 6> out{};
+    for (const auto& a : p.areaAuras)
+        if (localAreaAuraApplies(p, a))
+            if (const auto* d = c.spell(a.spellId); d && localAreaAuraType(*d) == 143)
+                for (unsigned school = 1; school < 7; ++school)
+                    if ((d->areaAuraMiscValues[0] >> school) & 1u)
+                        out[school - 1] = std::max<int64_t>(out[school - 1], a.amount);
+    return out;
+}
+/// 4.72 SPELL_AURA_REDUCE_PUSHBACK from an area aura (Concentration Aura, misc
+/// 127): Spell::Delayed / DelayedChannel read GetTotalAuraModifier, the sum of
+/// every effective application's amount.
+inline uint32_t localAreaAuraPushbackReduction(const LocalRealmPlayer& p, const LocalWorldContent& c) {
+    int64_t total = 0;
+    for (const auto& a : p.areaAuras)
+        if (localAreaAuraApplies(p, a))
+            if (const auto* d = c.spell(a.spellId); d && (localAreaAuraType(*d) == 149 || d->auraMasteryPct)) // 4.349 64364
+                total += a.amount;
+    return uint32_t(std::clamp<int64_t>(total, 0, 100));
+}
+// Unit::ModifyAuraState's health states for a known passive of CasterAuraState
+// AURA_STATE_HEALTH_ABOVE_75_PERCENT (23) or AURA_STATE_HEALTHLESS_35_PERCENT (13, 4.320):
+// the passive holds while the state does.
+inline bool localHealthStateReady(const LocalRealmPlayer& p, const LocalSpellDefinition& s) {
+    if (p.dead || !p.health) return false;
+    if (s.casterAuraState == 23) return uint64_t(p.health) * 100 > uint64_t(p.maxHealth) * 75;
+    if (s.casterAuraState == 13) return uint64_t(p.health) * 100 < uint64_t(p.maxHealth) * 35;
+    return true;
+}
+inline bool localHealthStatePassive(const LocalSpellDefinition& s) {
+    return s.passive && (s.casterAuraState == 23 || s.casterAuraState == 13) && s.unsupportedReason.empty();
+}
+inline float localHealthStateDoneMultiplier(const LocalRealmPlayer& p, const LocalWorldContent& c, uint32_t schoolMask) {
+    float multiplier = 1.f;
+    for (const auto id : p.knownSpells)
+        if (const auto* s = c.spell(id); s && localHealthStatePassive(*s) && (s->buffDamageDoneMask & schoolMask) && s->buffDamageDonePct &&
+            localHealthStateReady(p, *s))
+            multiplier *= std::max(0.f, 1.f + float(s->buffDamageDonePct) / 100.f);
+    return multiplier;
+}
+inline float localHealthStateTakenMultiplier(const LocalRealmPlayer& p, const LocalWorldContent& c) {
+    float multiplier = 1.f;
+    for (const auto id : p.knownSpells)
+        if (const auto* s = c.spell(id); s && localHealthStatePassive(*s) && s->buffDamageTakenPct && localHealthStateReady(p, *s))
+            multiplier *= std::max(0.f, 1.f + float(s->buffDamageTakenPct) / 100.f);
+    return multiplier;
 }
 }

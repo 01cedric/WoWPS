@@ -85,25 +85,30 @@ vec3 filteredRadiance(ivec2 source, ivec2 sceneSize, float depth) {
     // Evaluate every original depth gate, then combine each accepted pair
     // with one linear radiance sample. The two weights remain independent:
     // rejecting either depth endpoint cannot borrow illumination from it.
-    // High uses 15 radiance reads instead of25; Low retains its9-tap kernel.
+    // High uses at most 15 radiance reads. Low pairs the left and center taps for six.
     for (int y=-2;y<=2;++y) {
         if (abs(y)>radius) continue;
         float previousWeight = 0.0;
         for (int x=-2;x<=2;++x) {
+            if (abs(x)>radius) continue;
             ivec2 samplePixel = clamp(source+ivec2(x,y),ivec2(0),sceneSize-1);
             float weight = 0.0;
             if (abs(x)<=radius) {
-                float guideDepth = texelFetch(sceneDepth,samplePixel,0).r;
+                // Reuse the center and the four neighbors used for the depth gradient.
+                float guideDepth;
+                if (y==0 && abs(x)<=1) guideDepth = x<0 ? left : (x>0 ? right : depth);
+                else if (x==0 && abs(y)==1) guideDepth = y<0 ? down : up;
+                else guideDepth = texelFetch(sceneDepth,samplePixel,0).r;
                 float predictedDepth = depth+dot(gradient,vec2(samplePixel-source));
                 float guideW = max(baseW+depthW*guideDepth,minimumW);
                 float predictedW = max(baseW+depthW*predictedDepth,minimumW);
                 if (abs(predictedW-guideW)<=max(0.0005*guideW*predictedW,0.0002*guideW))
                     weight = axisWeights[abs(x)]*axisWeights[abs(y)];
             }
-            if (x==-2 || x==1) {
+            if ((radius==1 && x==-1) || (radius==2 && (x==-2 || x==1))) {
                 previousWeight=weight;
             } else {
-                if (x==0) previousWeight=0.0;
+                if ((radius==1 && x==1) || (radius==2 && x==0)) previousWeight=0.0;
                 float pairWeight=previousWeight+weight;
                 if (pairWeight>0.0) {
                     int previousX=clamp(source.x+x-1,0,sceneSize.x-1);

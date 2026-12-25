@@ -62,14 +62,21 @@ float shaftExposure(float mu) {
 // removes that directional structure without a time seed or texture fetch.
 float volumePixelOffset(vec2 uv) {
     uvec2 pixel = uvec2(uv * vec2(textureSize(sceneDepth,0)));
-    uint seed = pixel.x * 0x9e3779b9u ^ pixel.y * 0x85ebca6bu;
+    // Interleave the four quarter phases of each 2x2 low-resolution cell.
+    // Hash the cell, not the frame. Adjacent rays now cover complementary
+    // depths instead of occasionally leaving a whole cluster undersampled.
+    uint stridePixels = uint(max(v.sunDirection.w,1.0));
+    uint x = pixel.x / stridePixels;
+    uint y = pixel.y / stridePixels;
+    uint phase = ((x ^ y) & 1u)*2u + (y & 1u);
+    uint seed = (x >> 1u) * 0x9e3779b9u ^ (y >> 1u) * 0x85ebca6bu;
     seed ^= seed >> 16u;
     seed *= 0x7feb352du;
     seed ^= seed >> 15u;
     seed *= 0x846ca68bu;
     seed ^= seed >> 16u;
     // Top 24 bits convert exactly to float and remain strictly below one.
-    return float(seed >> 8u) * (1.0 / 16777216.0);
+    return float((seed >> 8u) ^ (phase << 22u)) * (1.0 / 16777216.0);
 }
 
 // Integrate a depth crossing only when BOTH stratum endpoints occupy the

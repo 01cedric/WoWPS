@@ -17,10 +17,10 @@ void releaseBoneSlot(VkContext& ctx, VkDescriptorPool pool,
     if (!defer) {
         // Immediate, which is only safe once the device is idle.
         if (set != VK_NULL_HANDLE && pool != VK_NULL_HANDLE) {
-            vkFreeDescriptorSets(device, pool, 1, &set);
+            trackedVkFreeDescriptorSets(device, pool, 1, &set);
         }
         if (buffer != VK_NULL_HANDLE) {
-            vmaDestroyBuffer(alloc, buffer, allocation);
+            trackedVmaDestroyBuffer(alloc, buffer, allocation);
         }
         return;
     }
@@ -34,10 +34,10 @@ void releaseBoneSlot(VkContext& ctx, VkDescriptorPool pool,
                 poolGeneration->load(std::memory_order_relaxed) == generation;
             if (set != VK_NULL_HANDLE && pool != VK_NULL_HANDLE && poolStillValid) {
                 VkDescriptorSet s = set;
-                vkFreeDescriptorSets(device, pool, 1, &s);
+                trackedVkFreeDescriptorSets(device, pool, 1, &s);
             }
             if (buffer != VK_NULL_HANDLE) {
-                vmaDestroyBuffer(alloc, buffer, allocation);
+                trackedVmaDestroyBuffer(alloc, buffer, allocation);
             }
         });
 }

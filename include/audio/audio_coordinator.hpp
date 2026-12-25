@@ -4,6 +4,7 @@
 #include <chrono>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <glm/vec3.hpp>
 
 namespace wowee {
@@ -22,6 +23,7 @@ class UiSoundManager;
 class CombatSoundManager;
 class SpellSoundManager;
 class MovementSoundManager;
+class SoundProcessingTables;
 
 /// Flat context passed from Renderer into updateZoneAudio() each frame.
 /// All values are pre-queried so AudioCoordinator needs no rendering pointers.
@@ -31,9 +33,14 @@ struct ZoneAudioContext {
     bool isSwimming = false;
     bool insideWmo = false;
     uint32_t insideWmoId = 0;
+    // the WMOAreaTable keys of the WMO group the camera is in (MOHD wmoID, MOGP groupID); 0 / -1 outside.
+    uint32_t wmoAreaWmoId = 0;
+    int32_t wmoAreaGroupId = -1;
     // Visual weather state for ambient audio sync
     int weatherType = 0;      // 0=none, 1=rain, 2=snow, 3=storm
     float weatherIntensity = 0.0f;
+    // the WeatherState (AzerothCore Weather.h / Weather.dbc id) the weather comes from; 0 = fine
+    uint32_t weatherState = 0;
     // Visible sky clock after zone ambience overrides (hours in [0, 24)).
     float gameTimeHours = 12.0f;
     // Terrain tile for offline zone lookup
@@ -43,6 +50,10 @@ struct ZoneAudioContext {
     uint32_t serverZoneId = 0;
     // Zone manager pointer (for zone info and music queries)
     game::ZoneManager* zoneManager = nullptr;
+    // the world states the client holds (WorldStateZoneSounds.dbc); nullptr when none are known
+    const std::unordered_map<uint32_t, uint32_t>* worldStates = nullptr;
+    // the map the player is on (SoundEmitters.dbc); 0xFFFFFFFF when unknown
+    uint32_t mapId = 0xFFFFFFFFu;
 };
 
 /// Coordinates all audio subsystems.
@@ -74,6 +85,14 @@ public:
     /// Called from Renderer::update() with a pre-filled context.
     void updateZoneAudio(const ZoneAudioContext& ctx);
 
+    /// 4.1894 SoundEntriesAdvanced, SoundFilter(Elem), SoundProviderPreferences and
+    /// SoundSamplePreferences, handed to the AudioEngine; once the asset manager is up.
+    void loadSoundProcessing(pipeline::AssetManager* assets);
+    /// The SoundProviderPreferences id for where the listener is (0 = none).
+    [[nodiscard]] uint32_t environmentFor(const ZoneAudioContext& ctx, uint32_t areaId) const;
+    /// The SoundFilter of a death knight's voice for this race and gender (0 when none).
+    [[nodiscard]] uint32_t deathKnightVoiceFilter(uint8_t race, bool female) const;
+
     [[nodiscard]] const std::string& getCurrentZoneName() const { return currentZoneName_; }
     [[nodiscard]] uint32_t getCurrentZoneId() const { return currentZoneId_; }
 
@@ -82,6 +101,13 @@ public:
     /// stock track so the disable takes effect immediately instead of waiting
     /// for the track to end.
     void onOriginalSoundtrackDisabled(game::ZoneManager* zm);
+
+    /// 4.1547 the interface's PlayMusic(file) / StopMusic(): a script track
+    /// that holds the music voice, looping, until StopMusic; the zone
+    /// playlist then resumes from a fresh pick.
+    bool playScriptMusic(const std::string& path);
+    void stopScriptMusic();
+    [[nodiscard]] bool isScriptMusicActive() const { return scriptMusicActive_; }
 
     // Accessors for all audio managers (same interface as Renderer had)
     MusicManager* getMusicManager() { return musicManager_.get(); }
@@ -98,6 +124,10 @@ public:
 
 private:
     void playZoneMusic(const std::string& music);
+    /// 4.1866 A track for the area: the music a WorldStateZoneSounds row switches in while its world state holds,
+    /// else the area's own ZoneMusic (ZoneManager::getRandomMusic).
+    std::string randomZoneMusic(game::ZoneManager* zm, uint32_t areaId, float gameTimeHours);
+    std::unordered_map<uint32_t, uint32_t> worldStates_; // 4.1866 copied from the last ZoneAudioContext
 
     std::unique_ptr<MusicManager> musicManager_;
     std::unique_ptr<FootstepManager> footstepManager_;
@@ -112,6 +142,8 @@ private:
     std::unique_ptr<MovementSoundManager> movementSoundManager_;
 
     uint32_t musicTransport_ = 0;
+    bool scriptMusicActive_ = false; // 4.1547 PlayMusic until StopMusic
+    std::shared_ptr<const SoundProcessingTables> soundProcessing_;  // 4.1894
     std::string transportMusicPath_;
     std::string transportTracks_[2];
     bool transportTrackScanned_[2] = {};
@@ -128,6 +160,11 @@ private:
     bool inTavern_ = false;
     bool inBlacksmith_ = false;
     float musicSwitchCooldown_ = 0.0f;
+    // ZoneMusic's silence after a track (seconds left; negative: no silence pending) and the intro stings
+    // (ZoneIntroMusicTable) last played, by intro id, for their MinDelayMinutes.
+    float musicSilenceRemaining_ = -1.0f;
+    uint32_t lastMusicAreaId_ = 0;
+    std::unordered_map<uint32_t, std::chrono::steady_clock::time_point> introPlayedAt_;
 };
 
 } // namespace audio

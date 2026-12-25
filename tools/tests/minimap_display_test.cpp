@@ -1,6 +1,7 @@
 // Compile the actual production Minimap::render body against mocked Vulkan
 // commands. This checks recorded dynamic state and quad placement without a GPU.
 #include <vulkan/vulkan.h>
+#include "rendering/render_frame_counters.hpp" // 4.1504 the counted vkCmd wrappers minimap.cpp calls
 #include "core/coordinates.hpp"
 #include <glm/gtc/constants.hpp>
 #include <cmath>

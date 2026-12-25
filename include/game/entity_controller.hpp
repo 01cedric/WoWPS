@@ -101,6 +101,8 @@ public:
 
 private:
     GameHandler& owner_;
+    uint32_t farSightLow_ = 0; // 4.1512 last PLAYER_FARSIGHT low word, answered once per change
+    bool noXpGain_ = false, noXpGainKnown_ = false; // 4.1924 PLAYER_FLAGS_NO_XP_GAIN, for ENABLE/DISABLE_XP_GAIN
 
     // --- Entity tracking ---
     EntityManager entityManager;              // Manages all entities in view
@@ -209,6 +211,7 @@ private:
     struct PlayerFieldIndices {
         uint16_t xp, nextXp, restedXp, level;
         uint16_t coinage, honor, arena;
+        uint16_t farSight; // 4.1512
         uint16_t playerFlags, armor;
         uint16_t pBytes, pBytes2, chosenTitle;
         uint16_t stats[5];

@@ -37,6 +37,7 @@
 #include "game/transport_manager.hpp"
 #include "game/world.hpp"
 #include "game/local_realm.hpp"
+#include "game/local_spawn_floor.hpp"
 #include "audio/audio_coordinator.hpp"
 #include "ui/ui_manager.hpp"
 #ifdef WOWEE_PS4
@@ -713,7 +714,11 @@ void WorldLoader::loadMapGeometry(uint32_t mapId, const std::string& mapName,
 
                 if (loadingScreenOk) {
                     loadingScreen->setStatus(buf);
-                    loadingScreen->setProgress(progress);
+                    loadingScreen->setProgress(
+#ifdef WOWEE_PS4
+                    gameHandler_ && gameHandler_->isLocalExploration() ? 0.20f + 0.80f * progress :
+#endif
+                    progress);
                     loadingScreen->render();
                     window_->swapBuffers();
                 }
@@ -852,7 +857,11 @@ void WorldLoader::loadOnlineWorldTerrain(uint32_t mapId, float x, float y, float
         app_.beatWatchdog();
         if (!loadingScreenOk) return;
         loadingScreen.setStatus(msg);
-        loadingScreen.setProgress(progress);
+        loadingScreen.setProgress(
+#ifdef WOWEE_PS4
+                    gameHandler_ && gameHandler_->isLocalExploration() ? 0.20f + 0.80f * progress :
+#endif
+                    progress);
         loadingScreen.render();
         window_->swapBuffers();
     };
@@ -898,6 +907,7 @@ void WorldLoader::loadOnlineWorldTerrain(uint32_t mapId, float x, float y, float
             loadingScreen.shutdown();
             return;
         }
+        renderer_->resetGrassPopulation();
         entitySpawner_->resetAllState();
         app_.localRealmTransportGuids_.clear();
         LOG_INFO("[TRANSPORT_TRANSFER] source presentation and pending uploads retired");
@@ -1279,6 +1289,7 @@ void WorldLoader::loadOnlineWorldTerrain(uint32_t mapId, float x, float y, float
             // In cities like Stormwind, players stand on WMO floors, not terrain.
             // Check BOTH terrain AND WMO floor - require at least one to be valid.
             bool groundReady = false;
+            bool buried = false;
             if (renderer_) {
                 // spawnRender already went server -> canonical -> render above.
                 // Applying canonicalToRender directly to the server tuple here
@@ -1304,12 +1315,28 @@ void WorldLoader::loadOnlineWorldTerrain(uint32_t mapId, float x, float y, float
                         }
                     }
                 }
+                // Do not release a saved avatar below a solid outdoor tile.
+                // Wait for the structure collision data, including basement floors.
+                if (app_.localRealm_ && gameHandler_ && gameHandler_->isLocalExploration() &&
+                    !transportHandoff && (mapId == 0 || mapId == 1 || mapId == 530 || mapId == 571) &&
+                    app_.localRealm_->state() == game::LocalRealmState::SinglePlayer) {
+                    auto* tm = renderer_->getTerrainManager();
+                    auto* wmo = renderer_->getWMORenderer();
+                    if (tm && wmo && tm->isTileLoadedAt(rx, ry)) {
+                        const auto surface = tm->getHeightAt(rx, ry);
+                        if (surface && *surface > rz + 2.f)
+                            buried = game::buriedOutdoorSpawn(rz, surface,
+                                wmo->getFloorHeight(rx, ry, rz + 1.5f), tm->isHoleAt(rx, ry),
+                                wmo->isInsideInteriorWMO(rx, ry, rz + 0.8f));
+                    }
+                }
                 // After 5s with enough tiles loaded, accept terrain as ready even if
                 // the height sample doesn't match spawn Z exactly. This handles cases
                 // where getHeightAt returns a slightly different value than the server's
                 // spawn Z (e.g. terrain LOD, MCNK chunk boundaries, or spawn inside a
                 // building where floor height differs from terrain below).
-                if (!groundReady && elapsed >= 5.0f) {
+                if (buried) groundReady = false;
+                if (!buried && !groundReady && elapsed >= 5.0f) {
                     if (auto* tm = renderer_->getTerrainManager()) {
                         if (tm->isTileLoadedAt(rx, ry)) {
                             groundReady = true;
@@ -1334,8 +1361,13 @@ void WorldLoader::loadOnlineWorldTerrain(uint32_t mapId, float x, float y, float
 
             // Exit when: (min time passed AND queues drained AND ground ready) OR hard cap
             bool readyToExit = (elapsed >= kMinWarmupSeconds && idleIterations >= kIdleThreshold && groundReady);
-            if (readyToExit || elapsed >= kMaxWarmupSeconds) {
-                if (elapsed >= kMaxWarmupSeconds && !groundReady) {
+            const bool invalidSpawn = buried && elapsed >= 5.f && idleIterations >= kIdleThreshold;
+            if (readyToExit || invalidSpawn || elapsed >= kMaxWarmupSeconds) {
+                if (!groundReady && app_.recoverLocalEntryPosition(buried ?
+                        "saved position beneath solid terrain" : "no terrain or walkable floor at the saved position")) {
+                    // Entry recovery: the local authority moved the character; Application applies it next frame.
+                    LOG_WARNING("World entry: no floor at spawn; local character relocated instead of refusing entry");
+                } else if (!groundReady) {
                     LOG_ERROR("World entry rejected: no loaded terrain or walkable instance floor at spawn (",
                               spawnRender.x, ",", spawnRender.y, ",", spawnRender.z, ")");
                     if (loadingScreenOk) loadingScreen.shutdown();
@@ -1351,7 +1383,7 @@ void WorldLoader::loadOnlineWorldTerrain(uint32_t mapId, float x, float y, float
             }
 
             const float t = std::clamp(elapsed / kMaxWarmupSeconds, 0.0f, 1.0f);
-            showProgress("Finalizing world sync...", 0.97f + t * 0.025f);
+            showProgress("Finalizing world sync...", 0.97f + t * 0.01f);
             SDL_Delay(16);
         }
     }
@@ -1362,7 +1394,7 @@ void WorldLoader::loadOnlineWorldTerrain(uint32_t mapId, float x, float y, float
         renderer_->getCameraController()->cancelIntroPan();
     }
 
-    showProgress("Entering world...", 1.0f);
+    showProgress("Preparing interface...", 0.98f);
 
 #ifdef WOWEE_PS4
     // The final loading frame has been presented. Prepare the world-sized
@@ -1391,12 +1423,108 @@ void WorldLoader::loadOnlineWorldTerrain(uint32_t mapId, float x, float y, float
         vkDeviceWaitIdle(renderer_->getVkContext()->getDevice());
     }
 
-    if (loadingScreenOk) {
-        loadingScreen.shutdown();
-    }
-
-    // Track which map we actually loaded (used by same-map teleport check).
     loadedMapId_ = mapId;
+    // Bootstrap only for the final destination. No world simulation, HUD draw
+    // or gameplay input may race layout or the first texture uploads.
+    if (!pendingWorldEntry_) {
+        const auto prepareInterface = [&] {
+            // Load addons once per session on first world entry
+            if (addonManager_ && !app_.addonsLoaded_) {
+                const auto failRequiredInterface = [&](const char* reason) {
+                    app_.localFrameXml_.reset();
+                    if (assetManager_) assetManager_->trimFileCache(0);
+                    addonManager_->failOriginalInterface(reason);
+                    const bool reset = addonManager_->discardPartialInterface();
+                    app_.addonsLoaded_ = true; // attempted; a clean retry occurs on next world entry
+                    LOG_ERROR("[FRAMEXML_REQUIRED] original UI unavailable; native fallback disabled; vmReady=", reset);
+                };
+                try {
+        #ifdef WOWEE_PS4
+                    const auto before = platform::ps4::queryAvailableCpuMemory();
+                    const size_t reclaimed = assetManager_ ? assetManager_->trimFileCache(0) : 0;
+                    const auto after = platform::ps4::queryAvailableCpuMemory();
+                    LOG_WARNING("[FRAMEXML_MEMORY] begin beforeMiB=",before.bytes/(1024*1024),
+                                " afterMiB=",after.bytes/(1024*1024)," reclaimedBytes=",reclaimed,
+                                " measured=",after.measured);
+                    if (!addons::interfaceMemoryAvailable(after.bytes, after.measured, true)) {
+                        LOG_WARNING("[FRAMEXML_MEMORY] below preferred bootstrap reserve; "
+                                    "continuing because original UI is mandatory");
+                    }
+        #endif
+                if (!addonManager_->beginOriginalInterfaceAttempt()) {
+                    failRequiredInterface("original UI preflight declined attempt");
+                    return;
+                }
+                app_.prepareLocalFrameXml();
+                // Set character name for per-character SavedVariables
+                if (gameHandler_) {
+                    const std::string& charName = gameHandler_->lookupName(gameHandler_->getPlayerGuid());
+                    if (!charName.empty()) {
+                        addonManager_->setCharacterName(charName);
+                    } else {
+                        // Fallback: find name from character list
+                        for (const auto& c : gameHandler_->getCharacters()) {
+                            if (c.guid == gameHandler_->getPlayerGuid()) {
+                                addonManager_->setCharacterName(c.name);
+                                break;
+                            }
+                        }
+                    }
+                }
+                addonManager_->loadAllAddons();
+                app_.localFrameXml_.activate(addonManager_->originalInterfaceLoaded());
+                LOG_WARNING("[LOCAL_FRAMEXML] original interface loaded=",addonManager_->originalInterfaceLoaded(),
+                            " local bridge active=",app_.localFrameXml_.ready());
+                if (!addonManager_->originalInterfaceLoaded() ||
+                    (gameHandler_ && gameHandler_->isLocalExploration() && !app_.localFrameXml_.ready())) {
+                    failRequiredInterface("original UI source or local API bridge failed");
+                    return;
+                }
+                app_.addonsLoaded_ = true;
+                addonManager_->fireEvent("VARIABLES_LOADED");
+                // After VARIABLES_LOADED, which is when the chat window
+                // settings are available to be read. Every chat frame
+                // answers this by applying its saved font, colour, size
+                // and docked state; without it they keep the defaults
+                // they were built with however much was saved.
+                addonManager_->fireEvent("UPDATE_CHAT_WINDOWS");
+                addonManager_->fireEvent("PLAYER_LOGIN");
+                addonManager_->fireEvent("PLAYER_ENTERING_WORLD");
+                if (!addonManager_->completeOriginalInterfaceAttempt())
+                    failRequiredInterface("original UI login validation failed");
+                } catch (const std::bad_alloc&) {
+                    failRequiredInterface("original UI memory budget/allocation failure");
+                } catch (const std::exception& e) {
+                    LOG_ERROR("[FRAMEXML_REQUIRED] original UI exception: ", e.what());
+                    failRequiredInterface("original UI bootstrap exception");
+                }
+            } else if (addonManager_ && app_.addonsLoaded_ && addonManager_->originalInterfaceLoaded()) {
+                // Never dispatch world events into an empty/partially discarded VM.
+                addonManager_->fireEvent("PLAYER_ENTERING_WORLD");
+            }
+        };
+        prepareInterface();
+#ifdef WOWEE_PS4
+        if (addonManager_ && addonManager_->originalInterfaceLoaded() && !pendingWorldEntry_) {
+            showProgress("Loading interface artwork...", 0.99f);
+            if (auto* engine = addonManager_->getLuaEngine()) {
+                const auto start = std::chrono::steady_clock::now();
+                try {
+                    const auto updated = app_.widgetRenderer_.preloadVisible(engine->widgets(),
+                        static_cast<float>(window_->getWidth()), static_cast<float>(window_->getHeight()));
+                    LOG_INFO("[FRAMEXML_PRELOAD] cached=", updated,
+                        " resident=", app_.widgetRenderer_.textureCount(), " elapsedMs=",
+                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now()-start).count());
+                } catch (const std::bad_alloc&) {
+                    if (assetManager_) assetManager_->trimFileCache(0);
+                    LOG_WARNING("[FRAMEXML_PRELOAD] allocation pressure; continuing in bounded batches");
+                }
+            }
+        }
+#endif
+        showProgress("Entering world...", 1.0f);
+    }
+    if (loadingScreenOk) loadingScreen.shutdown();
 
     // Clear loading flag and process any deferred world entry.
     // A deferred entry occurs when SMSG_NEW_WORLD arrived during our warmup
@@ -1418,81 +1546,6 @@ void WorldLoader::loadOnlineWorldTerrain(uint32_t mapId, float x, float y, float
 
     // Only enter IN_GAME when this is the final map (no deferred entry pending).
     app_.setState(AppState::IN_GAME);
-
-    // Load addons once per session on first world entry
-    if (addonManager_ && !app_.addonsLoaded_) {
-        const auto failRequiredInterface = [&](const char* reason) {
-            app_.localFrameXml_.reset();
-            if (assetManager_) assetManager_->trimFileCache(0);
-            addonManager_->failOriginalInterface(reason);
-            const bool reset = addonManager_->discardPartialInterface();
-            app_.addonsLoaded_ = true; // attempted; a clean retry occurs on next world entry
-            LOG_ERROR("[FRAMEXML_REQUIRED] original UI unavailable; native fallback disabled; vmReady=", reset);
-        };
-        try {
-#ifdef WOWEE_PS4
-            const auto before = platform::ps4::queryAvailableCpuMemory();
-            const size_t reclaimed = assetManager_ ? assetManager_->trimFileCache(0) : 0;
-            const auto after = platform::ps4::queryAvailableCpuMemory();
-            LOG_WARNING("[FRAMEXML_MEMORY] begin beforeMiB=",before.bytes/(1024*1024),
-                        " afterMiB=",after.bytes/(1024*1024)," reclaimedBytes=",reclaimed,
-                        " measured=",after.measured);
-            if (!addons::interfaceMemoryAvailable(after.bytes, after.measured, true)) {
-                LOG_WARNING("[FRAMEXML_MEMORY] below preferred bootstrap reserve; "
-                            "continuing because original UI is mandatory");
-            }
-#endif
-        if (!addonManager_->beginOriginalInterfaceAttempt()) {
-            failRequiredInterface("original UI preflight declined attempt");
-            return;
-        }
-        app_.prepareLocalFrameXml();
-        // Set character name for per-character SavedVariables
-        if (gameHandler_) {
-            const std::string& charName = gameHandler_->lookupName(gameHandler_->getPlayerGuid());
-            if (!charName.empty()) {
-                addonManager_->setCharacterName(charName);
-            } else {
-                // Fallback: find name from character list
-                for (const auto& c : gameHandler_->getCharacters()) {
-                    if (c.guid == gameHandler_->getPlayerGuid()) {
-                        addonManager_->setCharacterName(c.name);
-                        break;
-                    }
-                }
-            }
-        }
-        addonManager_->loadAllAddons();
-        app_.localFrameXml_.activate(addonManager_->originalInterfaceLoaded());
-        LOG_WARNING("[LOCAL_FRAMEXML] original interface loaded=",addonManager_->originalInterfaceLoaded(),
-                    " local bridge active=",app_.localFrameXml_.ready());
-        if (!addonManager_->originalInterfaceLoaded() ||
-            (gameHandler_ && gameHandler_->isLocalExploration() && !app_.localFrameXml_.ready())) {
-            failRequiredInterface("original UI source or local API bridge failed");
-            return;
-        }
-        app_.addonsLoaded_ = true;
-        addonManager_->fireEvent("VARIABLES_LOADED");
-        // After VARIABLES_LOADED, which is when the chat window
-        // settings are available to be read. Every chat frame
-        // answers this by applying its saved font, colour, size
-        // and docked state; without it they keep the defaults
-        // they were built with however much was saved.
-        addonManager_->fireEvent("UPDATE_CHAT_WINDOWS");
-        addonManager_->fireEvent("PLAYER_LOGIN");
-        addonManager_->fireEvent("PLAYER_ENTERING_WORLD");
-        if (!addonManager_->completeOriginalInterfaceAttempt())
-            failRequiredInterface("original UI login validation failed");
-        } catch (const std::bad_alloc&) {
-            failRequiredInterface("original UI memory budget/allocation failure");
-        } catch (const std::exception& e) {
-            LOG_ERROR("[FRAMEXML_REQUIRED] original UI exception: ", e.what());
-            failRequiredInterface("original UI bootstrap exception");
-        }
-    } else if (addonManager_ && app_.addonsLoaded_ && addonManager_->originalInterfaceLoaded()) {
-        // Never dispatch world events into an empty/partially discarded VM.
-        addonManager_->fireEvent("PLAYER_ENTERING_WORLD");
-    }
 }
 
 void WorldLoader::startWorldPreload(uint32_t mapId, const std::string& mapName,

@@ -78,4 +78,36 @@ inline bool localHasInArcPi(float x,float y,float orientation,float targetX,floa
     if(dx*dx+dy*dy<1e-8)return true;
     return dx*std::cos(double(orientation))+dy*std::sin(double(orientation))>=0;
 }
+/// 3.74 Position::HasInArc(arc, obj) without a target radius, Position.cpp:148-181
+/// (WorldObject::isInFront): the arc brought to [0, 2pi), the angle to the
+/// target (getAngle, [0, 2pi)) less the orientation brought to (-pi, pi],
+/// compared with +-arc/2 inclusive.
+inline bool localHasInArc(float x,float y,float orientation,float targetX,float targetY,float arc) {
+    constexpr float kTwoPi=6.28318530717958647692f,kPi=3.14159265358979323846f;
+    if(!std::isfinite(x)||!std::isfinite(y)||!std::isfinite(orientation)||!std::isfinite(targetX)||!std::isfinite(targetY)||!std::isfinite(arc))return false;
+    const auto normalize=[&](float o){if(o<0){float mod=-o;mod=std::fmod(mod,kTwoPi);return -mod+kTwoPi;}return std::fmod(o,kTwoPi);};
+    arc=normalize(arc);
+    float angle=std::atan2(targetY-y,targetX-x);
+    angle=angle>=0?angle:kTwoPi+angle;
+    angle=normalize(angle-orientation);
+    if(angle>kPi)angle-=kTwoPi;
+    return angle>=-(arc/2.0f)&&angle<=arc/2.0f;
+}
+/// 3.74 WorldObject::GetLeewayBonusRadius, Object.cpp:1786-1806: a character
+/// takes LEEWAY_BONUS_RANGE (2.66, ObjectDefines.h:51) while it jumps or falls,
+/// or while its speed - the last jump's horizontal speed, else its walk or run
+/// speed - is above LEEWAY_MIN_MOVE_SPEED (4.97). A local character always
+/// runs (the client has no walk mode) and never below the base 7 yd/s, and the
+/// authority is told no jump speed, so the bonus always applies.
+inline constexpr float kLocalLeewayBonusRange = 2.66f;
+inline float localLeewayBonusRadius(const LocalRealmPlayer&) { return kLocalLeewayBonusRange; }
+/// 3.74 WorldObjectSpellAreaTargetCheck for the characters around a centre
+/// (Spell.cpp:9178-9213): CASTER_AREA_PARTY / RAID and LASTTARGET_AREA_PARTY
+/// take the target's size (WorldObject::IsWithinDist3d - a character's combat
+/// reach), the caster's two also its GetLeewayBonusRadius;
+/// TARGET_AREA_RAID_CLASS (a TARGET reference to a player-controlled unit)
+/// the radius alone.
+inline float localPartyAreaRange(const LocalSpellDefinition& d,const LocalRealmPlayer& caster) {
+    return d.areaRadius+(d.areaLeeway?localLeewayBonusRadius(caster):0.f)+(d.areaKind==5?0.f:kLocalDefaultCombatReach);
+}
 }

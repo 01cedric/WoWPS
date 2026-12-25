@@ -23,7 +23,7 @@ struct GmCommandEntry {
 // Curated list of the most useful GM commands for a client emulator.
 // The full AzerothCore list has 500+ commands - this table covers the
 // ones players/GMs actually type regularly, organized by category.
-// NOLINTBEGIN(modernize-use-designated-initializers) - 206 rows whose four
+// NOLINTBEGIN(modernize-use-designated-initializers) - 215 rows whose four
 // columns are their field names, with the struct in view directly above.
 inline constexpr std::array kGmCommands = {
 
@@ -284,6 +284,21 @@ inline constexpr std::array kGmCommands = {
     GmCommandEntry{"ticket close",    2, ".ticket close #id",                  "Close ticket"},
     GmCommandEntry{"ticket delete",   3, ".ticket delete #id",                 "Delete ticket permanently"},
     GmCommandEntry{"ticket viewid",   2, ".ticket viewid #id",                 "View ticket details"},
+
+    // ── Local single-player realm (not AzerothCore) ─────────
+    // Solo-Balance's dangerous overworld (game/local_solo_balance.hpp); the
+    // local realm answers it, and only when it runs single-player.
+    GmCommandEntry{"danger",          0, ".danger",                             "Toggle Solo-Balance's dangerous overworld"},
+    // Party companions (game/local_bots.hpp): the realm that runs the bots
+    // answers these - single-player or the LAN host.
+    GmCommandEntry{"bot invite",      0, ".bot invite [name]",                  "Invite the selected, named or nearest bot (or a new one)"},
+    GmCommandEntry{"bot add",         0, ".bot add <class> [tank|heal|dps]",    "Add a companion of that class and invite it"},
+    GmCommandEntry{"bot remove",      0, ".bot remove [name|all]",              "Remove bots from your party"},
+    GmCommandEntry{"bot list",        0, ".bot list",                           "List the bots in your party"},
+    GmCommandEntry{"bot follow",      0, ".bot follow",                         "Your bots follow you"},
+    GmCommandEntry{"bot stay",        0, ".bot stay",                           "Your bots hold where they stand"},
+    GmCommandEntry{"bot attack",      0, ".bot attack",                         "Your bots attack your target"},
+    GmCommandEntry{"bot role",        0, ".bot role <tank|heal|dps> [name]",    "Set a bot's role"},
 };
 // NOLINTEND(modernize-use-designated-initializers)
 

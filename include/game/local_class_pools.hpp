@@ -6,6 +6,8 @@ struct LocalResourcePools {
     bool sourceValues=false;
 };
 uint32_t localClassBaseMana(const LocalRealmPlayer&);
+/// 4.49 a class's create mana at a level (player_class_stats BaseMana).
+uint32_t localClassBaseMana(uint8_t classId,uint8_t level);
 LocalResourcePools localResourcePools(const LocalRealmPlayer&,const LocalWorldContent&);
 // Base pools are separate from maximum pools: Intellect must not raise a
 // spell's percentage-of-base-mana cost.

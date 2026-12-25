@@ -52,7 +52,7 @@ wrap('GetTargetTradeMoney',function()return trade().peerMoney or 0 end)
 local function itemLink(v)return v and v.id and v.id~=0 and ('|cffffffff|Hitem:'..v.id..':0:0:0:0:0:0:0|h['..v.name..']|h|r') or nil end
 for _,side in ipairs({'Player','Target'})do
     local key=side=='Player' and 'ownItems' or 'peerItems'
-    wrap('GetTrade'..side..'ItemInfo',function(_,slot)local v=(trade()[key] or {})[slot];if v and v.id~=0 then return v.name,v.icon,v.count,true,nil end end)
+    wrap('GetTrade'..side..'ItemInfo',function(_,slot)local v=(trade()[key] or {})[slot];if v and v.id~=0 then return v.name,v.icon,v.count,true,v.enchant end end)
     wrap('GetTrade'..side..'ItemLink',function(_,slot)return itemLink((trade()[key] or {})[slot])end)
 end
 -- Picking up an offer never takes ownership out of the backpack. The drop
@@ -66,24 +66,31 @@ local function held()
     end;return cursor
 end
 local function pick(slot,count)
-    ClearCursor();local s=state();local t=trade();local v=integer(slot,1,24) and s.bags[slot]
+    ClearCursor();local s=state();local t=trade();local v=integer(slot,1,192) and s.bags[slot] -- 4.1004 a cell of the backpack or a bag (4.1007 the keyring)
     if t.state~=2 or not v or not integer(count or v.count,1,v.count)then return false end
     cursor={owner=s.bankOwner,trade=t.id,revision=t.revision,bag=slot,id=v.id,sourceCount=v.count,count=count or v.count,link=itemLink(v)}
     if __WoWPSLocalBankCursorIcon then __WoWPSLocalBankCursorIcon(v.icon)end;return true
 end
-wrap('PickupContainerItem',function(old,bag,slot,...)if trade().state==2 then return bag==0 and pick(slot) or false end;if old then return old(bag,slot,...)end end)
-wrap('SplitContainerItem',function(old,bag,slot,count,...)if trade().state==2 then return bag==0 and integer(count,1,65535) and pick(slot,count) or false end;if old then return old(bag,slot,count,...)end end)
+local function cellOf(bag,slot)return WoWPS_BagCell and WoWPS_BagCell(bag,slot) end
+wrap('PickupContainerItem',function(old,bag,slot,...)if trade().state==2 then local cell=cellOf(bag,slot);return cell and pick(cell) or false end;if old then return old(bag,slot,...)end end)
+wrap('SplitContainerItem',function(old,bag,slot,count,...)if trade().state==2 then local cell=cellOf(bag,slot);return cell and integer(count,1,65535) and pick(cell,count) or false end;if old then return old(bag,slot,count,...)end end)
 wrap('GetCursorInfo',function(old,...)local c=held();if c then return 'item',c.id,c.link end;if old then return old(...)end end)
 wrap('CursorHasItem',function(old,...)if held()then return true end;if old then return old(...)end;return false end)
 local function click(slot)
-    if not integer(slot,1,6) or trade().state~=2 then return false end
+    if not integer(slot,1,7) or trade().state~=2 then return false end
     local carried=cursor;local c=held();if carried and not c then return false end
     if c then local ok=cmd('trade_offer','',c.trade,c.revision,c.count,c.bag-1,slot-1,c.id,c.sourceCount);ClearCursor();return ok end
     return action('trade_offer',0,0,slot-1)
 end
 wrap('ClickTradeButton',function(_,slot)return click(slot)end)
-wrap('PickupTradeItem',function(_,slot)ClearCursor();return integer(slot,1,6) and action('trade_offer',0,0,slot-1) or false end)
-wrap('ClearTradeItem',function(_,slot)return integer(slot,1,6) and action('trade_offer',0,0,slot-1) or false end)
+wrap('PickupTradeItem',function(_,slot)ClearCursor();return integer(slot,1,7) and action('trade_offer',0,0,slot-1) or false end)
+wrap('ClearTradeItem',function(_,slot)return integer(slot,1,7) and action('trade_offer',0,0,slot-1) or false end)
+-- 4.1045 an enchanting recipe waiting for its item, dropped on the partner's 'will not be traded' slot.
+wrap('ClickTargetTradeButton',function(_,slot)
+    if slot~=7 or trade().state~=2 or not WoWPS_TakeEnchantRecipe then return false end
+    local id=WoWPS_TakeEnchantRecipe();if not id then return false end
+    return action('trade_enchant',id)
+end)
 function WoWPS_LocalSocialDrop()
     if cursor then ClearCursor();return true end;return false
 end

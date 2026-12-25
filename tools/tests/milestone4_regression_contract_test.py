@@ -16,18 +16,19 @@ assert save >= 35, save
 assert protocol >= 90, protocol
 
 # 4.1/4.2 item-instance floor: the full snapshot must remain on save/LAN moves.
-assert re.search(r'constexpr size_t ItemInstanceWireBytes = 41\b', realm)
+assert re.search(r'constexpr size_t ItemInstanceWireBytes = 62\b', realm)
 for field in ('instanceFlags', 'permanentEnchantId', 'temporaryEnchantId',
               'socketEnchantIds', 'curDurability', 'maxDurability',
               'randomPropertyId', 'suffixFactor', 'soulbound'):
     assert field in realm or field in game, field
 assert realm.count('if(version>=33)') >= 4
-assert 'readAuction(r, world, worldReferencesAvailable, saveVersion>=33)' in realm
-assert 'readMail(r,saveVersion>=33)' in realm
+# Later save versions append their own migration flags after the Save33 one.
+assert re.search(r'readAuction\(r, world, worldReferencesAvailable, saveVersion>=33[,)]', realm)
+assert re.search(r'readMail\(r,saveVersion>=33[,)]', realm)
 assert 'writeItemInstance(w,a.instance)' in realm
 assert 'writeItemInstance(w,item.instance)' in realm
 assert 'const auto begin=part,end=std::min(begin+1,rows.size())' in mail
-assert 'constexpr size_t AuctionsPerPage = 12;' in realm
+assert 'constexpr size_t AuctionsPerPage = 10;' in realm
 
 # 4.3 reputation floor: Save34 table and authority gates must survive later saves.
 assert re.search(r'kLocalMaxReputations\s*=\s*128\b', game)
@@ -38,7 +39,7 @@ assert 'Your reputation is too low for this quest' in quest_eligibility
 assert '1 + kLocalMaxReputations * 8' in realm
 
 # 4.4 profession floor: widened recipe book remains u16 from Save35 onward.
-assert re.search(r'MaxRecipes\s*=\s*1024\b', game)
+assert re.search(r'MaxRecipes\s*=\s*1536\b', game)
 assert 'if(version>=35) w.u16(uint16_t(p.knownRecipes.size()))' in realm
 assert 'const uint16_t recipeCount = version>=35 ? r.u16() : r.u8();' in realm
 assert '2 + LocalGameplay::MaxRecipes * 4' in realm
@@ -46,7 +47,8 @@ assert 'LocalGameplay::MaxInventory * (7 + ItemInstanceWireBytes)' in realm
 assert 'kLocalBankSlots * (6 + ItemInstanceWireBytes)' in realm
 
 # Combined owner state must still be bounded and chunked below the LAN MTU.
-assert 'MaxOwnerProgressBytes <= 16384' in realm
+# 4.960 raised the owner-progress budget (Save72/73 stat-aura fields); the bound must stay asserted.
+assert re.search(r'static_assert\(MaxOwnerProgressBytes <= \d+', realm)
 assert 'constexpr size_t ProgressChunkBytes = 1200;' in realm
 assert 'HeaderSize + 10 + ProgressChunkBytes <= MaxPacket' in realm
 

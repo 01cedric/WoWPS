@@ -24,6 +24,8 @@ void vkCmdDrawIndexed(int,uint32_t count,uint32_t instances,uint32_t first,int b
  assert(instances==1 && base==0 && instance==0);
  recorded.push_back({first,count,true});
 }
+// 4.1504 production code calls the tracked/counted wrappers (vk_utils.hpp, render_frame_counters.hpp)
+#define countedCmdDrawIndexed vkCmdDrawIndexed
 uint32_t submit(const Batch& mb) {
  int cmd=0; uint32_t lastDrawCalls=0,rangesCoalesced=0;
  const auto rangeVisible=[](const Range& dr){return dr.indexCount && dr.visible;};

@@ -34,6 +34,8 @@ header=r'''
 #include "rendering/m2_shadow.hpp"
 #include "rendering/m2_shadow_cpu.hpp"
 #include "rendering/m2_shadow_lod.hpp"
+#include "rendering/m2_shadow_snapshot.hpp"
+#include "rendering/shadow_instances.hpp"
 #include <glm/gtc/matrix_transform.hpp>
 #include <cassert>
 #include <chrono>
@@ -42,10 +44,20 @@ header=r'''
 #include <random>
 using namespace wowee::rendering;
 struct M2ModelGPU {std::vector<int> shadowBatches{1};float shadowVertexRadius=1,boundRadius=1;bool shadowWindFoliage=false;};
-struct Instance { bool cachedIsValid=true,cachedIsSmoke=false,cachedIsInvisibleTrap=false;const M2ModelGPU* cachedModel=nullptr;glm::mat4 modelMatrix{1};glm::vec3 position{0};float scale=1;int currentSequenceIndex=0;float animTime=0,globalSequenceTime=0;};
+struct Instance { bool cachedIsValid=true,cachedIsSmoke=false,cachedIsInvisibleTrap=false;const M2ModelGPU* cachedModel=nullptr;glm::mat4 modelMatrix{1};glm::vec3 position{0};float scale=1;int currentSequenceIndex=0;float animTime=0,globalSequenceTime=0;
+ float cachedShadowNormSquared=3,cachedShadowNorm=1.7320508f;uint32_t modelId=0;};
+using M2Instance=Instance;
 std::vector<Instance> instances;std::vector<uint32_t> casterOrder;
+// The production gather culls against a receiver hull when one is given (none here: every caster stays) and reads
+// the cached Frobenius norm of the model matrix; above 4096 instances it walks the placement snapshot, which the
+// renderer prepares in model order (beginShadowFrame). The reference walks the same order.
+struct NoHull{bool intersects(glm::vec3,float)const{return true;}};
+M2ShadowSnapshot<Instance> shadowSnapshot_;ShadowInstanceOrder shadowInstanceOrder_;
+void cacheNorm(Instance& x){float n=0;for(int c=0;c<3;++c)for(int r=0;r<3;++r)n+=x.modelMatrix[c][r]*x.modelMatrix[c][r];x.cachedShadowNormSquared=n;x.cachedShadowNorm=std::sqrt(n);}
+void beginFrame(){shadowInstanceOrder_.invalidate();const auto& order=shadowInstanceOrder_.prepare(uint32_t(instances.size()),[&](uint32_t i){return instances[i].modelId;});
+ casterOrder.assign(order.begin(),order.end());shadowSnapshot_.prepare(instances,order);}
 '''
-sig='std::vector<const Instance*> NAME(glm::mat4 lightSpaceMatrix,float shadowRadius,uint32_t shadowPassIndex,float minCasterDiameter){std::vector<const Instance*> shadowCasters_;\n'
+sig='std::vector<const Instance*> NAME(glm::mat4 lightSpaceMatrix,float shadowRadius,uint32_t shadowPassIndex,float minCasterDiameter){std::vector<const Instance*> shadowCasters_;const NoHull* receiverHull=nullptr;bool standaloneSnapshot=false;(void)receiverHull;(void)standaloneSnapshot;\n'
 main=r'''
 struct UvModel {
  struct Batch {uint16_t textureAnimIndex=0;};std::vector<Batch>batches{{0}};
@@ -60,14 +72,16 @@ int main(){
  std::vector<M2ModelGPU>models(31);
  for(size_t i=0;i<models.size();++i){models[i].boundRadius=models[i].shadowVertexRadius=scale(random);models[i].shadowWindFoliage=i%2; if(i%13==0)models[i].shadowBatches.clear();}
  instances.resize(12000);casterOrder.resize(instances.size());std::iota(casterOrder.begin(),casterOrder.end(),0);
- for(size_t i=0;i<instances.size();++i){auto&x=instances[i];x.cachedModel=i%17?&models[i%models.size()]:nullptr;x.position={p(random),p(random),p(random)};x.scale=scale(random);x.modelMatrix=glm::scale(glm::mat4(1),glm::vec3(x.scale,scale(random),scale(random)));x.modelMatrix[0][1]=.7f;x.cachedIsValid=i%29;x.cachedIsSmoke=i%101==0;x.cachedIsInvisibleTrap=i%97==0;}
+ for(size_t i=0;i<instances.size();++i){auto&x=instances[i];x.cachedModel=i%17?&models[i%models.size()]:nullptr;x.position={p(random),p(random),p(random)};x.scale=scale(random);x.modelMatrix=glm::scale(glm::mat4(1),glm::vec3(x.scale,scale(random),scale(random)));x.modelMatrix[0][1]=.7f;x.cachedIsValid=i%29;x.cachedIsSmoke=i%101==0;x.cachedIsInvisibleTrap=i%97==0;x.modelId=uint32_t(i%models.size());cacheNorm(x);}
+ beginFrame();
  size_t checked=0;
  for(unsigned frame=0;frame<40;++frame){
   const auto light=glm::ortho(-400.f,400.f,-400.f,400.f,1.f,7000.f)*glm::lookAt(glm::vec3(p(random),p(random),3500),glm::vec3(0),glm::vec3(0,1,0));
   for(unsigned pass=0;pass<2;++pass)for(float threshold:{0.f,.1f,2.f,10.f}) {assert(oldGather(light,400,pass,threshold)==newGather(light,400,pass,threshold));checked+=instances.size();}
  }
  // Explicit boundary and degenerate inputs keep conservative behavior.
- for(auto&x:instances){x.cachedModel=&models[1];x.cachedIsValid=true;x.cachedIsSmoke=x.cachedIsInvisibleTrap=false;x.position={1.f+models[1].boundRadius*x.scale/400.f*1.5f,0,0};}
+ for(auto&x:instances){x.cachedModel=&models[1];x.cachedIsValid=true;x.cachedIsSmoke=x.cachedIsInvisibleTrap=false;x.position={1.f+models[1].boundRadius*x.scale/400.f*1.5f,0,0};x.modelId=1;}
+ beginFrame();
  for(float threshold:{0.f,1.f,INFINITY,NAN})assert(oldGather(glm::mat4(1),400,1,threshold)==newGather(glm::mat4(1),400,1,threshold));
  UvModel model; Batch batch; auto&t=model.textureTransforms[0];
  t.translation.interpolationType=1;t.translation.sequences.resize(2);

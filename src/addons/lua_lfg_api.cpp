@@ -256,19 +256,35 @@ void registerLfgLuaAPI(lua_State* L) {
     // describes: a real implementation replaces the stub by existing. The
     // party's locks are a different packet this client does not read, so the
     // answer stays one rather than the group's size.
+    // the party's locks are read now (SMSG_LFG_PARTY_INFO, after RequestLFDPartyLockInfo): index 1 is this
+    // character, 2.. the other members in the server's order. LFDQueueFrameSpecificListButton_OnEnter loops
+    // `for i=1, GetLFDLockPlayerCount()` and prints a line for every `lockedReason ~= 0`, formatting the name into
+    // INSTANCE_UNAVAILABLE_OTHER_*; an unlocked member answers its name and 0, not nil.
     {"GetLFDLockPlayerCount", [](lua_State* L) -> int {
-        lua_pushinteger(L, 1);
+        auto* gh = getGameHandler(L);
+        lua_pushinteger(L, static_cast<lua_Integer>(1 + (gh ? gh->getLfgPartyLocks().size() : 0)));
         return 1;
     }},
     {"GetLFDLockInfo", [](lua_State* L) -> int {
         auto* gh = getGameHandler(L);
         const uint32_t dungeonId = static_cast<uint32_t>(luaL_optinteger(L, 1, 0));
-        if (!gh || dungeonId == 0) return luaReturnNil(L);
-        const auto& locks = gh->getLfgLocks();
-        auto it = locks.find(dungeonId);
-        if (it == locks.end()) return luaReturnNil(L);
-        lua_pushnil(L);
-        lua_pushinteger(L, static_cast<lua_Integer>(it->second));
+        const lua_Integer index = luaL_optinteger(L, 2, 1);
+        if (!gh || dungeonId == 0 || index < 1) return luaReturnNil(L);
+        uint64_t guid = 0;
+        const std::unordered_map<uint32_t, uint32_t>* locks = nullptr;
+        if (index == 1) {
+            guid = gh->getPlayerGuid();
+            locks = &gh->getLfgLocks();
+        } else {
+            const auto& party = gh->getLfgPartyLocks();
+            if (static_cast<size_t>(index - 2) >= party.size()) return luaReturnNil(L);
+            guid = party[static_cast<size_t>(index - 2)].guid;
+            locks = &party[static_cast<size_t>(index - 2)].locks;
+        }
+        const std::string& name = gh->lookupName(guid);
+        if (name.empty()) lua_pushnil(L); else lua_pushstring(L, name.c_str());
+        auto it = locks->find(dungeonId);
+        lua_pushinteger(L, static_cast<lua_Integer>(it == locks->end() ? 0 : it->second));
         return 2;
     }},
 
@@ -356,6 +372,22 @@ void registerLfgLuaAPI(lua_State* L) {
 
     // ---- The queue ----
 
+    {"GetLFGMode", [](lua_State* L) -> int {
+        auto* gh=getGameHandler(L);
+        if (!gh) return luaReturnNil(L);
+        switch (gh->getLfgState()) {
+            case game::LfgState::RoleCheck: lua_pushstring(L,"rolecheck");break;
+            case game::LfgState::Queued: lua_pushstring(L,"queued");break;
+            case game::LfgState::Proposal: lua_pushstring(L,"proposal");break;
+            case game::LfgState::RaidBrowser: lua_pushstring(L,"listed");break;
+            case game::LfgState::Boot: case game::LfgState::InDungeon:
+                lua_pushstring(L,"lfgparty");break;
+            case game::LfgState::FinishedDungeon:
+                lua_pushstring(L,"lfgparty");lua_pushstring(L,"completed");return 2;
+            default:return luaReturnNil(L);
+        }
+        return 1;
+    }},
     {"JoinLFG", [](lua_State* L) -> int {
         auto* gh = getGameHandler(L);
         if (!gh) return 0;
@@ -745,20 +777,110 @@ void registerLfgLuaAPI(lua_State* L) {
     {"GetPartyLFGBackfillInfo",  [](lua_State* L) -> int { return luaReturnNil(L); }},
     {"PartyLFGStartBackfill",    luaReturnNothing},
     // A note shown beside the queue. Nothing carries it.
-    {"SetLFGComment",            luaReturnNothing},
+    // the raid browser comment (CMSG_SET_LFG_COMMENT; LFGMgr::SetComment), external realm only.
+    {"SetLFGComment", [](lua_State* L) -> int {
+        if (auto* gh = getGameHandler(L)) gh->sendLfgComment(luaL_optstring(L, 1, ""));
+        return 0;
+    }},
 
     // ---- The raid browser ----
     //
-    // A separate system from the queue: it searches for groups already forming
-    // rather than building one. None of it is implemented, and the counts
-    // answer zero so every loop over results runs zero times.
-    {"SearchLFGGetNumResults",     luaReturnZero},
-    {"SearchLFGGetResults",        [](lua_State* L) -> int { return luaReturnNil(L); }},
-    {"SearchLFGGetPartyResults",   [](lua_State* L) -> int { return luaReturnNil(L); }},
+    // bound to the server's list (SMSG_UPDATE_LFG_LIST, kept by SocialHandler). A result row is a player who is
+    // either alone or the leader of a raid in the list; its other members are the party results. The local realm has
+    // no other players, so there the list stays empty and every loop runs zero times, as before.
+    {"SearchLFGGetNumResults", [](lua_State* L) -> int {
+        auto* gh = getGameHandler(L);
+        lua_Integer rows = 0;
+        if (gh) for (const auto& p : gh->getLfrPlayers()) if (!p.groupGuid || p.isGroupLeader) ++rows;
+        lua_pushinteger(L, rows);
+        lua_pushinteger(L, rows);
+        return 2;
+    }},
+    // name, level, areaName, className, comment, partyMembers, status, class, encountersTotal, encountersComplete,
+    // isIneligible, isLeader, isTank, isHealer, isDamage
+    {"SearchLFGGetResults", [](lua_State* L) -> int {
+        auto* gh = getGameHandler(L);
+        const lua_Integer index = luaL_optinteger(L, 1, 0);
+        if (!gh || index < 1) return luaReturnNil(L);
+        const auto& players = gh->getLfrPlayers();
+        const game::LfrBrowserPlayer* row = nullptr;
+        lua_Integer n = 0;
+        for (const auto& p : players) if ((!p.groupGuid || p.isGroupLeader) && ++n == index) { row = &p; break; }
+        if (!row) return luaReturnNil(L);
+        std::string comment = row->comment;
+        int members = 0;
+        if (row->groupGuid) {
+            for (const auto& p : players) if (p.groupGuid == row->groupGuid) ++members;
+            for (const auto& g : gh->getLfrGroups()) if (g.guid == row->groupGuid && !g.comment.empty()) comment = g.comment;
+        }
+        uint32_t complete = 0;
+        for (uint32_t bit = row->encounterMask; bit; bit &= bit - 1) ++complete;
+        const std::string& name = gh->lookupName(row->guid);
+        if (name.empty()) lua_pushnil(L); else lua_pushstring(L, name.c_str());
+        lua_pushinteger(L, row->level);
+        const std::string area = row->areaId ? gh->getAreaName(row->areaId) : std::string();
+        if (area.empty()) lua_pushnil(L); else lua_pushstring(L, area.c_str());
+        lua_pushstring(L, row->classId < 12 ? kLuaClasses[row->classId] : "");
+        lua_pushstring(L, comment.c_str());
+        lua_pushinteger(L, members);
+        lua_pushnil(L);                                     // status: AC sends none (LFG_UPDATE_FLAG_STATUS unset)
+        luaPushClassToken(L, row->classId);
+        lua_pushinteger(L, 0);                              // encountersTotal: the packet carries the killed mask alone
+        lua_pushinteger(L, static_cast<lua_Integer>(complete));
+        lua_pushboolean(L, 0);
+        lua_pushboolean(L, ((row->roles & 0x01) != 0 || row->isGroupLeader) ? 1 : 0);
+        lua_pushboolean(L, (row->roles & 0x02) != 0);
+        lua_pushboolean(L, (row->roles & 0x04) != 0);
+        lua_pushboolean(L, (row->roles & 0x08) != 0);
+        return 15;
+    }},
+    // name, level, relationship, className, areaName, comment, isLeader, isTank, isHealer, isDamage
+    {"SearchLFGGetPartyResults", [](lua_State* L) -> int {
+        auto* gh = getGameHandler(L);
+        const lua_Integer index = luaL_optinteger(L, 1, 0);
+        const lua_Integer partyIndex = luaL_optinteger(L, 2, 0);
+        if (!gh || index < 1 || partyIndex < 1) return luaReturnNil(L);
+        const auto& players = gh->getLfrPlayers();
+        const game::LfrBrowserPlayer* row = nullptr;
+        lua_Integer n = 0;
+        for (const auto& p : players) if ((!p.groupGuid || p.isGroupLeader) && ++n == index) { row = &p; break; }
+        if (!row || !row->groupGuid) return luaReturnNil(L);
+        const game::LfrBrowserPlayer* member = nullptr;
+        n = 0;
+        for (const auto& p : players) if (p.groupGuid == row->groupGuid && ++n == partyIndex) { member = &p; break; }
+        if (!member) return luaReturnNil(L);
+        const std::string& name = gh->lookupName(member->guid);
+        if (name.empty()) lua_pushnil(L); else lua_pushstring(L, name.c_str());
+        lua_pushinteger(L, member->level);
+        lua_pushnil(L);                                     // relationship (friend/guild): not carried
+        lua_pushstring(L, member->classId < 12 ? kLuaClasses[member->classId] : "");
+        const std::string area = member->areaId ? gh->getAreaName(member->areaId) : std::string();
+        if (area.empty()) lua_pushnil(L); else lua_pushstring(L, area.c_str());
+        lua_pushstring(L, member->comment.c_str());
+        lua_pushboolean(L, member->isGroupLeader ? 1 : 0);
+        lua_pushboolean(L, (member->roles & 0x02) != 0);
+        lua_pushboolean(L, (member->roles & 0x04) != 0);
+        lua_pushboolean(L, (member->roles & 0x08) != 0);
+        return 10;
+    }},
+    // Boss names per encounter need the dungeon's encounter list, which the packet does not index; left unanswered.
     {"SearchLFGGetEncounterResults", [](lua_State* L) -> int { return luaReturnNil(L); }},
-    {"SearchLFGGetJoinedID",       luaReturnZero},
-    {"SearchLFGJoin",              luaReturnNothing},
-    {"SearchLFGLeave",             luaReturnNothing},
+    {"SearchLFGGetJoinedID", [](lua_State* L) -> int {
+        auto* gh = getGameHandler(L);
+        lua_pushinteger(L, gh ? static_cast<lua_Integer>(gh->getLfrJoinedDungeon()) : 0);
+        return 1;
+    }},
+    // SearchLFGJoin(typeID, lfgID)
+    {"SearchLFGJoin", [](lua_State* L) -> int {
+        auto* gh = getGameHandler(L);
+        const lua_Integer lfgId = luaL_optinteger(L, 2, 0);
+        if (gh && lfgId > 0) gh->searchLfgJoin(static_cast<uint32_t>(lfgId));
+        return 0;
+    }},
+    {"SearchLFGLeave", [](lua_State* L) -> int {
+        if (auto* gh = getGameHandler(L)) gh->searchLfgLeave();
+        return 0;
+    }},
     };
 
     for (const auto& [name, func] : api) {

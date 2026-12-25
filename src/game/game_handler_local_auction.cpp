@@ -1,6 +1,7 @@
 #include "game/game_handler.hpp"
 #include "game/local_realm.hpp"
 #include "game/local_auction_catalog.hpp"
+#include "game/local_bags.hpp"
 #include "pipeline/asset_manager.hpp"
 #include "pipeline/dbc_loader.hpp"
 #include "core/logger.hpp"
@@ -13,7 +14,7 @@ const ItemSlot* GameHandler::localBagSlot(int index, uint64_t* guid) {
     if (guid) *guid=0;
     auto* realm=localAuctionRealm_?localAuctionRealm_():nullptr;
     const auto* player=realm?realm->localPlayer():nullptr;
-    if (!localExploration_ || !player || index<0 || index>=24) return nullptr;
+    if (!localExploration_ || !player || index<0 || index>=int(localBagSlots_.size())) return nullptr; // 4.1004 the bags' cells too
     const auto storageIndex=localInventoryIndex(*player,uint32_t(index));if(storageIndex>=player->inventory.size())return nullptr;
     const auto& stack=player->inventory[storageIndex];
     const auto* definition=realm->content().item(stack.itemId);
@@ -37,6 +38,16 @@ const ItemSlot* GameHandler::localBagSlot(int index, uint64_t* guid) {
     // the handle so a compacted bag cannot silently sell a different item.
     if (guid) *guid=(uint64_t(stack.itemId)<<16)|uint64_t(index+1);
     return &localBagSlots_[size_t(index)];
+}
+
+int GameHandler::localContainerCell(int bag, int slot) const {
+    auto* realm=localAuctionRealm_?localAuctionRealm_():nullptr;
+    const auto* player=realm?realm->localPlayer():nullptr;
+    if (!localExploration_ || !player || slot<1) return -1;
+    if (bag==0) return slot<=int(kLocalBackpackCells)?slot-1:-1;
+    if (bag==-2) return slot<=int(kLocalKeyringCells)?int(kLocalKeyringFirstCell)+slot-1:-1; // 4.1007 the keyring
+    if (bag<1 || bag>int(kLocalBagCount) || slot>int(localBagCells(*player,uint8_t(bag-1)))) return -1;
+    return int(localBagCell(uint8_t(bag-1),uint8_t(slot-1)));
 }
 
 void GameHandler::cacheLocalAuctionItem(uint32_t id) {
@@ -89,7 +100,8 @@ void GameHandler::refreshLocalAuctions(bool force) {
     if (!near || p.dead) {closeAuctionHouse(); return;}
     uint64_t hash=1469598103934665603ULL;
     const auto mix=[&](uint64_t v){hash=(hash^v)*1099511628211ULL;};
-    for (const auto& a:realm->auctions()) {mix(a.id);mix(a.highestBid);mix(a.bid);mix(a.buyout);mix(uint32_t(std::max(0.f,a.remainingSeconds)/60));}
+    mix(realm->auctionHouseFor(auctioneerGuid_));
+    for (const auto& a:realm->auctions()) {mix(a.id);mix(a.houseId);mix(a.highestBid);mix(a.bid);mix(a.buyout);mix(uint32_t(std::max(0.f,a.remainingSeconds)/60));}
     mix(realm->actionStatusRevision());
     if (!force && hash==localAuctionFingerprint_) return;
     localAuctionFingerprint_=hash;
@@ -99,8 +111,11 @@ void GameHandler::refreshLocalAuctions(bool force) {
     localAuctionNames_[p.guid]=p.name;
     const auto lower=[](std::string text) {for(char& c:text)c=char(std::tolower(static_cast<unsigned char>(c)));return text;};
     const auto needle=lower(localAuctionQuery_.name);
+    // AuctionHouseMgr::GetAuctionsMap(creature->GetFaction()): the browse, owner and bidder lists all come
+    // from the auctioneer's own house.
+    const uint8_t house=realm->auctionHouseFor(auctioneerGuid_);
     for (const auto& a:realm->auctions()) {
-        if (a.remainingSeconds<=0) continue;
+        if (a.remainingSeconds<=0 || a.houseId!=house) continue;
         localAuctionNames_[a.seller]=a.sellerName;
         cacheLocalAuctionItem(a.itemId);
         const auto* item=getItemInfo(a.itemId); if (!item) continue;

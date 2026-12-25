@@ -9,6 +9,8 @@
 #include <cstdlib>
 
 #include "core/env_flag.hpp"
+#include "rendering/gpu_lifetime_debug.hpp"
+#include "rendering/render_frame_counters.hpp" // 4.1504
 
 namespace wowee {
 namespace rendering {
@@ -28,6 +30,74 @@ struct AllocatedImage {
     VkExtent2D extent{};
     VkFormat format = VK_FORMAT_UNDEFINED;
 };
+
+// package 2: every direct allocation and release of a buffer, image, sampler,
+// descriptor pool or descriptor set in src/rendering goes through these, so the debug
+// lifetime accounting (gpu_lifetime_debug.hpp) sees all of them, not only the
+// createBuffer() helper's buffers. Release builds compile the accounting to nothing;
+// each wrapper is then the plain Vulkan/VMA call.
+inline VkResult trackedVmaCreateBuffer(VmaAllocator allocator, const VkBufferCreateInfo* bufferInfo,
+                                       const VmaAllocationCreateInfo* allocInfo, VkBuffer* buffer,
+                                       VmaAllocation* allocation, VmaAllocationInfo* info) {
+    const VkResult result = vmaCreateBuffer(allocator, bufferInfo, allocInfo, buffer, allocation, info);
+    if (result == VK_SUCCESS && buffer) WOWEE_GPU_LIFETIME(created(GpuResourceKind::Buffer, gpuHandleKey(*buffer)));
+    return result;
+}
+inline void trackedVmaDestroyBuffer(VmaAllocator allocator, VkBuffer buffer, VmaAllocation allocation) {
+    if (buffer != VK_NULL_HANDLE) WOWEE_GPU_LIFETIME(released(GpuResourceKind::Buffer, gpuHandleKey(buffer)));
+    vmaDestroyBuffer(allocator, buffer, allocation);
+}
+inline VkResult trackedVmaCreateImage(VmaAllocator allocator, const VkImageCreateInfo* imageInfo,
+                                      const VmaAllocationCreateInfo* allocInfo, VkImage* image,
+                                      VmaAllocation* allocation, VmaAllocationInfo* info) {
+    const VkResult result = vmaCreateImage(allocator, imageInfo, allocInfo, image, allocation, info);
+    if (result == VK_SUCCESS && image) WOWEE_GPU_LIFETIME(created(GpuResourceKind::Image, gpuHandleKey(*image)));
+    return result;
+}
+inline void trackedVmaDestroyImage(VmaAllocator allocator, VkImage image, VmaAllocation allocation) {
+    if (image != VK_NULL_HANDLE) WOWEE_GPU_LIFETIME(released(GpuResourceKind::Image, gpuHandleKey(image)));
+    vmaDestroyImage(allocator, image, allocation);
+}
+inline VkResult trackedVkCreateSampler(VkDevice device, const VkSamplerCreateInfo* info,
+                                       const VkAllocationCallbacks* callbacks, VkSampler* sampler) {
+    const VkResult result = vkCreateSampler(device, info, callbacks, sampler);
+    if (result == VK_SUCCESS && sampler) WOWEE_GPU_LIFETIME(created(GpuResourceKind::Sampler, gpuHandleKey(*sampler)));
+    return result;
+}
+inline void trackedVkDestroySampler(VkDevice device, VkSampler sampler, const VkAllocationCallbacks* callbacks) {
+    if (sampler != VK_NULL_HANDLE) WOWEE_GPU_LIFETIME(released(GpuResourceKind::Sampler, gpuHandleKey(sampler)));
+    vkDestroySampler(device, sampler, callbacks);
+}
+inline VkResult trackedVkCreateDescriptorPool(VkDevice device, const VkDescriptorPoolCreateInfo* info,
+                                              const VkAllocationCallbacks* callbacks, VkDescriptorPool* pool) {
+    const VkResult result = vkCreateDescriptorPool(device, info, callbacks, pool);
+    if (result == VK_SUCCESS && pool) WOWEE_GPU_LIFETIME(created(GpuResourceKind::DescriptorPool, gpuHandleKey(*pool)));
+    return result;
+}
+inline void trackedVkDestroyDescriptorPool(VkDevice device, VkDescriptorPool pool, const VkAllocationCallbacks* callbacks) {
+    if (pool != VK_NULL_HANDLE) WOWEE_GPU_LIFETIME(released(GpuResourceKind::DescriptorPool, gpuHandleKey(pool)));
+    vkDestroyDescriptorPool(device, pool, callbacks);
+}
+inline VkResult trackedVkAllocateDescriptorSets(VkDevice device, const VkDescriptorSetAllocateInfo* info,
+                                                VkDescriptorSet* sets) {
+    const VkResult result = vkAllocateDescriptorSets(device, info, sets);
+    if (result == VK_SUCCESS && info)
+        WOWEE_GPU_LIFETIME(descriptorSetsAllocated(gpuHandleKey(info->descriptorPool), info->descriptorSetCount));
+    return result;
+}
+inline VkResult trackedVkFreeDescriptorSets(VkDevice device, VkDescriptorPool pool, uint32_t count,
+                                            const VkDescriptorSet* sets) {
+    // A null entry in the list frees nothing (Vulkan allows it); only real sets count.
+    uint32_t real = 0;
+    for (uint32_t i = 0; sets && i < count; ++i) if (sets[i] != VK_NULL_HANDLE) ++real;
+    (void)real;
+    WOWEE_GPU_LIFETIME(descriptorSetsFreed(gpuHandleKey(pool), real));
+    return vkFreeDescriptorSets(device, pool, count, sets);
+}
+inline VkResult trackedVkResetDescriptorPool(VkDevice device, VkDescriptorPool pool, VkDescriptorPoolResetFlags flags) {
+    WOWEE_GPU_LIFETIME(descriptorPoolReset(gpuHandleKey(pool)));
+    return vkResetDescriptorPool(device, pool, flags);
+}
 
 // Destroying a handle and forgetting it, which the renderers do about two
 // hundred and twenty times between them.
@@ -58,13 +128,13 @@ inline void destroy(VkDevice device, VkDescriptorSetLayout& layout) {
 
 inline void destroy(VkDevice device, VkDescriptorPool& pool) {
     if (pool == VK_NULL_HANDLE) return;
-    vkDestroyDescriptorPool(device, pool, nullptr);
+    trackedVkDestroyDescriptorPool(device, pool, nullptr);
     pool = VK_NULL_HANDLE;
 }
 
 inline void destroy(VkDevice device, VkSampler& sampler) {
     if (sampler == VK_NULL_HANDLE) return;
-    vkDestroySampler(device, sampler, nullptr);
+    trackedVkDestroySampler(device, sampler, nullptr);
     sampler = VK_NULL_HANDLE;
 }
 
@@ -72,7 +142,7 @@ inline void destroy(VkDevice device, VkSampler& sampler) {
 /// the same fault as forgetting the handle.
 inline void destroy(VmaAllocator allocator, VkBuffer& buffer, VmaAllocation& allocation) {
     if (buffer == VK_NULL_HANDLE) return;
-    vmaDestroyBuffer(allocator, buffer, allocation);
+    trackedVmaDestroyBuffer(allocator, buffer, allocation); // 4.1500/4.1504 debug lifetime accounting
     buffer = VK_NULL_HANDLE;
     allocation = VK_NULL_HANDLE;
 }

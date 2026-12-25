@@ -2,6 +2,7 @@
 #include "ui/wotlk_button_style.hpp"
 #include "pipeline/asset_manager.hpp"
 #include "rendering/vk_context.hpp"
+#include "rendering/vk_utils.hpp" // 4.1510 the GPU lifetime tracking wrappers
 #include "core/logger.hpp"
 #include <imgui_impl_vulkan.h>
 #include <vulkan/vulkan.h>
@@ -49,9 +50,12 @@ struct WotlkGlue::Impl {
         const auto device = context->getDevice();
         if (t.descriptor && ImGui::GetCurrentContext() && ImGui::GetIO().BackendRendererUserData)
             ImGui_ImplVulkan_RemoveTexture(t.descriptor);
-        if (t.sampler) vkDestroySampler(device, t.sampler, nullptr);
+        if (t.sampler) rendering::trackedVkDestroySampler(device, t.sampler, nullptr);
         if (t.view) vkDestroyImageView(device, t.view, nullptr);
-        if (t.image) vkDestroyImage(device, t.image, nullptr);
+        if (t.image) { // 4.1510 tracked like vk_utils.hpp's wrappers (no raw vkCreateImage wrapper exists)
+            WOWEE_GPU_LIFETIME(released(rendering::GpuResourceKind::Image, rendering::gpuHandleKey(t.image)));
+            vkDestroyImage(device, t.image, nullptr);
+        }
         if (t.memory) vkFreeMemory(device, t.memory, nullptr);
         t = {};
     }
@@ -89,6 +93,7 @@ struct WotlkGlue::Impl {
         image.samples = VK_SAMPLE_COUNT_1_BIT; image.tiling = VK_IMAGE_TILING_OPTIMAL;
         image.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
         if (vkCreateImage(device, &image, nullptr, &texture.image) != VK_SUCCESS) { cleanup(); return false; }
+        WOWEE_GPU_LIFETIME(created(rendering::GpuResourceKind::Image, rendering::gpuHandleKey(texture.image))); // 4.1510
         vkGetImageMemoryRequirements(device, texture.image, &requirements);
         allocate.allocationSize = requirements.size;
         allocate.memoryTypeIndex = memoryType(physical, requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
@@ -123,7 +128,7 @@ struct WotlkGlue::Impl {
         sampler.magFilter = sampler.minFilter = VK_FILTER_LINEAR;
         sampler.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
         sampler.addressModeU = sampler.addressModeV = sampler.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-        if (vkCreateSampler(device, &sampler, nullptr, &texture.sampler) != VK_SUCCESS) return false;
+        if (rendering::trackedVkCreateSampler(device, &sampler, nullptr, &texture.sampler) != VK_SUCCESS) return false; // 4.1510
         texture.descriptor = ImGui_ImplVulkan_AddTexture(texture.sampler, texture.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         return texture.descriptor != VK_NULL_HANDLE;
     }

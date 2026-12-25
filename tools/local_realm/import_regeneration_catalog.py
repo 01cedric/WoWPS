@@ -33,7 +33,7 @@ def generate(dbcdir, item_sql, output, report):
         if mp5 or hp5:
             items.append((row['entry'], mp5, hp5))
     output.mkdir(parents=True, exist_ok=True)
-    notice = '// Generated source metadata; see docs/implementation_inventory/regeneration_source.json and assets/local_realm/NOTICE.txt.\n'
+    notice = '// Generated source metadata; see tools/local_realm/provenance/regeneration_source.json and assets/local_realm/NOTICE.txt.\n'
     (output/'local_regeneration_ratios_generated.inc').write_text(notice + '\n'.join(lines) + '\n')
     (output/'local_regeneration_items_generated.inc').write_text(notice + ''.join('{' + ','.join(map(str,r)) + '},\n' for r in sorted(items)))
     report.write_text(json.dumps({'repository':REPOSITORY,'sqlCommit':PINNED_COMMIT,

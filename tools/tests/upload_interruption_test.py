@@ -18,6 +18,8 @@ prefix=r'''
 #include <vector>
 #define LOG_ERROR(...) ((void)0)
 #define LOG_INFO(...) ((void)0)
+// 4.1504 the batch submit also feeds the per-frame cost counters.
+struct RenderFrameCounterSink{static RenderFrameCounterSink& instance(){static RenderFrameCounterSink s;return s;}void uploadBatch(uint64_t){}};
 static long failAfter=-1;
 void* operator new(size_t size){if(failAfter==0)throw std::bad_alloc();if(failAfter>0)--failAfter;if(auto*p=std::malloc(size?size:1))return p;throw std::bad_alloc();}
 void operator delete(void*p)noexcept{std::free(p);}void operator delete(void*p,size_t)noexcept{std::free(p);}

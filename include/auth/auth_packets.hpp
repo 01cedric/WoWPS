@@ -31,6 +31,49 @@ public:
     static network::Packet build(const std::string& account, const ClientInfo& info = ClientInfo());
 };
 
+// AUTH_RECONNECT_CHALLENGE - AzerothCore 4e80596 AuthSession::HandleReconnectChallenge reads the same
+// sAuthLogonChallenge_C as the logon challenge, under command 0x02.
+class ReconnectChallengePacket {
+public:
+    static network::Packet build(const std::string& account, const ClientInfo& info = ClientInfo());
+};
+
+// ReconnectChallengeCallback's answer: uint8 result; on WOW_SUCCESS the 16-byte reconnect proof (random) and the
+// 16-byte VersionChallenge. Unlike the logon answer there is no leading protocol byte.
+struct ReconnectChallengeResponse {
+    uint8_t result = 0xFF;
+    std::array<uint8_t, 16> reconnectProof{};
+    std::array<uint8_t, 16> versionChallenge{};
+    [[nodiscard]] bool isSuccess() const { return result == 0; }
+};
+class ReconnectChallengeResponseParser {
+public:
+    [[nodiscard]] static bool parse(network::Packet& packet, ReconnectChallengeResponse& response);
+};
+
+// AUTH_RECONNECT_PROOF - sAuthReconnectProof_C: uint8 R1[16], R2[20] = SHA1(login, R1, reconnectProof, K),
+// R3[20] = SHA1(R1, 20 zero bytes) (AuthSession::VerifyVersion's reconnect form), uint8 number_of_keys.
+class ReconnectProofPacket {
+public:
+    static network::Packet build(const std::array<uint8_t, 16>& R1, const std::vector<uint8_t>& R2,
+                                 const std::vector<uint8_t>& R3);
+    static std::vector<uint8_t> proofR2(const std::string& login, const std::array<uint8_t, 16>& R1,
+                                        const std::array<uint8_t, 16>& reconnectProof,
+                                        const std::vector<uint8_t>& sessionKey);
+    static std::vector<uint8_t> proofR3(const std::array<uint8_t, 16>& R1);
+};
+
+// HandleReconnectProof's answer: uint8 result; on WOW_SUCCESS a uint16 LoginFlags.
+struct ReconnectProofResponse {
+    uint8_t result = 0xFF;
+    uint16_t loginFlags = 0;
+    [[nodiscard]] bool isSuccess() const { return result == 0; }
+};
+class ReconnectProofResponseParser {
+public:
+    [[nodiscard]] static bool parse(network::Packet& packet, ReconnectProofResponse& response);
+};
+
 // LOGON_CHALLENGE response data
 struct LogonChallengeResponse {
     AuthResult result;
@@ -86,6 +129,9 @@ public:
 struct LogonProofResponse {
     uint8_t status;
     std::vector<uint8_t> M2;  // Server proof (20 bytes)
+    uint32_t accountFlags = 0;  // 4.1968 sAuthLogonProof_S
+    uint32_t surveyId = 0;
+    uint16_t loginFlags = 0;
 
     [[nodiscard]] bool isSuccess() const { return status == 0; }
 };

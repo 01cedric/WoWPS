@@ -82,6 +82,8 @@ struct InspectArenaTeam {
     uint32_t    seasonWins     = 0;
     std::string name;
     uint32_t    personalRating = 0;
+    uint32_t    rating         = 0; // 4.1556 the team's rating (MSG_INSPECT_ARENA_TEAMS)
+    uint32_t    playerGames    = 0; // 4.1556 the inspected member's season games
 };
 
 struct InspectResult {
@@ -182,6 +184,7 @@ struct AvailableBgInfo {
     uint32_t minLevel         = 0;
     uint32_t maxLevel         = 0;
     std::vector<uint32_t> instanceIds;
+    uint64_t battlemasterGuid = 0;   // 4.1508 3.3.5a: the list's battlemaster (0 from the PvP panel)
 };
 
 struct BgPlayerScore {
@@ -204,12 +207,18 @@ struct BgPlayerScore {
     /// names are not on the wire - this used to read one before each value and
     /// took every value after the first from the wrong offset.
     std::vector<std::pair<std::string, uint32_t>> bgStats;
+    uint8_t classId=0,raceId=0; // Native historical identity; external wire unknown stays zero.
 };
 
 struct ArenaTeamScore {
     std::string teamName;
     uint32_t    ratingChange = 0;
     uint32_t    newRating    = 0;
+    uint32_t    ratingBefore = 0;
+    bool hasRatingBefore=false;
+    uint32_t    matchmakerRating = 0;     // 4.1552 WotLK MSG_PVP_LOG_DATA's third rating field
+    bool hasMatchmakerRating=false;
+    bool hasRatingData=true; // Preserve existing external parser; native unrated sets false.
 };
 
 struct BgScoreboardData {
@@ -266,6 +275,9 @@ struct PetitionSignature {
 struct PetitionInfo {
     uint64_t petitionGuid = 0;
     uint64_t ownerGuid = 0;
+    /// AzerothCore's Petition::petitionId, from SMSG_PETITION_SHOW_SIGNATURES. The query reply names the charter
+    /// by this id (and its owner), never by the item guid, so the reply is matched on it.
+    uint32_t petitionId = 0;
     std::string guildName;
     uint32_t signatureCount = 0;
     /// How many signatures the charter needs. Only SMSG_PETITION_QUERY_RESPONSE
@@ -331,6 +343,44 @@ struct LfgReward {
     uint32_t money = 0;
     uint32_t experience = 0;
     std::vector<LfgRewardItem> items;
+};
+
+/// 4.1498 SMSG_LFG_PARTY_INFO (WorldSession::HandleLfgPartyLockInfoRequestOpcode, BuildPartyLockDungeonBlock): the
+/// locked dungeons of each other party member, keyed by dungeon id (the entry's type byte stripped).
+struct LfgPartyLock {
+    uint64_t guid = 0;
+    std::unordered_map<uint32_t, uint32_t> locks;
+};
+
+/// 4.1498 the raid browser (SMSG_UPDATE_LFG_LIST, LFGMgr::RBPacketAppendPlayer / RBPacketAppendGroup). One row per
+/// searching player or raid member; the LFG_UPDATE_FLAG_* bits say which fields the server filled.
+struct LfrBrowserPlayer {
+    uint64_t guid = 0;
+    uint32_t flags = 0;
+    uint8_t level = 0, classId = 0, race = 0;
+    uint8_t talents[3] = {0, 0, 0};
+    uint32_t armor = 0, spellDamage = 0, spellHeal = 0;
+    uint32_t critMelee = 0, critRanged = 0, critSpell = 0;
+    float mp5 = 0.0f, mp5Combat = 0.0f;
+    uint32_t attackPower = 0, agility = 0, health = 0, mana = 0;
+    bool online = false;            // AC sends this in the talent-points slot
+    float avgItemLevel = 0.0f;
+    uint32_t defense = 0, dodge = 0, block = 0, parry = 0, haste = 0, expertise = 0;
+    std::string comment;
+    bool isGroupLeader = false;     // LFG_UPDATE_FLAG_GROUPLEADER: the byte is the leader's "is LFM" flag
+    uint64_t groupGuid = 0;
+    uint8_t roles = 0;              // PLAYER_ROLE_* (1 leader, 2 tank, 4 healer, 8 damage)
+    uint32_t areaId = 0;
+    uint64_t instanceGuid = 0;
+    uint32_t encounterMask = 0;
+};
+struct LfrBrowserGroup {
+    uint64_t guid = 0;
+    uint32_t flags = 0;
+    std::string comment;
+    uint8_t roles[3] = {0, 0, 0};
+    uint64_t instanceGuid = 0;
+    uint32_t encounterMask = 0;
 };
 
 /// One row of the dungeon-ready dialog: who the proposal is offering, and

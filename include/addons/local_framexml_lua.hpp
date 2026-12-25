@@ -78,12 +78,17 @@ end
 wrap('GetQuestItemInfo',function(kind,i)return reward(rewardAt(quest(),kind,i))end)
 wrap('GetQuestItemLink',function(kind,i)local r=rewardAt(quest(),kind,i);if r then return 'item:'..r.id end end)
 for _,n in ipairs({'GetNumQuestItems','GetQuestMoneyToGet','GetRewardHonor','GetRewardTalents','GetRewardArenaPoints',
-    'GetQuestLogRequiredMoney','GetQuestLogRewardHonor','GetQuestLogRewardTalents','GetQuestLogRewardArenaPoints','GetNumQuestLogRewardFactions'}) do wrap(n,function()return 0 end)end
+    'GetQuestLogRequiredMoney','GetNumQuestLogRewardFactions'}) do wrap(n,function()return 0 end)end
 for _,n in ipairs({'GetRewardSpell','GetQuestRewardSpell','GetQuestRewardTitle','GetQuestLogRewardSpell','GetQuestLogRewardTitle'}) do wrap(n,function()end)end
 wrap('GetNumQuestLogEntries',function()return #state().log,#state().log end)
-wrap('GetQuestLogTitle',function(i)local q=logQuest(i);if q then return q.title,q.level,nil,0,false,false,q.complete and 1 or nil,false,q.id,false end end)
+wrap('GetQuestLogTitle',function(i)local q=logQuest(i);if q then return q.title,q.level,nil,0,false,false,q.failed and -1 or (q.complete and 1 or nil),false,q.id,false end end) -- 4.1025 a failed quest
 wrap('GetQuestLogQuestText',function()local q=logQuest();return text(q and q.description),objectives(q)end)
 wrap('GetQuestLogSelection',function()return logSelection end)
+-- 4.1050 the timed quest's seconds left and the reward's honor, talents and arena points.
+wrap('GetQuestLogTimeLeft',function()local q=logQuest();return q and q.timeLeft end)
+wrap('GetQuestLogRewardHonor',function()local q=logQuest();return q and q.rewardHonor or 0 end)
+wrap('GetQuestLogRewardTalents',function()local q=logQuest();return q and q.rewardTalents or 0 end)
+wrap('GetQuestLogRewardArenaPoints',function()local q=logQuest();return q and q.rewardArena or 0 end)
 wrap('SelectQuestLogEntry',function(i)logSelection=math.max(1,math.min(i or 1,#state().log))end)
 wrap('GetNumQuestLeaderBoards',function(i)local q=logQuest(i);return q and #q.objectives or 0 end)
 wrap('GetQuestLogLeaderBoard',function(i,index)local q=logQuest(index);local o=q and q.objectives[i];if o then return o.text..': '..o.done..' / '..o.count,o.type,o.done>=o.count end end)
@@ -94,7 +99,9 @@ wrap('GetQuestLogRewardInfo',function(i)return reward(fixed(logQuest())[i])end)
 wrap('GetNumQuestLogChoices',function()return #choices(logQuest()) end)
 wrap('GetQuestLogChoiceInfo',function(i)return reward(choices(logQuest())[i])end)
 wrap('GetQuestLogItemLink',function(kind,i)local r=rewardAt(logQuest(),kind,i);if r then return 'item:'..r.id end end)
-wrap('GetQuestLogPushable',function()return false end)
+-- 4.1005 Player::CanShareQuest of the selected log quest, in a group; QuestLogPushQuest sends it (CMSG_PUSHQUESTTOPARTY).
+wrap('GetQuestLogPushable',function()local q=logQuest();return q and q.sharable and not q.complete and (GetNumPartyMembers and GetNumPartyMembers()>0) or false end)
+wrap('QuestLogPushQuest',function()local q=logQuest();if q then return cmd('quest_push',q.id) end end)
 wrap('SetAbandonQuest',function()local q=logQuest();abandon=q and q.id or 0 end)
 wrap('GetAbandonQuestName',function()local q=quest(abandon);return q and q.title or '' end)
 wrap('AbandonQuest',function()if abandon~=0 then cmd('abandon',abandon)end end)
@@ -132,14 +139,34 @@ wrap('GetQuestLogSpecialItemInfo',function()end)
 wrap('GetQuestLogSpecialItemCooldown',function()return 0,0,0 end)
 wrap('GetQuestLink',function(i)local q=logQuest(i);if q then return '|cffffff00|Hquest:'..q.id..':'..q.level..'|h['..q.title..']|h|r' end end)
 WoWPS_RefreshLocalQuestTracking()
-wrap('GetContainerNumSlots',function(b)return b==0 and 24 or 0 end)
-wrap('GetContainerNumFreeSlots',function(b)local used=0;for _,v in pairs(state().bags)do if v then used=used+1 end end;return b==0 and math.max(0,24-used) or 0,0 end)
-local function bag(b,i)return b==0 and state().bags[i] or nil end
+-- 4.1004 the 16-slot backpack (container 0) and the four bags (1-4): a container slot's global cell, 1-based
+-- (the backpack's 1-16, then 16 + (bag - 1) * 36 + slot), as the published `bags` table is keyed.
+function WoWPS_BagCell(b,i)
+    if type(b)~='number' or type(i)~='number' or i%1~=0 or i<1 then return nil end
+    if b==0 then return i<=16 and i or nil end
+    if b==-2 then return i<=32 and 160+i or nil end -- 4.1007 KEYRING_CONTAINER
+    local c=state() and state().containers and state().containers[b]
+    if b>=1 and b<=4 and c and i<=c.slots then return 16+(b-1)*36+i end
+end
+local function containerSlots(b)if b==0 then return 16 end;if b==-2 then return 32 end;local c=state().containers[b];return c and c.slots or 0 end
+wrap('GetContainerNumSlots',function(b)if type(b)~='number' or (b<0 and b~=-2) or b>4 then return 0 end;return containerSlots(b)end)
+wrap('GetContainerNumFreeSlots',function(b)
+    if b==-2 then local free=0;for i=1,32 do if not state().bags[160+i] then free=free+1 end end;return free,256 end
+    if type(b)~='number' or b<0 or b>4 then return 0,0 end
+    local free=0;for i=1,containerSlots(b)do if not state().bags[WoWPS_BagCell(b,i)] then free=free+1 end end
+    local c=b>0 and state().containers[b];return free,c and c.family or 0
+end)
+wrap('GetBagName',function(b)if b==0 then return 'Backpack' end;local c=type(b)=='number' and state().containers[b];return c and c.name or nil end)
+local function bag(b,i)local cell=WoWPS_BagCell(b,i);return cell and state().bags[cell] or nil end
 wrap('GetContainerItemInfo',function(b,i)local v=bag(b,i);if v then return icon(v),v.count,false,1,false,false,'item:'..v.id end end)
 wrap('GetContainerItemLink',function(b,i)local v=bag(b,i);if v then return 'item:'..v.id end end)
 wrap('GetContainerItemID',function(b,i)local v=bag(b,i);return v and v.id end)
 wrap('GetContainerItemCooldown',function()return 0,0,1 end)
-wrap('UseContainerItem',function(b,i)local v=bag(b,i);if v then cmd(v.equip~=0 and 'equip' or 'use',v.id)end end)
+wrap('UseContainerItem',function(b,i)local v=bag(b,i);if v then
+    -- 4.1004 a bag goes into the first empty bag slot (Player::CanEquipItem's search of the bag slots).
+    if v.bag then for k=1,4 do if not state().containers[k] then return cmd('bag_equip',WoWPS_BagCell(b,i),k-1) end end;return false end
+    if v.readable then return cmd('read_item',v.id) end -- 4.1027 a readable item opens its text
+    cmd(v.equip~=0 and 'equip' or 'use',v.id)end end)
 -- Retail functions are defined by later FrameXML files. Bind these hooks
 -- only after the source load, never to an auto-created missing-API stub.
 local mapHook,bagHook
@@ -218,7 +245,9 @@ wrap('StartAttack',function()cmd('attack')end)
 wrap('AttackTarget',function()cmd('attack')end)
 wrap('StopAttack',function()cmd('stop')end)
 wrap('SpellStopCasting',function()cmd('cancelcast')end)
-wrap('Logout',function()cmd('logout')end)
+for _,name in ipairs({'Logout','Quit','ForceLogout','ForceQuit'}) do
+    wrap(name,function()cmd('logout')end)
+end
 wrap('RepopMe',function()cmd('respawn')end)
 wrap('RetrieveCorpse',function()return cmd('reclaimcorpse')end)
 -- A ghost is distinct from an unreleased corpse. Preserve normal API
@@ -249,24 +278,159 @@ wrap('GetShapeshiftFormInfo',function(i)local f=(state().forms or {})[i];if f th
 wrap('CastShapeshiftForm',function(i)local f=(state().forms or {})[i];if not f then return end;if f.active and f.form<17 then cmd('cancelform',f.id)else cmd('cast',f.id)end end)
 wrap('CancelShapeshiftForm',function()cmd('cancelform',state().formSpell or 0)end)
 wrap('GetShapeshiftFormCooldown',function(i)local f=(state().forms or {})[i];local s=f and spell(f.id);local d=s and s.cooldown or 0;return d>0 and state().time or 0,d,1 end)
--- Use compact authority metadata, never reload the full Spell.dbc merely to
--- construct the companion tab after learning one local mount.
-local function mounts()
-    local out={};for _,s in ipairs(state().spells)do if s.mountDisplay and s.mountDisplay>0 then out[#out+1]=s end end
-    table.sort(out,function(a,b)return a.name<b.name end);return out
+-- Index the learned collection once per published book. WotLK model frames
+-- take a creature entry, while spell buttons and cooldowns use spell IDs.
+local function companions(kind)
+    local t=state()
+    if not t.collections then
+        local c={MOUNT={},CRITTER={}}
+        for _,s in ipairs(t.spells or {}) do
+            local k=(s.mountCreature or 0)>0 and 'MOUNT' or (s.companionEntry or 0)>0 and 'CRITTER'
+            if k then local a=c[k];a[#a+1]=s end
+        end
+        for _,a in pairs(c)do
+            table.sort(a,function(x,y)if x.name==y.name then return x.id<y.id end return x.name<y.name end)
+        end
+        t.collections=c
+    end
+    return t.collections[kind] or {}
 end
-wrap('GetNumCompanions',function(kind)return kind=='MOUNT' and #mounts() or 0 end)
+wrap('HasPetUI',function() return state().controlledPet or false,state().hunterPet or false end)
+wrap('GetNumCompanions',function(kind)return #companions(kind)end)
 wrap('GetCompanionInfo',function(kind,index)
-    local s=kind=='MOUNT' and mounts()[index];if s then return s.mountDisplay,s.name,s.id,s.icon,state().mountedSpell==s.id end
+    local s=companions(kind)[index]
+    if not s then return end
+    if kind=='MOUNT' then return s.mountCreature,s.name,s.id,s.icon,state().mountedSpell==s.id end
+    return s.companionEntry,s.name,s.id,s.icon,state().critter==s.companionEntry
 end)
-wrap('GetCompanionCooldown',function()return 0,0,1 end)
-wrap('CallCompanion',function(kind,index)local s=kind=='MOUNT' and mounts()[index];if s then cmd('cast',s.id)end end)
-wrap('DismissCompanion',function(kind)if kind=='MOUNT' then cmd('dismount')end end)
+wrap('GetCompanionCooldown',function(kind,index)
+    local s=companions(kind)[index]
+    if not s then return 0,0,0 end
+    local d=s.cooldown or 0
+    return d>0 and state().time or 0,d,1
+end)
+wrap('CallCompanion',function(kind,index)
+    local s=companions(kind)[index]
+    if s and not state().dead then return cmd('cast',s.id) end
+end)
+wrap('DismissCompanion',function(kind)
+    if kind=='MOUNT' and (state().mountedSpell or 0)>0 then return cmd('dismount') end
+    if kind=='CRITTER' then
+        for _,s in ipairs(companions(kind))do
+            if s.companionEntry==state().critter then return cmd('cast',s.id) end
+        end
+    end
+end)
+-- Keep the MPQ character panel reachable for a new character. Empty pages
+-- show no models or summon actions; learning the first spell reuses SetTab.
+local hookedPets=false
+function WoWPS_LocalPetPanel(tab)
+    if not state() or not rawget(_G,'PetPaperDollFrame') or not rawget(_G,'CharacterFrameTab2') then return end
+    local f=PetPaperDollFrame
+    local page=PetPaperDollFrameCompanionFrame
+    if not hookedPets then
+        local available=rawget(_G,'PetPaperDollFrame_UpdateIsAvailable')
+        local update=rawget(_G,'PetPaperDollFrame_UpdateTabs')
+        local selectTab=rawget(_G,'PetPaperDollFrame_SetTab')
+        if not (available and update and selectTab and page) then return end
+        hookedPets=true
+        local model=rawget(_G,'CompanionModelFrame')
+        if model and model.SetCreature then
+            local setModel=model.SetCreature
+            model.SetCreature=function(self,id)
+                if state() then
+                    for _,s in ipairs(companions(page.mode))do
+                        if id==s.mountCreature or id==s.companionEntry then
+                            return setModel(self,page.mode=='MOUNT' and s.mountDisplay or s.companionDisplay or 0)
+                        end
+                    end
+                end
+                return setModel(self,id)
+            end
+        end
+        PetPaperDollFrame_UpdateIsAvailable=function()
+            if not state() then return available() end
+            f.hidden=false
+            CharacterFrameTab2:Show()
+            CharacterFrameTab3:SetPoint('LEFT',CharacterFrameTab2,'RIGHT',-16,0)
+        end
+        PetPaperDollFrame_SetTab=function(id)
+            if not state() then return selectTab(id) end
+            local kind=id==3 and 'MOUNT' or 'CRITTER'
+            if id==1 and HasPetUI() then return selectTab(1) end
+            if id~=3 then id=2 end
+            local field=id==3 and 'idMount' or 'idCritter'
+            local first=GetCompanionInfo(kind,1)
+            if first then
+                local found=false
+                for i=1,GetNumCompanions(kind) do if GetCompanionInfo(kind,i)==page[field] then found=true;break end end
+                if not found then page[field]=first end
+                CompanionSummonButton:Enable()
+                for i=1,(NUM_COMPANIONS_PER_PAGE or 12)do
+                    local b=rawget(_G,'CompanionButton'..i)
+                    if b then b:Show() end
+                end
+                CompanionModelFrame:Show()
+                return selectTab(id)
+            end
+            f.selectedTab=id;page.mode=kind;page[field]=nil
+            PetPaperDollFramePetFrame:Hide();page:Show()
+            PetNameText:SetText(id==3 and MOUNTS or COMPANIONS)
+            for i=1,(NUM_COMPANIONS_PER_PAGE or 12)do
+                local b=rawget(_G,'CompanionButton'..i)
+                if b then b.creatureID=nil;b:Hide() end
+            end
+            CompanionModelFrame:Hide();CompanionSummonButton:Disable()
+            CompanionSelectedName:SetText(id==3 and 'No mounts learned' or 'No companions learned')
+            CompanionPrevPageButton:Disable();CompanionNextPageButton:Disable()
+            for i=1,3 do
+                local b=_G['PetPaperDollFrameTab'..i]
+                if i==id then PanelTemplates_SelectTab(b) else PanelTemplates_DeselectTab(b) end
+            end
+        end
+        PetPaperDollFrame_UpdateTabs=function()
+            if not state() then return update() end
+            PetPaperDollFrame_UpdateIsAvailable()
+            if not f:IsVisible() then return end
+            local prev
+            for i=1,3 do
+                local b=_G['PetPaperDollFrameTab'..i]
+                if i==1 and not HasPetUI() then b:Hide()
+                else
+                    b:ClearAllPoints()
+                    if prev then b:SetPoint('LEFT',prev,'RIGHT',0,0) else b:SetPoint('TOPLEFT',page,'TOPLEFT',70,-39) end
+                    b:Show();prev=b
+                end
+            end
+            PetPaperDollFrame_SetTab(f.selectedTab or (HasPetUI() and 1 or GetNumCompanions('CRITTER')>0 and 2 or 3))
+        end
+    end
+    PetPaperDollFrame_UpdateIsAvailable()
+    if tab and not f:IsVisible() then ToggleCharacter('PetPaperDollFrame') end
+    if tab then PetPaperDollFrame_SetTab(tab)
+    elseif f:IsVisible() then PetPaperDollFrame_UpdateTabs() end
+end
 wrap('Dismount',function()cmd('dismount')end)
 wrap('IsMounted',function()return (state().mountedSpell or 0)~=0 end)
-wrap('GetNumSpellTabs',function()return 1 end)
-wrap('GetSpellTabInfo',function(i)if i==1 then local n=#state().spells;return 'Spells','Interface\\Icons\\INV_Misc_Book_09',0,n,0,n end return '','',0,0,0,0 end)
-wrap('GetSpellName',function(i)local s=spell(i,true);if s then return s.name,'' end end)
+-- 4.1489 the published skill line tabs (General, then the class lines); the slots of state().spells follow them.
+wrap('GetNumSpellTabs',function()local t=state().spellTabs;return t and math.max(#t,1) or 1 end)
+wrap('GetSpellTabInfo',function(i)
+    local tabs=state().spellTabs
+    if not tabs or #tabs==0 then if i==1 then local n=#state().spells;return 'General','Interface\\Icons\\INV_Misc_Book_09',0,n,0,n end return '','',0,0,0,0 end
+    local offset=0
+    for n=1,#tabs do local t=tabs[n];if n==i then return t.name,t.icon,offset,t.count,offset,t.count end;offset=offset+t.count end
+    return '','',0,0,0,0
+end)
+local function bookName(i)
+    local s=spell(i,true)
+    if s then return s.name,s.rank or '' end
+end
+wrap('GetSpellName',bookName)
+wrap('GetSpellBookItemName',bookName)
+wrap('GetSpellBookItemInfo',function(i)
+    local s=spell(i,true)
+    if s then return 'SPELL',s.id end
+end)
 wrap('GetSpellTexture',function(i,b)local s=spell(i,b);return s and s.icon end)
 wrap('GetSpellCooldown',function(i,b)local s=spell(i,b);local d=s and s.cooldown or 0;return d>0 and state().time or 0,d,1 end)
 local function usableSpell(s)
@@ -352,8 +516,20 @@ wrapAction('GetActionCount',function(online,i)
     return 0
 end)
 wrap('IsConsumableAction',function()return false end)
-wrap('IsCurrentAction',function()return false end)
-wrap('IsAutoRepeatAction',function()return false end)
+-- 4.1002 the cast or next-swing spell in the slot, or the melee slot while auto attacking; the auto shot repeating.
+wrapAction('IsCurrentAction',function(online,i)
+    local s=action(i);local st=state()
+    if s then return s.id==st.castingSpell or s.id==st.nextSwingSpell or (s.id==6603 and st.autoAttack) or false end
+    if meleeSlot(i) then return st.autoAttack or false end
+    if barSlot(i) and online then return online(i) end
+    return false
+end)
+wrapAction('IsAutoRepeatAction',function(online,i)
+    local s=action(i);local st=state()
+    if s then return st.autoRepeat and (s.id==st.autoRepeatSpell or s.id==75) or false end
+    if barSlot(i) and online then return online(i) end
+    return false
+end)
 wrapAction('IsUsableAction',function(online,i)
     local s=action(i)
     if not s and barSlot(i) and online then return online(i) end

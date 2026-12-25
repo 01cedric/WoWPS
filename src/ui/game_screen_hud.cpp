@@ -404,6 +404,15 @@ void GameScreen::updateCharacterTextures(game::Inventory& inventory) {
         }
     }
 
+    // a worn Guild Tabard shows the guild's emblem.
+    {
+        const auto& tabard = inventory.getEquipSlot(game::EquipSlot::TABARD);
+        std::array<uint8_t,5> emblem{};
+        if (!tabard.empty() && tabard.item.itemId == pipeline::kGuildTabardItemId)
+            if (auto* gh = app.getGameHandler(); gh && gh->localGuildEmblem(emblem))
+                pipeline::appendGuildTabardLayers(*assetManager, emblem, regionLayers);
+    }
+
     // Re-composite: base skin + underwear + equipment regions
     // Clear composite cache first to prevent stale textures from being reused
     charRenderer->clearCompositeCache();
@@ -1707,6 +1716,10 @@ void GameScreen::takeScreenshot() {
         sysMsg.language = game::ChatLanguage::UNIVERSAL;
         sysMsg.message = "Screenshot saved: " + path;
         services_.gameHandler->addLocalChatMessage(sysMsg);
+        // WorldFrame.lua's SCREENSHOT_SUCCEEDED / _FAILED show "Screen captured" or the failure.
+        services_.gameHandler->fireAddonEvent("SCREENSHOT_SUCCEEDED", {});
+    } else if (services_.gameHandler) {
+        services_.gameHandler->fireAddonEvent("SCREENSHOT_FAILED", {});
     }
 }
 

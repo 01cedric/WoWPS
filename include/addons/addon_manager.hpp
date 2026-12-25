@@ -120,6 +120,14 @@ private:
     [[nodiscard]] std::vector<std::string> deferredAddonGlobals() const;
 
     bool loadAddon(const TocFile& addon);
+    /// The addon whose files are running, for their `...` (executeSourceFile).
+    std::string currentAddon_;
+    /// Whether every addon this one names in RequiredDeps/Dependencies/Dep*
+    /// is enabled and loaded; `missing` names the first one that is not.
+    bool requiredDepsLoaded(const TocFile& addon, std::string& missing) const;
+    std::set<std::string> loadedAddons_;
+    /// Addons whose .toc says `## DefaultState: disabled`: off until enabled.
+    std::set<std::string> defaultDisabled_;
     [[nodiscard]] std::string getSavedVariablesPath(const TocFile& addon) const;
     [[nodiscard]] std::string getSavedVariablesPerCharacterPath(const TocFile& addon) const;
     std::string characterName_;

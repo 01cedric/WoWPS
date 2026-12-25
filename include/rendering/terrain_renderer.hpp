@@ -8,6 +8,9 @@
 #include "rendering/shadow_params.hpp"
 
 #include "pipeline/terrain_mesh.hpp"
+#include "pipeline/wdl_loader.hpp"
+#include "rendering/distant_terrain_mesh.hpp"
+#include "rendering/vk_utils.hpp"
 #include "pipeline/blp_loader.hpp"
 #include "rendering/camera.hpp"
 #include <vulkan/vulkan.h>
@@ -52,15 +55,12 @@ struct TerrainChunkGPU {
     VkTexture* baseTexture = nullptr;
     VkTexture* layerTextures[3] = {nullptr, nullptr, nullptr};
     VkTexture* alphaTextures[3] = {nullptr, nullptr, nullptr};
+    // MCSH baked shadow (set 1 binding 8): a deduplicated 64x64 R8 mask from
+    // the alpha cache, or the shared 1x1 zero texture when the chunk has none.
+    VkTexture* shadowTexture = nullptr;
 #ifdef WOWEE_PS4
-    // PS4: two or three non-trivial 64x64 layer masks share one RGBA image.
-    // Each binding receives a small swizzled image view whose .r component
-    // selects R/G/B, so terrain.frag.spv remains byte-for-byte unchanged.
-    // This removes two expensive VMA image allocations on the common
-    // three-layer chunk path while preserving the authored alpha bytes.
+    // Consecutive overlay masks share the RGB channels of binding 4.
     std::unique_ptr<VkTexture> alphaPackTexture;
-    VkImageView alphaPackViews[3] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
-    VkSampler alphaPackSampler = VK_NULL_HANDLE;
 #endif
     int layerCount = 0;
 
@@ -119,6 +119,14 @@ public:
                                 int& chunkIndex, int maxChunksPerCall = 16);
 
     void removeTile(int tileX, int tileY);
+
+    /// The map's WDL far terrain (distant_terrain_mesh.hpp), drawn after the
+    /// resident chunks for every tile whose ADT is not resident, out to the
+    /// view distance. Replaces the previous map's; an empty WDL clears it.
+    void setDistantTerrain(const pipeline::WDLTerrain& wdl);
+    void clearDistantTerrain();
+    [[nodiscard]] size_t distantTileCount() const { return distantTiles_.size(); }
+    [[nodiscard]] uint32_t distantTilesDrawn() const { return distantTilesDrawn_; }
     // Nonblocking orphan-mask reclamation; retries while uploads are pending.
     void cleanupUnusedAlphaTextures();
 
@@ -206,10 +214,7 @@ private:
                            int tileX, int tileY, int chunkX, int chunkY);
 
 #ifdef WOWEE_PS4
-    bool createPackedAlphaTexture(
-        TerrainChunkGPU& gpuChunk,
-        const std::array<TerrainAlphaCache<VkTexture>::Mask, 3>& masks,
-        const std::array<bool, 3>& packed);
+    bool createPackedAlphaTexture(TerrainChunkGPU& gpuChunk, const struct TerrainLayerPlan& plan);
 #endif
 
     /// Allocate and fill a chunk's params UBO. False means the allocation
@@ -224,6 +229,15 @@ private:
     VkPipeline pipeline = VK_NULL_HANDLE;
     VkPipeline wireframePipeline = VK_NULL_HANDLE;
     VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
+    // WDL far terrain: same layout (set 0 only is read), its own pipeline and buffers.
+    VkPipeline distantPipeline_ = VK_NULL_HANDLE;
+    AllocatedBuffer distantVB_{};
+    AllocatedBuffer distantIB_{};
+    std::vector<DistantTerrainTile> distantTiles_;
+    std::unordered_set<int> residentTileScratch_;
+    uint32_t distantTilesDrawn_ = 0;
+    bool buildDistantPipeline(VkDevice device);
+    void renderDistantTerrain(VkCommandBuffer cmd, const Camera& camera);
     VkDescriptorSetLayout materialSetLayout = VK_NULL_HANDLE;
 
     // Shadow pipeline

@@ -473,8 +473,9 @@ void M2Renderer::renderM2Ribbons(VkCommandBuffer cmd, VkDescriptorSet perFrameSe
 
             // Select blend pipeline based on material blend mode
             bool additive = false;
-            if (em.materialIndex < gpu.batches.size()) {
-                additive = (gpu.batches[em.materialIndex].blendMode >= 3);
+            // the ribbon's own M2Material blend mode (resolved at upload), not a skin batch's.
+            if (ri < gpu.ribbonBlendModes.size()) {
+                additive = (gpu.ribbonBlendModes[ri] >= 3);
             }
             VkPipeline pipe = additive ? ribbonAdditivePipeline_ : ribbonPipeline_;
 
@@ -583,16 +584,16 @@ void M2Renderer::renderM2Ribbons(VkCommandBuffer cmd, VkDescriptorSet perFrameSe
     VkPipeline lastPipe = VK_NULL_HANDLE;
     for (const auto& dc : draws) {
         if (dc.pipeline != lastPipe) {
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, dc.pipeline);
-            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+            countedCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, dc.pipeline);
+            countedCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                     ribbonPipelineLayout_, 0, 1, &perFrameSet, 0, nullptr);
             lastPipe = dc.pipeline;
         }
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+        countedCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                 ribbonPipelineLayout_, 1, 1, &dc.texSet, 0, nullptr);
         VkDeviceSize offset = 0;
         vkCmdBindVertexBuffers(cmd, 0, 1, &ribbonVB_, &offset);
-        vkCmdDraw(cmd, dc.vertexCount, 1, dc.firstVertex, 0);
+        countedCmdDraw(cmd, dc.vertexCount, 1, dc.firstVertex, 0);
     }
 }
 
@@ -823,7 +824,7 @@ void M2Renderer::renderM2Particles(VkCommandBuffer cmd, VkDescriptorSet perFrame
     if (totalParticles == 0) return;
 
     // Bind per-frame set (set 0) for particle pipeline
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+    countedCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                             particlePipelineLayout_, 0, 1, &perFrameSet, 0, nullptr);
 
     VkDeviceSize vbOffset = 0;
@@ -872,11 +873,11 @@ void M2Renderer::renderM2Particles(VkCommandBuffer cmd, VkDescriptorSet perFrame
                                       particleAdditivePipeline_)
             ? particleAdditivePipeline_ : particlePipeline_;
         if (desiredPipeline != currentPipeline) {
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, desiredPipeline);
+            countedCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, desiredPipeline);
             currentPipeline = desiredPipeline;
         }
 
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+        countedCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                 particlePipelineLayout_, 1, 1, &texSet, 0, nullptr);
 
         // Push constants: tileCount + alphaKey
@@ -891,7 +892,7 @@ void M2Renderer::renderM2Particles(VkCommandBuffer cmd, VkDescriptorSet perFrame
         memcpy(vb + firstVertex * m2particles::kFloatsPerParticle,
                group.vertexData.data(),
                count * m2particles::kFloatsPerParticle * sizeof(float));
-        vkCmdDraw(cmd, static_cast<uint32_t>(count), 1,
+        countedCmdDraw(cmd, static_cast<uint32_t>(count), 1,
                   static_cast<uint32_t>(firstVertex), 0);
         written += count;
     }
@@ -923,8 +924,8 @@ void M2Renderer::renderSmokeParticles(VkCommandBuffer cmd, VkDescriptorSet perFr
         *dst++ = p.isSpark;
     }
 
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, smokePipeline_);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+    countedCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, smokePipeline_);
+    countedCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                             smokePipelineLayout_, 0, 1, &perFrameSet, 0, nullptr);
 
     // Push constant: screenHeight
@@ -934,7 +935,7 @@ void M2Renderer::renderSmokeParticles(VkCommandBuffer cmd, VkDescriptorSet perFr
 
     VkDeviceSize offset = 0;
     vkCmdBindVertexBuffers(cmd, 0, 1, &smokeVB_, &offset);
-    vkCmdDraw(cmd, static_cast<uint32_t>(count), 1, 0, 0);
+    countedCmdDraw(cmd, static_cast<uint32_t>(count), 1, 0, 0);
 }
 
 } // namespace rendering

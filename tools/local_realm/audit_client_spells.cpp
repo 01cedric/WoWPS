@@ -21,7 +21,7 @@ int main(int argc, char** argv) try {
     const Spec specs[] = {{"Spell",234,false},{"SpellRange",40,false},
         {"SpellCastTimes",4,false},{"SpellDuration",4,false},{"SpellIcon",2,false},
         {"SkillLineAbility",14,false},{"SkillLine",38,true},{"Talent",23,false},
-        {"SpellRuneCost",5,false},{"SpellRadius",4,false},{"TalentTab",24,true}};
+        {"SpellRuneCost",5,false},{"SpellRadius",4,false},{"TalentTab",24,true},{"SummonProperties",6,false}}; // 4.1109 as the application imports
     std::map<std::string,std::unique_ptr<DBCFile>> tables;
     json out = {{"schemaVersion",1},{"scope","Installed client importer; not full gameplay verification"},
         {"tables",json::array()},{"problems",json::array()}};
@@ -50,15 +50,53 @@ int main(int argc, char** argv) try {
     out["inputComplete"]=out["problems"].empty();
     if(out["inputComplete"]==true) {
         const auto get=[&](const char* name){return tables.at(name).get();};
+        std::vector<std::pair<uint32_t,std::string>> npcRefusals;wowee::game::localNpcImportRefusals=&npcRefusals; // 4.1128
         auto imported=wowee::game::importClientStarterSpells(get("Spell"),get("SpellRange"),
             get("SpellCastTimes"),get("SpellDuration"),get("SpellIcon"),get("SkillLineAbility"),
-            get("SkillLine"),get("Talent"),get("SpellRuneCost"),get("SpellRadius"));
+            get("SkillLine"),get("Talent"),get("SpellRuneCost"),get("SpellRadius"),get("SummonProperties"));
         wowee::game::detail::importClientTalents(imported,get("Talent"),get("TalentTab"),get("Spell"),
-            get("SpellRange"),get("SpellCastTimes"),get("SpellDuration"),get("SpellIcon"),get("SpellRuneCost"),get("SpellRadius"));
+            get("SpellRange"),get("SpellCastTimes"),get("SpellDuration"),get("SpellIcon"),get("SpellRuneCost"),get("SpellRadius"),get("SummonProperties"));
         out["diagnostic"]=imported.diagnostic;
+        // 4.970 the item spells (on-use, equip/set procs, enchantment uses) and why each refused one is.
+        out["itemSpellsImported"]=imported.itemSpellsImported;out["itemSpellsRefused"]=imported.itemSpellsRefused;
+        out["itemAudit"]=json::array();
+        for(const auto& row:imported.itemAudit)out["itemAudit"].push_back({{"spellId",row.id},{"reason",row.status}});
+        // 4.1870 the worn items' chance-on-hit spells the runtime can cast (a triggered, supported definition).
+        {
+            std::set<uint32_t> spells,held;
+            for(const auto& row:wowee::game::kLocalItemChanceOnHit)spells.insert(row.spell);
+            for(const auto& d:imported.spells)if(spells.count(d.id)&&(d.triggeredOnly||d.itemChanceOnHitClassSpell/* P4 */)&&d.unsupportedReason.empty()&&!d.npcOnly)held.insert(d.id);
+            size_t items=0,itemsHeld=0;
+            for(const auto& row:wowee::game::kLocalItemChanceOnHit){++items;itemsHeld+=held.count(row.spell);}
+            out["chanceOnHit"]={{"spells",spells.size()},{"spellsHeld",held.size()},{"itemRows",items},{"itemRowsHeld",itemsHeld}};
+            // the chance-on-hit spells the runtime cannot cast yet, by id
+            out["chanceOnHit"]["notHeld"]=json::array();
+            for(uint32_t id:spells)if(!held.count(id))out["chanceOnHit"]["notHeld"].push_back(id);
+        }
         out["importAudit"]=json::array();
         for(const auto& row:imported.audit) out["importAudit"].push_back({{"spellId",row.id},
             {"classMask",row.classes},{"talent",row.talent},{"firstResult",row.status}});
+        // 4.1128 the SmartAI profile spells no creature-usable definition carries (the creature
+        // decoder refused them): an owner the generator admitted would stay inert at runtime.
+        {
+            std::set<uint32_t> usable,classIds;
+            for(const auto& d:imported.spells){if(d.npcOnly)usable.insert(d.id);else classIds.insert(d.id);}
+            std::set<uint32_t> missing;
+            const auto check=[&](uint32_t id){if(!id||id==0xffffffffu)return;
+                const bool ok=classIds.count(id)?usable.count(wowee::game::kLocalNpcClassVariantBit|id)>0:usable.count(id)>0;if(!ok)missing.insert(id);};
+            for(const auto& p:wowee::game::kLocalNpcSpellProfiles)if(!wowee::game::localNpcInertCast(p.owner,p.row))check(p.spellId());
+            for(const auto& p:wowee::game::kLocalNpcSmartLists)if(!wowee::game::localNpcInertCast(p.owner,p.row))check(p.spellId());
+            for(const auto id:wowee::game::kLocalNpcObjectSpells)check(id);
+            for(const auto& p:wowee::game::kLocalGoSmartProfiles)if(p.action==wowee::game::kLocalSmartActionInvokerCast||p.action==wowee::game::kLocalSmartActionCast)check(p.spellId()); // 4.1174, 4.1183
+            for(const auto& p:wowee::game::kLocalGoSmartLists)if(p.action==wowee::game::kLocalSmartActionInvokerCast||p.action==wowee::game::kLocalSmartActionCast)check(p.spellId());
+            for(const auto id:wowee::game::kLocalCreaturePortSpells)check(id);
+            out["npcProfileSpellsMissing"]=json::array();
+            for(const auto id:missing) {
+                std::string why;for(const auto& [rid,reason]:npcRefusals)if(rid==id){why=reason;break;}
+                out["npcProfileSpellsMissing"].push_back({{"spellId",id},{"reason",why}});
+            }
+            wowee::game::localNpcImportRefusals=nullptr;
+        }
         out["retainedDefinitions"]=json::array();
         for(const auto& d:imported.spells) out["retainedDefinitions"].push_back({{"spellId",d.id},
             {"classMask",d.allowableClasses},{"talentId",d.talentId},{"talentRank",d.talentRank},

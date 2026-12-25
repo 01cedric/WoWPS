@@ -426,7 +426,7 @@ def main():
     parser.add_argument("--world", type=Path, default=PROJECT / "assets/local_realm/world.json")
     parser.add_argument("--catalog", type=Path, default=PROJECT / "assets/local_realm/catalog")
     parser.add_argument("--output", type=Path, default=PROJECT / "assets/local_realm/original_script_sources.json.gz")
-    parser.add_argument("--report", type=Path, default=PROJECT / "docs/ORIGINAL_SCRIPT_IMPORT_REPORT.json")
+    parser.add_argument("--report", type=Path, default=PROJECT / "tools/tests/fixtures/ORIGINAL_SCRIPT_IMPORT_REPORT.json")
     args = parser.parse_args()
     manifest = json.loads(args.manifest.read_text())
     sources = Sources(manifest, args.archive_dir, args.sql_dir)

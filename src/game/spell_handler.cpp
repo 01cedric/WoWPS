@@ -1,4 +1,8 @@
+#include "game/client_request_packets.hpp"
+#include "game/session_packets.hpp"
 #include "game/spell_handler.hpp"
+#include "game/trajectory_cast.hpp"
+#include "game/movement_packets.hpp"
 #include "game/local_realm.hpp"
 #include "addons/lua_api_registrations.hpp"
 #include "game/protocol_constants.hpp"
@@ -9,6 +13,8 @@
 #include "game/game_utils.hpp"
 #include "game/packet_parsers.hpp"
 #include "game/entity.hpp"
+#include "game/unit_stat_events.hpp"
+#include "game/language_skills.hpp"
 #include "rendering/renderer.hpp"
 #include "rendering/camera_controller.hpp"
 #include "rendering/character_renderer.hpp"
@@ -56,6 +62,13 @@ constexpr uint8_t kSpellFailedOutOfRange = 97;
 constexpr uint8_t kSpellFailedSpellInProgress = 105;
 constexpr uint8_t kSpellFailedTooClose = 128;
 constexpr uint8_t kSpellFailedUnitNotInFront = 134;
+// SPELL_FAILED_DONT_REPORT (AzerothCore SharedDefines.h:964), which AzerothCore sends for the failures it means
+// to keep quiet (SpellHandler.cpp:416, Spell.cpp:3874/4695). The stock client raises UNIT_SPELLCAST_FAILED_QUIET for
+// it instead of UNIT_SPELLCAST_FAILED; ChatFrame.lua:727 handles the two alike for cast sequences.
+constexpr uint8_t kSpellFailedDontReport = 27;
+const char* castFailedEvent(uint8_t result) {
+    return result == kSpellFailedDontReport ? "UNIT_SPELLCAST_FAILED_QUIET" : "UNIT_SPELLCAST_FAILED";
+}
 
 /// A rejection the player caused by pressing a key a moment too early, or from
 /// half a step out of place.
@@ -322,7 +335,7 @@ void SpellHandler::playSpellCastSound(uint32_t spellId) {
     if (!ac) return;
     auto* ssm = ac->getSpellSoundManager();
     if (!ssm) return;
-    ssm->playCast(resolveSpellSchool(spellId));
+    ssm->playCast(resolveSpellSchool(spellId), resolveSpellVisualId(spellId)); // 4.1503 the visual kit's sound
 }
 
 void SpellHandler::playSpellImpactSound(uint32_t spellId) {
@@ -331,7 +344,7 @@ void SpellHandler::playSpellImpactSound(uint32_t spellId) {
     auto* ssm = ac->getSpellSoundManager();
     if (!ssm) return;
     ssm->playImpact(resolveSpellSchool(spellId),
-                     audio::SpellSoundManager::SpellPower::MEDIUM);
+                     audio::SpellSoundManager::SpellPower::MEDIUM, resolveSpellVisualId(spellId)); // 4.1503
 }
 
 // ---- Spell visual effect helpers ----
@@ -514,14 +527,93 @@ std::vector<std::string> SpellHandler::spellcastArgs(const std::string& unitId,
     return {unitId, name, rank, std::to_string(spellId), std::to_string(spellId)};
 }
 
+// the local realm's creature casts reach the target, focus and boss cast bars the way a server's
+// SMSG_SPELL_START / MSG_CHANNEL_START / SMSG_SPELL_GO / MSG_CHANNEL_UPDATE do: UnitCastingInfo and
+// UnitChannelInfo read the kept state, and the unit's cast bar hears START / CHANNEL_START (then
+// INTERRUPTIBLE or NOT_INTERRUPTIBLE, as handleSpellStart sends them) and STOP / CHANNEL_STOP. The bars
+// were never drawn for a local creature, whose casts the realm already ran and timed.
+// Deviation: a cast that ends before its time reads STOP, not INTERRUPTED; the realm's snapshot does not
+// say whether it was kicked (the bar shows it finished rather than "Interrupted").
+void SpellHandler::syncLocalUnitCast(uint64_t guid, uint32_t spellId, bool channel, float totalSeconds,
+                                     float remainingSeconds, bool inferInterrupt) {
+    if (!guid || guid == owner_.getPlayerGuid()) return;
+    const auto it = unitCastStates_.find(guid);
+    const bool had = it != unitCastStates_.end() && it->second.casting;
+    const std::string unitId = owner_.addonEventCallbackRef() ? owner_.guidToUnitId(guid) : std::string{};
+    const auto fire = [&](const char* name, std::vector<std::string> args) {
+        if (!unitId.empty()) owner_.addonEventCallbackRef()(name, std::move(args));
+    };
+    // a cast or channel the realm drops while the bar still had time to run ended early: the reference
+    // answers an interrupt (and a cast failed mid-way) with SMSG_SPELL_FAILURE / SMSG_SPELL_FAILED_OTHER, which the
+    // client fires as UNIT_SPELLCAST_INTERRUPTED before the stop - CastingBarFrame draws "Interrupted" from it.
+    // Deviation: the realm snapshot carries no failure reason, so "early" is read from the bar's own countdown
+    // (more than kEarlyEndSeconds left, which absorbs the snapshot interval and the launch delay); a cast the
+    // realm abandons for another reason (no power, target gone) reads as interrupted too, as a failure does in the
+    // reference's bar.
+    constexpr float kEarlyEndSeconds = 0.35f;
+    const auto endedEarly = [&](const UnitCastState& old) { return inferInterrupt && old.timeRemaining > kEarlyEndSeconds; };
+    if (!spellId) {
+        if (!had) return;
+        const auto old = it->second;
+        unitCastStates_.erase(it);
+        if (endedEarly(old)) fire("UNIT_SPELLCAST_INTERRUPTED", spellcastArgs(unitId, old.spellId));
+        fire(old.isChannel ? "UNIT_SPELLCAST_CHANNEL_STOP" : "UNIT_SPELLCAST_STOP", spellcastArgs(unitId, old.spellId));
+        return;
+    }
+    if (had && it->second.spellId == spellId && it->second.isChannel == channel) {
+        it->second.timeRemaining = std::max(0.0f, remainingSeconds);
+        it->second.timeTotal = std::max(it->second.timeTotal, it->second.timeRemaining);
+        return;
+    }
+    if (had) {
+        const auto old = it->second;
+        if (endedEarly(old)) fire("UNIT_SPELLCAST_INTERRUPTED", spellcastArgs(unitId, old.spellId));
+        fire(old.isChannel ? "UNIT_SPELLCAST_CHANNEL_STOP" : "UNIT_SPELLCAST_STOP", spellcastArgs(unitId, old.spellId));
+    }
+    auto& s = unitCastStates_[guid];
+    s.casting = true;
+    s.isChannel = channel;
+    s.spellId = spellId;
+    s.timeRemaining = std::max(0.0f, remainingSeconds);
+    s.timeTotal = std::max(totalSeconds, s.timeRemaining);
+    s.interruptible = owner_.isSpellInterruptible(spellId);
+    s.castType = SpellCastType::OMNI;
+    fire(channel ? "UNIT_SPELLCAST_CHANNEL_START" : "UNIT_SPELLCAST_START", spellcastArgs(unitId, spellId));
+    fire(s.interruptible ? "UNIT_SPELLCAST_INTERRUPTIBLE" : "UNIT_SPELLCAST_NOT_INTERRUPTIBLE", {unitId});
+}
+
+// P20 LAN273 a local creature's Spell::SendInterrupted (LocalRealmNpc::npcCastFailSerial / npcCastFailSpell, the host's
+// authority or the NPC snapshot): the reference sends its set SMSG_SPELL_FAILURE - UNIT_SPELLCAST_INTERRUPTED and
+// UNIT_SPELLCAST_STOP for the unit (handleSpellFailure) - and SMSG_SPELL_FAILED_OTHER - UNIT_SPELLCAST_FAILED and STOP for
+// the target or focus, the kept cast dropped (handleSpellFailedOther). The kept cast's spell names the events, as those
+// handlers read it; without one, the cancelled spell.
+void SpellHandler::interruptLocalUnitCast(uint64_t guid, uint32_t spellId) {
+    if (!guid || guid == owner_.getPlayerGuid()) return;
+    uint32_t shown = spellId;
+    if (const auto* st = getUnitCastState(guid)) shown = st->spellId;
+    if (owner_.addonEventCallbackRef()) {
+        const std::string unitId = owner_.guidToUnitId(guid);
+        if (!unitId.empty()) {
+            owner_.fireAddonEvent("UNIT_SPELLCAST_INTERRUPTED", spellcastArgs(unitId, shown));
+            owner_.fireAddonEvent("UNIT_SPELLCAST_STOP", spellcastArgs(unitId, shown));
+        }
+        std::string other;
+        if (guid == owner_.getTargetGuid()) other = "target";
+        else if (guid == owner_.focusGuidRef()) other = "focus";
+        if (!other.empty()) {
+            owner_.fireAddonEvent("UNIT_SPELLCAST_FAILED", spellcastArgs(other, shown));
+            owner_.fireAddonEvent("UNIT_SPELLCAST_STOP", spellcastArgs(other, shown));
+        }
+    }
+    unitCastStates_.erase(guid);
+}
+
 void SpellHandler::requestPetName(uint64_t petGuid) {
     if (petGuid == 0 || !owner_.getSocket()) return;
     if (owner_.getState() != WorldState::IN_WORLD) return;
     const uint32_t key = nextPetNameQueryKey_++;
     pendingPetNameQueries_[key] = petGuid;
-    network::Packet pkt(wireOpcode(Opcode::CMSG_PET_NAME_QUERY));
-    pkt.writeUInt32(key);
-    pkt.writeUInt64(petGuid);
+    network::Packet pkt = request::petNameQuery(key, petGuid);
     owner_.getSocket()->send(pkt);
 }
 
@@ -564,6 +656,7 @@ void SpellHandler::registerOpcodes(DispatchTable& table) {
     table[Opcode::SMSG_CAST_FAILED] = [this](network::Packet& packet) { handleCastFailed(packet); };
     table[Opcode::SMSG_SPELL_START] = [this](network::Packet& packet) { handleSpellStart(packet); };
     table[Opcode::SMSG_SPELL_GO] = [this](network::Packet& packet) { handleSpellGo(packet); };
+    table[Opcode::SMSG_SET_PROJECTILE_POSITION] = [this](network::Packet& packet) { handleSetProjectilePosition(packet); };
     table[Opcode::SMSG_SPELL_COOLDOWN] = [this](network::Packet& packet) { handleSpellCooldown(packet); };
     table[Opcode::SMSG_COOLDOWN_EVENT] = [this](network::Packet& packet) { handleCooldownEvent(packet); };
     table[Opcode::SMSG_AURA_UPDATE] = [this](network::Packet& packet) {
@@ -600,6 +693,7 @@ void SpellHandler::registerOpcodes(DispatchTable& table) {
         }
         packet.skipAll();
     };
+    // reviewed: AC AchievementMgr::SendAchievementEarned: packed guid, uint32 id, packed time, uint32 0.
     table[Opcode::SMSG_ACHIEVEMENT_EARNED] = [this](network::Packet& packet) {
         handleAchievementEarned(packet);
     };
@@ -673,6 +767,69 @@ bool SpellHandler::isTargetCastInterruptible() const {
     return s ? s->interruptible : true;
 }
 
+void SpellHandler::onTrajectoryAimChanged() {
+    // AzerothCore HandleUpdateMissileTrajectory takes the caster's CURRENT_GENERIC_SPELL only, so only while the
+    // trajectory spell this client sent is the one being cast.
+    if (!casting_ || trajectorySpellSent_ == 0 || currentCastSpellId_ != trajectorySpellSent_) return;
+    if (!owner_.getSocket() || owner_.isLocalExploration() || !owner_.isInVehicle()) return;
+    if (wireOpcode(Opcode::CMSG_UPDATE_MISSILE_TRAJECTORY) == 0xFFFF) return;
+    const auto traj = trajectorySpellInfo(owner_.services().assetManager, trajectorySpellSent_);
+    const auto aim = owner_.externalVehicleAim();
+    const uint64_t caster = owner_.getMovementHandler() ? owner_.getMovementHandler()->activeMoverGuid() : 0;
+    if (!traj.trajectory || !aim.available || caster == 0) return;
+    const auto& mi = owner_.getMovementInfo();
+    const glm::vec3 src = core::coords::canonicalToServer(glm::vec3(mi.x, mi.y, mi.z));
+    const float range = getSpellMaxRange(trajectorySpellSent_) > 0.0f ? getSpellMaxRange(trajectorySpellSent_) : 300.0f;
+    const auto shot = solveTrajectory(src.x, src.y, src.z, core::coords::canonicalToServerYaw(mi.orientation),
+                                      aim.pitch, traj.speed, range, owner_.terrainHeightQuery());
+    auto packet = buildUpdateMissileTrajectory(caster, trajectorySpellSent_, shot);
+    owner_.getSocket()->send(packet);
+    trajectoryDst_ = {shot.dstX, shot.dstY, shot.dstZ};
+}
+
+void SpellHandler::checkProjectilePosition(const SpellGoData& go) {
+    // AzerothCore WorldSession::HandleUpdateProjectilePosition: the caster's current spell by spellId (a delayed
+    // missile stays current until it lands) with a destination takes the hit point the client reports
+    // (Spell::m_targets.ModDst, RecalculateDelayMomentForDst) and SMSG_SET_PROJECTILE_POSITION goes to the set. The
+    // 3.3.5a client reports where its own missile hits; here the arc is solved again from where the vehicle is at
+    // launch, at its pitch, against the same ground the cast used, and reported when it lands elsewhere than the
+    // destination CMSG_CAST_SPELL / CMSG_UPDATE_MISSILE_TRAJECTORY named (the vehicle moved or turned meanwhile).
+    if (trajectorySpellSent_ == 0 || go.spellId != trajectorySpellSent_) return;
+    if (!owner_.getSocket() || owner_.isLocalExploration() || !owner_.isInVehicle()) return;
+    if (wireOpcode(Opcode::CMSG_UPDATE_PROJECTILE_POSITION) == 0xFFFF) return;
+    const uint64_t caster = owner_.getMovementHandler() ? owner_.getMovementHandler()->activeMoverGuid() : 0;
+    if (caster == 0 || go.casterUnit != caster) return;
+    const auto traj = trajectorySpellInfo(owner_.services().assetManager, go.spellId);
+    const auto aim = owner_.externalVehicleAim();
+    if (!traj.trajectory || traj.speed <= 0.0f) return;
+    const auto& mi = owner_.getMovementInfo();
+    const glm::vec3 src = core::coords::canonicalToServer(glm::vec3(mi.x, mi.y, mi.z));
+    const float range = getSpellMaxRange(go.spellId) > 0.0f ? getSpellMaxRange(go.spellId) : 300.0f;
+    const auto shot = solveTrajectory(src.x, src.y, src.z, core::coords::canonicalToServerYaw(mi.orientation),
+                                      aim.available ? aim.pitch : 0.0f, traj.speed, range, owner_.terrainHeightQuery());
+    const float dx = shot.dstX - trajectoryDst_[0], dy = shot.dstY - trajectoryDst_[1], dz = shot.dstZ - trajectoryDst_[2];
+    if (dx * dx + dy * dy + dz * dz < 0.25f) return;  // within half a yard: the destination already sent stands
+    auto packet = request::updateProjectilePosition(caster, go.spellId, go.castCount, shot.dstX, shot.dstY, shot.dstZ);
+    owner_.getSocket()->send(packet);
+    trajectoryDst_ = {shot.dstX, shot.dstY, shot.dstZ};
+}
+
+void SpellHandler::handleSetProjectilePosition(network::Packet& packet) {
+    // AzerothCore HandleUpdateProjectilePosition's relay (caster->SendMessageToSet(&data, true)): casterGuid, uint8
+    // castCount, the new hit point. The spell is the one the caster's SMSG_SPELL_GO launched with that castCount; its
+    // impact kit plays where the missile now lands.
+    ProjectilePositionData d;
+    if (!parseSetProjectilePosition(packet, d)) return;
+    auto it = lastSpellGoCast_.find(d.caster);
+    if (it == lastSpellGoCast_.end() || it->second.first != d.castCount) return;
+    const uint32_t visualId = resolveSpellVisualId(it->second.second);
+    auto* renderer = owner_.services().renderer;
+    auto* svs = renderer ? renderer->getSpellVisualSystem() : nullptr;
+    if (visualId == 0 || !svs) return;
+    const glm::vec3 canonical = core::coords::serverToCanonical(glm::vec3(d.x, d.y, d.z));
+    svs->playSpellVisual(visualId, core::coords::canonicalToRender(canonical), /*useImpactKit=*/true);
+}
+
 void SpellHandler::castSpell(uint32_t spellId, uint64_t targetGuid) {
     LOG_DEBUG("castSpell: spellId=", spellId, " target=0x", std::hex, targetGuid, std::dec);
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
@@ -681,8 +838,18 @@ void SpellHandler::castSpell(uint32_t spellId, uint64_t targetGuid) {
     // button flashes for as long as they do. The stop half comes from the
     // server on SMSG_CANCEL_AUTO_REPEAT; this is the start.
     constexpr uint32_t kAutoShot = 75, kShoot = 5019;
-    if ((spellId == kAutoShot || spellId == kShoot) && owner_.addonEventCallbackRef()) {
-        owner_.addonEventCallbackRef()("START_AUTOREPEAT_SPELL", {});
+    if (spellId == kAutoShot || spellId == kShoot) {
+        // a second press while it runs is the client's toggle: CMSG_CANCEL_AUTO_REPEAT_SPELL (no payload;
+        // WorldSession::HandleCancelAutoRepeatSpellOpcode interrupts CURRENT_AUTOREPEAT_SPELL), not another cast.
+        if (autoRepeatActive_) {
+            network::Packet pkt = request::cancelAutoRepeatSpell();
+            owner_.getSocket()->send(pkt);
+            autoRepeatActive_ = false;
+            if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("STOP_AUTOREPEAT_SPELL", {});
+            return;
+        }
+        autoRepeatActive_ = true;
+        if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("START_AUTOREPEAT_SPELL", {});
     }
 
     // Food and water are server auras, but using any action interrupts them.
@@ -1049,6 +1216,30 @@ void SpellHandler::castSpell(uint32_t spellId, uint64_t targetGuid) {
         return;
     }
 
+    // a trajectory spell from a driven vehicle: the arc from the vehicle at its aim pitch and the spell's speed
+    // meets the ground; CMSG_CAST_SPELL carries castFlags 0x02 with source, destination, elevation and speed
+    // (game/trajectory_cast.hpp, AzerothCore HandleClientCastFlags / Spell::SelectImplicitTrajTargets).
+    if (owner_.isInVehicle() && !owner_.isLocalExploration() && !isPreWotlk()) {
+        const auto traj = trajectorySpellInfo(owner_.services().assetManager, spellId);
+        if (traj.trajectory && traj.speed > 0.0f) {
+            const auto& mi = owner_.getMovementInfo();
+            const glm::vec3 src = core::coords::canonicalToServer(glm::vec3(mi.x, mi.y, mi.z));
+            const float yaw = core::coords::canonicalToServerYaw(mi.orientation);
+            const auto aim = owner_.externalVehicleAim();
+            const float elevation = aim.available ? aim.pitch : 0.0f;
+            const float range = getSpellMaxRange(spellId) > 0.0f ? getSpellMaxRange(spellId) : 300.0f;
+            const auto shot = solveTrajectory(src.x, src.y, src.z, yaw, elevation, traj.speed, range,
+                                              owner_.terrainHeightQuery());
+            auto trajPacket = buildTrajectoryCast(spellId, ++castCount_, shot);
+            owner_.getSocket()->send(trajPacket);
+            trajectorySpellSent_ = spellId;
+            trajectoryDst_ = {shot.dstX, shot.dstY, shot.dstZ};
+            LOG_INFO("Casting trajectory spell ", spellId, " elevation=", elevation, " speed=", traj.speed,
+                     " dest=(", shot.dstX, ",", shot.dstY, ",", shot.dstZ, ")", shot.groundHit ? "" : " (max range)");
+            return;
+        }
+    }
+
     auto packet = owner_.getPacketParsers()
         ? owner_.getPacketParsers()->buildCastSpell(spellId, target, ++castCount_)
         : CastSpellPacket::build(spellId, target, ++castCount_);
@@ -1087,8 +1278,16 @@ void SpellHandler::cancelCast() {
     if (owner_.pendingGameObjectInteractGuidRef() == 0 &&
         owner_.getState() == WorldState::IN_WORLD && owner_.getSocket() &&
         currentCastSpellId_ != 0) {
-        auto packet = CancelCastPacket::build(currentCastSpellId_);
-        owner_.getSocket()->send(packet);
+        if (castIsChannel_) {
+            // a channel is stopped with CMSG_CANCEL_CHANNELLING (uint32 spell; WorldSession::HandleCancelChanneling),
+            // as the reference client does; CMSG_CANCEL_CAST is for a cast in progress.
+            network::Packet packet(wireOpcode(Opcode::CMSG_CANCEL_CHANNELLING));
+            packet.writeUInt32(currentCastSpellId_);
+            owner_.getSocket()->send(packet);
+        } else {
+            auto packet = CancelCastPacket::build(currentCastSpellId_);
+            owner_.getSocket()->send(packet);
+        }
     }
     owner_.pendingGameObjectInteractGuidRef() = 0;
     owner_.lastInteractedGoGuidRef() = 0;
@@ -1192,12 +1391,61 @@ void SpellHandler::seedCooldownFromSpellInfo(uint32_t spellId) {
     }
 }
 
-void SpellHandler::syncLocalTalents(const std::vector<std::pair<uint32_t,uint8_t>>& talents,uint8_t level){
-    std::unordered_map<uint32_t,uint8_t> learned;unsigned spent=0;for(auto [id,rank]:talents){learned[id]=rank;spent+=rank;}
-    const unsigned earned=level>9?level-9:0;const uint8_t available=uint8_t(earned>spent?earned-spent:0);
-    if(learnedTalents_[0]==learned && unspentTalentPoints_[0]==available)return;
-    activeTalentSpec_=0;learnedTalents_[0]=std::move(learned);learnedTalents_[1].clear();unspentTalentPoints_[0]=available;unspentTalentPoints_[1]=0;
-    owner_.fireAddonEvent("PLAYER_TALENT_UPDATE",{});owner_.fireAddonEvent("CHARACTER_POINTS_CHANGED",{"0","0"});
+void SpellHandler::syncLocalTalents(const std::vector<std::pair<uint32_t,uint8_t>>& active,const std::vector<std::pair<uint32_t,uint8_t>>& inactive,
+                                    const std::array<uint16_t,6>& activeGlyphs,const std::array<uint16_t,6>& inactiveGlyphs,
+                                    uint8_t groupCount,uint8_t activeGroup,uint8_t level){
+    if(groupCount<1||groupCount>2||activeGroup>=groupCount){groupCount=1;activeGroup=0;}
+    // Local sessions do not receive the realm packet that loads these
+    // tables. Populate them before any FrameXML talent update, even for
+    // a character who has never spent a point.
+    if (!talentDbcLoaded_) loadTalentDbc();
+    const unsigned earned=level>9?level-9:0;
+    // The local authority publishes a snapshot each tick. Compare in place
+    // before allocating rank maps, including the inactive specialization.
+    if (talentGroupCount_ == groupCount && activeTalentSpec_ == activeGroup) {
+        const auto same = [&](unsigned group, const auto& ranks, const auto& sockets) {
+            const auto& prior = learnedTalents_[group];
+            if (prior.size() != ranks.size() || learnedGlyphs_[group] != sockets) return false;
+            unsigned used = 0;
+            for (const auto& [id, rank] : ranks) {
+                auto it = prior.find(id);
+                if (it == prior.end() || it->second != rank) return false;
+                used += rank;
+            }
+            return unspentTalentPoints_[group] == (earned > used ? earned - used : 0u);
+        };
+        if (same(activeGroup, active, activeGlyphs) &&
+            (groupCount == 1 || same(1u-activeGroup, inactive, inactiveGlyphs))) return;
+    }
+    std::unordered_map<uint32_t,uint8_t> learned[2];uint8_t unspent[2]={0,0};
+    std::array<std::array<uint16_t,MAX_GLYPH_SLOTS>,2> glyphs{};
+    const auto fill=[&](uint8_t group,const std::vector<std::pair<uint32_t,uint8_t>>& list,const std::array<uint16_t,6>& sockets){
+        unsigned spent=0;for(auto [id,rank]:list){learned[group][id]=rank;spent+=rank;}
+        unspent[group]=uint8_t(std::min(255u,earned>spent?earned-spent:0u));
+        for(size_t i=0;i<MAX_GLYPH_SLOTS;++i)glyphs[group][i]=sockets[i];
+    };
+    fill(activeGroup,active,activeGlyphs);
+    if(groupCount==2)fill(uint8_t(1-activeGroup),inactive,inactiveGlyphs);
+    const uint8_t previousGroup=activeTalentSpec_;
+    const bool groupChanged=activeTalentSpec_!=activeGroup||talentGroupCount_!=groupCount;
+    const bool talentsChanged=learnedTalents_[0]!=learned[0]||learnedTalents_[1]!=learned[1]||
+        unspentTalentPoints_[0]!=unspent[0]||unspentTalentPoints_[1]!=unspent[1];
+    const auto oldGlyphs=learnedGlyphs_[activeTalentSpec_];
+    const bool glyphsChanged=learnedGlyphs_!=glyphs;
+    if(!groupChanged&&!talentsChanged&&!glyphsChanged)return;
+    activeTalentSpec_=activeGroup;talentGroupCount_=groupCount;
+    learnedTalents_[0]=std::move(learned[0]);learnedTalents_[1]=std::move(learned[1]);
+    unspentTalentPoints_[0]=unspent[0];unspentTalentPoints_[1]=unspent[1];learnedGlyphs_=glyphs;
+    // What SMSG_TALENTS_INFO fires, and the talent frame's spec tabs read the
+    // group change; the glyph frame redraws on the socket events.
+    if(groupChanged)owner_.fireAddonEvent("ACTIVE_TALENT_GROUP_CHANGED",{std::to_string(activeGroup+1),std::to_string(previousGroup+1)});
+    if(talentsChanged||groupChanged){owner_.fireAddonEvent("PLAYER_TALENT_UPDATE",{});owner_.fireAddonEvent("CHARACTER_POINTS_CHANGED",{"0","0"});}
+    if(glyphsChanged||groupChanged)for(size_t i=0;i<MAX_GLYPH_SLOTS;++i) {
+        const auto before=groupChanged?uint16_t(0xffff):oldGlyphs[i],after=learnedGlyphs_[activeTalentSpec_][i];
+        if(before==after)continue;
+        const auto socket=std::to_string(i+1);
+        owner_.fireAddonEvent(!after?"GLYPH_REMOVED":before==0?"GLYPH_ADDED":"GLYPH_UPDATED",{socket});
+    }
 }
 void SpellHandler::learnTalent(uint32_t talentId, uint32_t requestedRank) {
     if(auto* realm=owner_.localServiceRealm()){
@@ -1233,6 +1481,12 @@ void SpellHandler::switchTalentSpec(uint8_t newSpec) {
     }
     if (newSpec == activeTalentSpec_) {
         LOG_INFO("Already on spec ", (int)newSpec);
+        return;
+    }
+    // 2.89: the local realm casts the same spell; knowing it is the realm's
+    // question, and its refusal is the message.
+    if (owner_.localServiceRealm()) {
+        owner_.castSpell(newSpec == 0 ? 63645u : 63644u, owner_.getPlayerGuid());
         return;
     }
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
@@ -1899,7 +2153,7 @@ void SpellHandler::handleCastFailed(network::Packet& packet) {
     }
 
     if (owner_.addonEventCallbackRef()) {
-        owner_.addonEventCallbackRef()("UNIT_SPELLCAST_FAILED", spellcastArgs("player", data.spellId));
+        owner_.addonEventCallbackRef()(castFailedEvent(data.result), spellcastArgs("player", data.spellId));
         owner_.addonEventCallbackRef()("UNIT_SPELLCAST_STOP", spellcastArgs("player", data.spellId));
     }
     if (owner_.spellCastFailedCallbackRef()) owner_.spellCastFailedCallbackRef()(data.spellId);
@@ -1966,7 +2220,7 @@ void SpellHandler::handleSpellStart(network::Packet& packet) {
                     auto school = (it != owner_.spellNameCacheRef().end() && it->second.schoolMask)
                         ? schoolMaskToMagicSchool(it->second.schoolMask)
                         : audio::SpellSoundManager::MagicSchool::ARCANE;
-                    ssm->playPrecast(school, audio::SpellSoundManager::SpellPower::MEDIUM);
+                    ssm->playPrecast(school, audio::SpellSoundManager::SpellPower::MEDIUM, resolveSpellVisualId(data.spellId)); // 4.1503
                 }
             }
         }
@@ -2015,6 +2269,8 @@ void SpellHandler::handleSpellGo(network::Packet& packet) {
     SpellGoData data;
     if (!owner_.getPacketParsers()->parseSpellGo(packet, data)) return;
     const bool rangedWeaponAttack = spellclass::isRangedWeaponAutoAttack(data.spellId);
+    lastSpellGoCast_[data.casterUnit] = {data.castCount, data.spellId};  // P20 for SMSG_SET_PROJECTILE_POSITION
+    checkProjectilePosition(data);
 
     if (data.casterUnit == owner_.getPlayerGuid()) {
         owner_.loadSpellNameCache();
@@ -2358,6 +2614,17 @@ void SpellHandler::handleAuraUpdate(network::Packet& packet, bool isAll) {
         auraList = &unitAurasCache_[data.guid];
     }
 
+    // Raise Ally (46619): the dead player it raises carries its aura and controls the ghoul it summons
+    // (AzerothCore spell_dk.cpp:181-306). The stock client says so as RAISED_AS_GHOUL, on which UIParent.lua:494 takes
+    // the release-spirit (DEATH) popup down, as PLAYER_ALIVE does.
+    constexpr uint32_t kRaiseAllySpell = 46619;
+    const auto raisedAsGhoul = [&]() {
+        if (!auraList || data.guid != owner_.getPlayerGuid()) return false;
+        for (const auto& a : *auraList) if (!a.isEmpty() && a.spellId == kRaiseAllySpell) return true;
+        return false;
+    };
+    const bool wasRaised = raisedAsGhoul();
+
     if (auraList) {
         if (isAll) {
             auraList->clear();
@@ -2403,6 +2670,8 @@ void SpellHandler::handleAuraUpdate(network::Packet& packet, bool isAll) {
             // written as though the check above guarded it, which is the shape
             // that hid a call to a null callback elsewhere in this file.
             if (unitId == "player") owner_.announceCompanionChange();
+            if (!wasRaised && raisedAsGhoul() && owner_.isPlayerDead())
+                owner_.addonEventCallbackRef()("RAISED_AS_GHOUL", {});
         }
 
         // Mount aura detection
@@ -2478,6 +2747,7 @@ void SpellHandler::handleLearnedSpell(network::Packet& packet) {
     if (!alreadyKnown && owner_.addonEventCallbackRef()) {
         owner_.addonEventCallbackRef()("LEARNED_SPELL_IN_TAB", {std::to_string(spellId)});
         owner_.addonEventCallbackRef()("SPELLS_CHANGED", {});
+        owner_.addonEventCallbackRef()("UPDATE_MULTI_CAST_ACTIONBAR", {}); // 4.366 a learned Call of the Elements shows the totem bar
         // The mounts and critters list is built from the spellbook, so a new
         // spell can add to it. petpaperdollframe refreshes on this and on
         // nothing else, which is why the tab stayed as it was first drawn.
@@ -2631,6 +2901,20 @@ void SpellHandler::handleUnlearnSpells(network::Packet& packet) {
 void SpellHandler::handleTalentsInfo(network::Packet& packet) {
     if (!packet.hasRemaining(1)) return;
     uint8_t talentType = packet.readUInt8();
+    if (talentType == 1) {
+        // the pet's: uint32 free points, uint8 count, then (uint32 Talent.dbc id, uint8 0-based rank) each
+        // (Player::BuildPetTalentsInfoData). No pet, or one without a talent family, writes the points and a 0 count.
+        if (!packet.hasRemaining(5)) return;
+        const uint32_t unspent = packet.readUInt32();
+        const uint8_t count = packet.readUInt8();
+        std::vector<std::pair<uint32_t, uint8_t>> talents;
+        for (uint8_t i = 0; i < count && packet.hasRemaining(5); ++i) {
+            const uint32_t id = packet.readUInt32();
+            talents.emplace_back(id, packet.readUInt8());
+        }
+        owner_.applyOnlinePetTalents(unspent, talents);
+        return;
+    }
     if (talentType != 0) {
         return;
     }
@@ -2647,6 +2931,7 @@ void SpellHandler::handleTalentsInfo(network::Packet& packet) {
     loadTalentDbc();
 
     activeTalentSpec_ = activeTalentGroup;
+    talentGroupCount_ = talentGroupCount >= 1 && talentGroupCount <= 2 ? talentGroupCount : 1;
 
     for (uint8_t g = 0; g < talentGroupCount && g < 2; ++g) {
         if (!packet.hasRemaining(1)) break;
@@ -2770,6 +3055,9 @@ void SpellHandler::handlePetSpells(network::Packet& packet) {
         // UNIT_PET alone tells them the pet changed but not that its interface
         // should be redrawn.
         owner_.fireAddonEvent("PET_UI_UPDATE", {});
+        // PetActionBarFrame's PET_BAR_HIDE and PetPaperDollFrame's PET_UI_CLOSE: the pet is gone.
+        owner_.fireAddonEvent("PET_BAR_HIDE", {});
+        owner_.fireAddonEvent("PET_UI_CLOSE", {});
         return;
     }
 
@@ -2787,6 +3075,9 @@ void SpellHandler::handlePetSpells(network::Packet& packet) {
         // UNIT_PET alone tells them the pet changed but not that its interface
         // should be redrawn.
         owner_.fireAddonEvent("PET_UI_UPDATE", {});
+        // PetActionBarFrame's PET_BAR_HIDE and PetPaperDollFrame's PET_UI_CLOSE: the pet is gone.
+        owner_.fireAddonEvent("PET_BAR_HIDE", {});
+        owner_.fireAddonEvent("PET_UI_CLOSE", {});
         return;
     }
 
@@ -2844,6 +3135,31 @@ void SpellHandler::handlePetSpells(network::Packet& packet) {
                 owner_.petAutocastSpellsRef().insert(spellId);
             }
         }
+
+        // the pet's running cooldowns, which AC appends after the spell
+        // list (Player::PetSpellInitialize): uint8 count, then per entry uint32
+        // spell, uint16 category, uint32 cooldown ms, uint32 category cooldown
+        // ms - one of the two is set, and an "infinite" cooldown (until the
+        // pet leaves combat) is cooldown 1 with category 0x80000000. Dropped
+        // until now, so a pet dismissed and re-summoned showed every spell
+        // ready while the server still refused them. The pet bar reads the
+        // same cooldown map SMSG_SPELL_COOLDOWN fills for the pet.
+        if (isPreWotlk() || !packet.hasRemaining(1)) break;
+        const uint8_t cooldownCount = packet.readUInt8();
+        for (uint8_t i = 0; i < cooldownCount && packet.hasRemaining(14); ++i) {
+            const uint32_t cdSpell = packet.readUInt32();
+            packet.readUInt16();                               // category
+            const uint32_t cd = packet.readUInt32();
+            const uint32_t categoryCd = packet.readUInt32();
+            if (cdSpell == 0) continue;
+            // The infinite form has no duration to count down; it lifts with a
+            // later SMSG_COOLDOWN_EVENT. Shown as a long cooldown meanwhile.
+            const uint32_t ms = (categoryCd == 0x80000000u) ? 3600000u : std::max(cd, categoryCd);
+            if (ms == 0) continue;
+            const float seconds = ms / 1000.0f;
+            spellCooldowns_[cdSpell] = seconds;
+            spellCooldownTotals_[cdSpell] = seconds;
+        }
     } while (false);
 
     LOG_INFO("SMSG_PET_SPELLS: petGuid=0x", std::hex, owner_.petGuidRef(), std::dec,
@@ -2872,16 +3188,16 @@ void SpellHandler::dismissPet() {
     auto packet = PetActionPacket::build(
         owner_.petGuidRef(), pet::packPetAction(pet::ActionType::Command, pet::kAbandon));
     owner_.getSocket()->send(packet);
+    // GERATEN: 3.3.5a raises PET_DISMISS_START (seconds until the pet leaves) when the dismiss begins; hunters'
+    // Dismiss Pet leaves after a short delay (AC: pet is removed on the next update), so 0 is passed.
+    owner_.fireAddonEvent("PET_DISMISS_START", {"0"});
 }
 
 void SpellHandler::togglePetSpellAutocast(uint32_t spellId) {
     if (owner_.petGuidRef() == 0 || spellId == 0 || owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
     bool currentlyOn = owner_.petAutocastSpellsRef().count(spellId) != 0;
     uint8_t newState = currentlyOn ? 0 : 1;
-    network::Packet pkt(wireOpcode(Opcode::CMSG_PET_SPELL_AUTOCAST));
-    pkt.writeUInt64(owner_.petGuidRef());
-    pkt.writeUInt32(spellId);
-    pkt.writeUInt8(newState);
+    network::Packet pkt = request::petSpellAutocast(owner_.petGuidRef(), spellId, newState != 0);
     owner_.getSocket()->send(pkt);
     if (newState)
         owner_.petAutocastSpellsRef().insert(spellId);
@@ -2891,6 +3207,8 @@ void SpellHandler::togglePetSpellAutocast(uint32_t spellId) {
 }
 
 void SpellHandler::renamePet(const std::string& newName) {
+    // the local realm's CMSG_PET_RENAME for the controlled hunter pet.
+    if (auto* realm = owner_.localServiceRealm()) { if (!newName.empty()) realm->renamePet(0, newName); return; }
     if (owner_.petGuidRef() == 0 || owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
     if (newName.empty() || newName.size() > 12) return;
     auto packet = PetRenamePacket::build(owner_.petGuidRef(), newName, 0);
@@ -2985,6 +3303,7 @@ void SpellHandler::stopCasting() {
 }
 
 void SpellHandler::resetCastState() {
+    autoRepeatActive_ = false; // 4.1498
     restorationActive_ = false;
     restorationSpellId_ = 0;
     restorationTimeRemaining_ = 0.0f;
@@ -3854,6 +4173,24 @@ void SpellHandler::extractSkillFields(const FlatFieldMap& fields) {
         }
     }
 
+    // UNIT_ATTACK for a weapon skill (the sheet's attack rating), UNIT_DEFENSE for Defense (unit_stat_events.hpp).
+    bool weaponSkillChanged = false, defenseSkillChanged = false;
+    for (const auto& [id, sk] : newSkills) {
+        if (!weaponSkillLine(id) && id != kDefenseSkillLine) continue;
+        const auto it = owner_.playerSkillsRef().find(id);
+        if (it != owner_.playerSkillsRef().end() && it->second.value == sk.value && it->second.maxValue == sk.maxValue) continue;
+        (id == kDefenseSkillLine ? defenseSkillChanged : weaponSkillChanged) = true;
+    }
+    // a language skill gained or lost changes the chat language menu (game/language_skills.hpp).
+    bool languagesChanged = false;
+    for (const auto& lang : kLanguageSkills)
+        languagesChanged = languagesChanged ||
+            newSkills.count(lang.skillLine) != owner_.playerSkillsRef().count(lang.skillLine);
+    if (!owner_.playerSkillsRef().empty()) {   // the first skill block at login is the sheet's build, not a change
+        if (weaponSkillChanged) owner_.fireAddonEvent("UNIT_ATTACK", {"player"});
+        if (defenseSkillChanged) owner_.fireAddonEvent("UNIT_DEFENSE", {"player"});
+        if (languagesChanged) owner_.fireAddonEvent("LANGUAGE_LIST_CHANGED", {});
+    }
     bool skillsChanged = (newSkills.size() != owner_.playerSkillsRef().size());
     if (!skillsChanged) {
         for (const auto& [id, sk] : newSkills) {
@@ -3949,7 +4286,7 @@ void SpellHandler::handleCastResult(network::Packet& packet) {
             }
             owner_.addUIError(errMsg);
             if (owner_.spellCastFailedCallbackRef()) owner_.spellCastFailedCallbackRef()(castResultSpellId);
-                owner_.fireAddonEvent("UNIT_SPELLCAST_FAILED", spellcastArgs("player", castResultSpellId));
+                owner_.fireAddonEvent(castFailedEvent(castResult), spellcastArgs("player", castResultSpellId));
                 owner_.fireAddonEvent("UNIT_SPELLCAST_STOP",   spellcastArgs("player", castResultSpellId));
             // The second of the two chat writes. See handleCastFailed.
         }
@@ -3984,6 +4321,20 @@ void SpellHandler::handleSpellFailedOther(network::Packet& packet) {
 void SpellHandler::handleClearCooldown(network::Packet& packet) {
     if (packet.hasRemaining(4)) {
         uint32_t spellId = packet.readUInt32();
+        // AzerothCore 4e80596 writes the unit the cooldown belongs to after the spell
+        // (Player::SendClearCooldown, and Pet::RemoveSpellCooldown for the owner's pet). A pet's
+        // cleared cooldown lives in the same map (the pet bar reads it, and SMSG_PET_SPELLS
+        // fills it), so it is erased there too; any other unit's is ignored.
+        if (packet.hasRemaining(8)) {
+            const uint64_t unitGuid = packet.readUInt64();
+            if (unitGuid != 0 && unitGuid != owner_.getPlayerGuid()) {
+                if (unitGuid == owner_.petGuidRef()) {
+                    spellCooldowns_.erase(spellId);
+                    spellCooldownTotals_.erase(spellId);
+                }
+                return;
+            }
+        }
         spellCooldowns_.erase(spellId);
         spellCooldownTotals_.erase(spellId);
         for (auto& slot : owner_.actionBarRef()) {
@@ -4088,7 +4439,9 @@ void SpellHandler::handleSpellLogMiss(network::Packet& packet) {
     //                 + count × (uint64 victim + uint8 missInfo)
     // All expansions append uint32 reflectSpellId + uint8 reflectResult when
     // missInfo==REFLECT (11).
-    const bool spellMissUsesFullGuid = isActiveExpansion("tbc");
+    // AzerothCore 4e80596 writes these GUIDs with ObjectGuid's operator<<, a full uint64
+    // (ObjectGuid.cpp), not GetPackGUID(): WotLK reads them as TBC does.
+    const bool spellMissUsesFullGuid = isActiveExpansion("tbc") || isActiveExpansion("wotlk"); // Unit::SendSpellMiss
     auto readSpellMissGuid = [&]() -> uint64_t {
         if (spellMissUsesFullGuid)
             return (packet.hasRemaining(8)) ? packet.readUInt64() : 0;
@@ -4249,12 +4602,15 @@ void SpellHandler::handleSpellFailure(network::Packet& packet) {
 }
 
 void SpellHandler::handleItemCooldown(network::Packet& packet) {
-    // uint64 itemGuid + uint32 spellId + uint32 cooldownMs
+    // uint64 itemGuid + uint32 spellId [+ uint32 cooldownMs]
+    // AzerothCore 4e80596 sends only the first 12 bytes (Player::ApplyEquipCooldown,
+    // the on-equip cooldown of on-use items) and starts a fixed 30 s cooldown server-side;
+    // the old 16-byte minimum dropped the packet, so equipping a trinket showed no swirl.
     size_t rem = packet.getRemainingSize();
-    if (rem >= 16) {
+    if (rem >= 12) {
         uint64_t itemGuid = packet.readUInt64();
         uint32_t spellId  = packet.readUInt32();
-        uint32_t cdMs     = packet.readUInt32();
+        uint32_t cdMs     = packet.hasRemaining(4) ? packet.readUInt32() : 30000u; // AddSpellCooldown(..., 30 * IN_MILLISECONDS)
         float cdSec = cdMs / 1000.0f;
         if (cdSec > 0.0f) {
             if (spellId != 0) {
@@ -4305,7 +4661,10 @@ void SpellHandler::handleDispelFailed(network::Packet& packet) {
     //              [+ count × uint32 failedSpellId]
     // TBC:         uint64 caster + uint64 victim + uint32 spellId
     //              [+ count × uint32 failedSpellId]
-    const bool dispelUsesFullGuid = isActiveExpansion("tbc");
+    // AzerothCore 4e80596 (Spell::EffectDispel / EffectStealBeneficialBuff) writes the
+    // TBC shape on 3.3.5a too: full caster GUID, full victim GUID, uint32 spell, failed ids.
+    // The old WotLK branch read spell-first with packed GUIDs and never matched the caster.
+    const bool dispelUsesFullGuid = isActiveExpansion("tbc") || isActiveExpansion("wotlk");
     uint32_t dispelSpellId = 0;
     uint64_t dispelCasterGuid = 0;
     if (dispelUsesFullGuid) {
@@ -4338,9 +4697,11 @@ void SpellHandler::handleDispelFailed(network::Packet& packet) {
 }
 
 void SpellHandler::handleTotemCreated(network::Packet& packet) {
-    // WotLK:       uint8 slot + packed_guid + uint32 duration + uint32 spellId
-    // TBC/Classic: uint8 slot + uint64 guid  + uint32 duration + uint32 spellId
-    const bool totemTbcLike = isPreWotlk();
+    // uint8 slot + uint64 guid + uint32 duration + uint32 spellId
+    // AzerothCore 4e80596 (WorldPackets::Totem::TotemCreated) streams the ObjectGuid
+    // in full on 3.3.5a as well; the old WotLK branch read a packed GUID and so took the
+    // GUID's second byte as the duration's first.
+    const bool totemTbcLike = true;
     if (!packet.hasRemaining(totemTbcLike ? 17u : 9u) ) return;
     uint8_t slot = packet.readUInt8();
     if (totemTbcLike)
@@ -4472,32 +4833,16 @@ void SpellHandler::handleSpellEnergizeLog(network::Packet& packet) {
     // WotLK: packed_guid victim + packed_guid caster + uint32 spellId + uint32 powerType + int32 amount
     // TBC: full uint64 victim + uint64 caster + uint32 spellId + uint32 powerType + int32 amount
     // Classic/Vanilla: packed_guid (same as WotLK). PowerType is uint32 in every expansion.
+    // PowerType is a uint32 on the wire in every expansion; reading it as a uint8 left 3 bytes
+    // in front of amount. 4.1888 parsed by parseSpellEnergizeLog (session_packets.cpp).
     const bool energizeTbc = isActiveExpansion("tbc");
-    auto readEnergizeGuid = [&]() -> uint64_t {
-        if (energizeTbc)
-            return (packet.hasRemaining(8)) ? packet.readUInt64() : 0;
-        return packet.readPackedGuid();
-    };
-    if (!packet.hasRemaining(energizeTbc ? 8u : 1u)
-        || (!energizeTbc && !packet.hasFullPackedGuid())) {
-        packet.skipAll(); return;
-    }
-    uint64_t victimGuid = readEnergizeGuid();
-    if (!packet.hasRemaining(energizeTbc ? 8u : 1u)
-        || (!energizeTbc && !packet.hasFullPackedGuid())) {
-        packet.skipAll(); return;
-    }
-    uint64_t casterGuid = readEnergizeGuid();
-    // spellId(4) + powerType(4) + amount(4) = 12. PowerType is a uint32 on the wire in
-    // every expansion (Vanilla/TBC/WotLK); reading it as a uint8 left 3 bytes in front of
-    // amount, turning a small power gain (e.g. 10 = 0x0000000A after powerType 0x00000001)
-    // into 0x0A000000 = 167772160 floating combat text.
-    if (!packet.hasRemaining(12)) {
-        packet.skipAll(); return;
-    }
-    uint32_t spellId       = packet.readUInt32();
-    uint8_t  energizePowerType = static_cast<uint8_t>(packet.readUInt32());
-    int32_t  amount        = static_cast<int32_t>(packet.readUInt32());
+    SpellEnergizeData en;
+    if (!parseSpellEnergizeLog(packet, energizeTbc, en)) { packet.skipAll(); return; }
+    const uint64_t victimGuid = en.victim;
+    const uint64_t casterGuid = en.caster;
+    const uint32_t spellId = en.spellId;
+    const uint8_t  energizePowerType = static_cast<uint8_t>(en.powerType);
+    const int32_t  amount = en.amount;
     bool isPlayerVictim = (victimGuid == owner_.getPlayerGuid());
     bool isPlayerCaster = (casterGuid == owner_.getPlayerGuid());
     if ((isPlayerVictim || isPlayerCaster) && amount > 0)
@@ -4575,6 +4920,9 @@ void SpellHandler::handleSpellDispelLog(network::Packet& packet) {
         || (!dispelUsesFullGuid && !packet.hasFullPackedGuid())) {
         packet.skipAll(); return;
     }
+    // Spell::EffectDispel (AzerothCore 4e80596) writes the victim first,
+    // then the caster - the order SMSG_SPELLSTEALLOG below already reads.
+    const bool victimFirst = isActiveExpansion("wotlk");
     uint64_t casterGuid = dispelUsesFullGuid
         ? packet.readUInt64() : packet.readPackedGuid();
     if (!packet.hasRemaining(dispelUsesFullGuid ? 8u : 1u)
@@ -4583,6 +4931,7 @@ void SpellHandler::handleSpellDispelLog(network::Packet& packet) {
     }
     uint64_t victimGuid = dispelUsesFullGuid
         ? packet.readUInt64() : packet.readPackedGuid();
+    if (victimFirst) std::swap(casterGuid, victimGuid);
     if (!packet.hasRemaining(9)) return;
     /*uint32_t dispelSpell =*/ packet.readUInt32();
     uint8_t isStolen = packet.readUInt8();
@@ -4759,7 +5108,9 @@ void SpellHandler::handleSpellInstaKillLog(network::Packet& packet) {
     // Sent when a unit is killed by a spell with SPELL_ATTR_EX2_INSTAKILL (e.g. Execute, Obliterate, etc.)
     // WotLK/Classic/Turtle: packed_guid caster + packed_guid victim + uint32 spellId
     // TBC:                  full uint64 caster + full uint64 victim + uint32 spellId
-    const bool ikUsesFullGuid = isActiveExpansion("tbc");
+    // AzerothCore 4e80596 writes these GUIDs with ObjectGuid's operator<<, a full uint64
+    // (ObjectGuid.cpp), not GetPackGUID(): WotLK reads them as TBC does.
+    const bool ikUsesFullGuid = isActiveExpansion("tbc") || isActiveExpansion("wotlk"); // Spell::EffectInstaKill
     auto ik_rem = [&]() { return packet.getRemainingSize(); };
     if (ik_rem() < (ikUsesFullGuid ? 8u : 1u)
         || (!ikUsesFullGuid && !packet.hasFullPackedGuid())) {
@@ -4955,13 +5306,20 @@ void SpellHandler::parseEffectFeedPet(network::Packet& packet, uint32_t effectLo
 void SpellHandler::handleSpellLogExecute(network::Packet& packet) {
     // WotLK/Classic/Turtle: packed_guid caster + uint32 spellId + uint32 effectCount
     // TBC:                  uint64 caster + uint32 spellId + uint32 effectCount
-    // Per-effect: uint8 effectType + uint32 effectLogCount + effect-specific data
-    // Effect 10 = POWER_DRAIN:   packed_guid target + uint32 amount + uint32 powerType + float multiplier
-    // Effect 11 = HEALTH_LEECH:  packed_guid target + uint32 amount + float multiplier
-    // Effect 24 = CREATE_ITEM:   uint32 itemEntry
-    // Effect 26 = INTERRUPT_CAST: packed_guid target + uint32 interrupted_spell_id
-    // Effect 49 = FEED_PET:      uint32 itemEntry
-    // Effect 114= CREATE_ITEM2:  uint32 itemEntry (same layout as CREATE_ITEM)
+    // Per effect: uint32 effectType + uint32 logCount + logCount x effect data.
+    // effect ids and data as AzerothCore 4e80596 Spell::SendLogExecute and the
+    // Spell::ExecuteLogEffect* helpers write them (ids are SharedDefines.h SpellEffects):
+    //   8 POWER_DRAIN, 62 POWER_BURN: packed target + uint32 amount + uint32 power + float multiplier
+    //   24 CREATE_ITEM:               uint32 itemEntry (157 CREATE_ITEM_2 is a @todo upstream)
+    //   68 INTERRUPT_CAST:            packed target + uint32 interrupted spell
+    //   101 FEED_PET:                 uint32 itemEntry (ExecuteLogEffectDestroyItem)
+    //   19 ADD_EXTRA_ATTACKS:         packed target + uint32 count
+    //   111 DURABILITY_DAMAGE:        packed target + int32 item + int32 slot
+    //   18/113 RESURRECT(_NEW), 33 OPEN_LOCK, 28 SUMMON, 50 TRANS_DOOR, 76 SUMMON_OBJECT_WILD,
+    //   83 DUEL, 89 GO_SET_DESTRUCTION_STATE, 102 DISMISS_PET, 104-107 SUMMON_OBJECT_SLOTn:
+    //                                 packed guid only
+    // The old table used shifted ids (10/11/26/49/114), so nothing it named ever matched
+    // and the first effect it did not know dropped the rest of the packet.
     const bool exeUsesFullGuid = isActiveExpansion("tbc");
     if (!packet.hasRemaining(exeUsesFullGuid ? 8u : 1u) ) {
         packet.skipAll(); return;
@@ -5000,6 +5358,28 @@ void SpellHandler::handleSpellLogExecute(network::Packet& packet) {
         } else if (effectType == SpellEffect::FEED_PET) {
             parseEffectFeedPet(packet, effectLogCount, exeCaster, exeSpellId,
                                isPlayerCaster);
+        } else if (effectType == SpellEffect::POWER_BURN) {
+            // ExecuteLogEffectTakeTargetPower with multiplier 0: same layout as POWER_DRAIN.
+            parseEffectPowerDrain(packet, effectLogCount, exeCaster, exeSpellId,
+                                  isPlayerCaster, exeUsesFullGuid);
+        } else if (effectType == SpellEffect::EXTRA_ATTACKS
+                   || effectType == SpellEffect::DURABILITY_DAMAGE
+                   || effectType == SpellEffect::RESURRECT || effectType == SpellEffect::RESURRECT_NEW
+                   || effectType == SpellEffect::OPEN_LOCK || effectType == SpellEffect::SUMMON
+                   || effectType == SpellEffect::TRANS_DOOR || effectType == SpellEffect::SUMMON_OBJECT_WILD
+                   || effectType == SpellEffect::DUEL || effectType == 89u
+                   || effectType == SpellEffect::DISMISS_PET
+                   || (effectType >= SpellEffect::SUMMON_OBJECT_SLOT1 && effectType <= SpellEffect::SUMMON_OBJECT_SLOT4)) {
+            // Not shown in the combat text; read past them so later effects still parse.
+            const size_t tail = effectType == SpellEffect::EXTRA_ATTACKS ? 4u
+                              : effectType == SpellEffect::DURABILITY_DAMAGE ? 8u : 0u;
+            bool ok = true;
+            for (uint32_t li = 0; li < effectLogCount && ok; ++li) {
+                uint64_t ignored = 0;
+                ok = readEffectLogTarget(packet, exeUsesFullGuid, ignored) && packet.hasRemaining(tail);
+                if (ok && tail) packet.setReadPos(packet.getReadPos() + tail);
+            }
+            if (!ok) { packet.skipAll(); break; }
         } else {
             // Unknown effect type - stop parsing to avoid misalignment
             packet.skipAll();
@@ -5238,24 +5618,21 @@ void SpellHandler::requestStabledPetList() {
 
 void SpellHandler::stablePet(uint8_t slot) {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket() || owner_.stableMasterGuidRef() == 0) return;
-    if (owner_.petGuidRef() == 0) {
-        owner_.raiseUiError("You do not have an active pet to stable.");
-        return;
-    }
+    // The server also accepts a healthy, unsummoned unslotted Hunter pet.
+    // Eligibility and selection of the first free slot belong to its authority.
     auto pkt = StablePetPacket::build(owner_.stableMasterGuidRef(), slot);
     owner_.getSocket()->send(pkt);
-    LOG_INFO("Sent CMSG_STABLE_PET: slot=", static_cast<int>(slot));
+    LOG_INFO("Sent CMSG_STABLE_PET: server selects first free slot");
 }
 
-// The stable master sells a fourth, fifth and sixth slot; the panel's buy
+// The WotLK stable master sells up to four stable slots; the panel's buy
 // button asks for one at a time and the server bills for whichever is next.
 // CMSG_BUY_STABLE_SLOT carries nothing but who is being asked - HandleBuyStableSlot
 // reads a guid and checks it is a stable master, and works the price out itself.
 void SpellHandler::buyStableSlot() {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket() ||
         owner_.stableMasterGuidRef() == 0) return;
-    network::Packet pkt(wireOpcode(Opcode::CMSG_BUY_STABLE_SLOT));
-    pkt.writeUInt64(owner_.stableMasterGuidRef());
+    network::Packet pkt = request::buyStableSlot(owner_.stableMasterGuidRef());
     owner_.getSocket()->send(pkt);
     LOG_INFO("Sent CMSG_BUY_STABLE_SLOT to npc=0x", std::hex,
              owner_.stableMasterGuidRef(), std::dec);
@@ -5267,8 +5644,7 @@ void SpellHandler::buyStableSlot() {
 void SpellHandler::abandonPet() {
     if (owner_.petGuidRef() == 0 || owner_.getState() != WorldState::IN_WORLD ||
         !owner_.getSocket()) return;
-    network::Packet pkt(wireOpcode(Opcode::CMSG_PET_ABANDON));
-    pkt.writeUInt64(owner_.petGuidRef());
+    network::Packet pkt = request::petAbandon(owner_.petGuidRef());
     owner_.getSocket()->send(pkt);
     LOG_INFO("Sent CMSG_PET_ABANDON for pet=0x", std::hex, owner_.petGuidRef(), std::dec);
 }

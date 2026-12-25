@@ -17,7 +17,7 @@ layout(set = 0, binding = 0) uniform PerFrame {
 
 // Per-draw push constants (batch-level data only)
 layout(push_constant) uniform Push {
-    int texCoordSet;         // UV set index (0 or 1)
+    int texCoordSet;         // 0 / 1 = UV set, 2 = sphere environment map
     int isFoliage;           // -1 = sky, 0 = none, 1 = foliage, 2 = ground clutter
     int instanceDataOffset;  // Base index into InstanceSSBO for this draw group
     float swayRefHeight;     // Model height the sway normalises against (model space)
@@ -205,7 +205,17 @@ void main() {
     Normal = mat3(model) * norm.xyz;
 
     vec4 uvM = instanceData[instIdx].uvLinear;
-    TexCoord = mat2(uvM.xy,uvM.zw) * (push.texCoordSet == 1 ? aTexCoord2 : aTexCoord) + uvOff;
+    vec2 baseUV = push.texCoordSet == 1 ? aTexCoord2 : aTexCoord;
+    if (push.texCoordSet == 2) {
+        // Sphere environment map (tex_unit_lookup -1): the eye ray reflected
+        // about the view-space normal, mapped onto the sphere texture.
+        vec3 viewNormal = normalize(mat3(view) * Normal);
+        vec3 viewDir = normalize((view * worldPos).xyz);
+        vec3 r = reflect(viewDir, viewNormal);
+        float m = 2.0 * sqrt(r.x * r.x + r.y * r.y + (r.z + 1.0) * (r.z + 1.0));
+        baseUV = r.xy / max(m, 1e-4) + 0.5;
+    }
+    TexCoord = mat2(uvM.xy,uvM.zw) * baseUV + uvOff;
 
     InstanceOrigin = model[3].xyz;
     ModelHeight = pos.z;

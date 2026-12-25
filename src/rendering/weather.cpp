@@ -264,10 +264,10 @@ void Weather::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet) {
     }
 
     // Bind pipeline
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    countedCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
 
     // Bind per-frame descriptor set (set 0 - camera UBO)
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout,
+    countedCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout,
         0, 1, &perFrameSet, 0, nullptr);
 
     // Push constants
@@ -280,7 +280,7 @@ void Weather::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet) {
     vkCmdBindVertexBuffers(cmd, 0, 1, &dynamicVB, &offset);
 
     // Draw particles as points
-    vkCmdDraw(cmd, static_cast<uint32_t>(particlePositions.size()), 1, 0, 0);
+    countedCmdDraw(cmd, static_cast<uint32_t>(particlePositions.size()), 1, 0, 0);
 }
 
 void Weather::resetParticles(const Camera& camera) {

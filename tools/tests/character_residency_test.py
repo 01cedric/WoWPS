@@ -44,6 +44,8 @@ static void vmaDestroyBuffer(VmaAllocator allocator, VkBuffer buffer, VmaAllocat
     assert(allocator == 2718 && allocation == buffer + 100000);
     ++buffersDestroyed[buffer];
 }
+// 4.1504 production code calls the tracked/counted wrappers (vk_utils.hpp, render_frame_counters.hpp)
+#define trackedVmaDestroyBuffer vmaDestroyBuffer
 struct VkTexture {
     uint64_t id;
     explicit VkTexture(uint64_t value) : id(value) {}

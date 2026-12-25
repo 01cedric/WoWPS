@@ -11,6 +11,13 @@ inline bool localSpellEquipmentReady(const LocalRealmPlayer& p,const LocalWorldC
             (!spell.requiredItemSubclasses||(meta->subClass<32&&(spell.requiredItemSubclasses&(1u<<meta->subClass)))) &&
             (!spell.requiredInventoryTypes||(item->inventoryType<32&&(spell.requiredInventoryTypes&(1u<<item->inventoryType))));
     };
+    // P4 Player::HasItemFitToSpellRequirements reads GetUseableItemByPos: a weapon slot whose attack type is disarmed
+    // (Unit::CanUseAttackType - MOD_DISARM, MOD_DISARM_OFFHAND, MOD_DISARM_RANGED) holds no usable item. The main / off hand
+    // requirements (SPELL_ATTR3_REQUIRES_*_HAND_WEAPON) read GetWeaponForAttack(useable false) and keep the item.
+    bool disarmed[3]={false,false,false};
+    for(const auto& a:p.harmfulAuras){disarmed[0]=disarmed[0]||a.disarmed;disarmed[1]=disarmed[1]||a.disarmedOffHand;disarmed[2]=disarmed[2]||a.disarmedRanged;}
+    const auto usable=[&](size_t slot){const auto main=localEquipmentIndex(LocalEquipmentSlot::MainHand);
+        return slot<main||slot>main+2||!disarmed[slot-main];};
     if(spell.requiresMainHand&&!fits(localEquipmentIndex(LocalEquipmentSlot::MainHand),true))return false;
     if(spell.requiresOffHand&&!fits(localEquipmentIndex(LocalEquipmentSlot::OffHand),true))return false;
     if(spell.requiredItemClass<0)return true;
@@ -19,7 +26,7 @@ inline bool localSpellEquipmentReady(const LocalRealmPlayer& p,const LocalWorldC
         const bool weaponSlot=i>=localEquipmentIndex(LocalEquipmentSlot::MainHand)&&i<=localEquipmentIndex(LocalEquipmentSlot::Ranged);
         if(spell.requiredItemClass==2&&!weaponSlot)continue;
         if(spell.requiredItemClass==4&&(i==localEquipmentIndex(LocalEquipmentSlot::MainHand)||i==localEquipmentIndex(LocalEquipmentSlot::Tabard)))continue;
-        if(fits(i,false))return true;
+        if(usable(i)&&fits(i,false))return true;
     }
     return false;
 }

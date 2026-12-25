@@ -2,6 +2,7 @@
 #include "game/equipment_hash.hpp"
 #include "ui/ui_colors.hpp"
 #include "rendering/character_preview.hpp"
+#include "rendering/character_renderer.hpp"
 #include "rendering/renderer.hpp"
 #include "pipeline/asset_manager.hpp"
 #include "core/application.hpp"
@@ -179,6 +180,12 @@ void CharacterScreen::prepareScene(game::GameHandler& gameHandler, float deltaTi
                      " modelReady=", ready, " equipment=", character.equipment.size());
         }
     }
+    if (auto* models = preview_->getCharacterRenderer(); models && preview_->isModelLoaded()) {
+        const bool ghost = selectedCharacterIndex >= 0 &&
+            static_cast<size_t>(selectedCharacterIndex) < characters.size() &&
+            (characters[selectedCharacterIndex].flags & 0x2000u);
+        models->setInstanceOpacity(preview_->getInstanceId(), ghost ? .5f : 1.f);
+    }
     preview_->update(std::clamp(deltaTime, 0.0f, 0.1f));
     preview_->render();
     preview_->requestComposite();
@@ -206,7 +213,7 @@ void CharacterScreen::render(game::GameHandler& gameHandler) {
         ui_.end();
         return;
     }
-    const bool modalUp = deleteConfirmStage != 0 || showAddonsWindow_;
+    const bool modalUp = deleteConfirmStage != 0 || showAddonsWindow_ || renameGuid_ != 0;
     if (modalUp) ui_.pushInert();
     const float right = screen.x - px(22);
     const float left = right - px(264);
@@ -233,7 +240,8 @@ void CharacterScreen::render(game::GameHandler& gameHandler) {
             const ImU32 nameColor = selected ? theme.ink : IM_COL32(238, 224, 174, 255);
             ui_.text(ImVec2(a.x + px(10), a.y + px(3)), character.name.c_str(), px(17), nameColor);
             char description[96];
-            std::snprintf(description, sizeof(description), "Level %u %s %s", character.level,
+            std::snprintf(description, sizeof(description), "%sLevel %u %s %s",
+                          (character.flags & 0x2000u) ? "Ghost - " : "", character.level,
                           game::getRaceName(character.race), game::getClassName(character.characterClass));
             ui_.text(ImVec2(a.x + px(10), a.y + px(21)), description, px(12),
                      ImGui::ColorConvertFloat4ToU32(classColor(static_cast<uint8_t>(character.characterClass))));
@@ -328,6 +336,7 @@ void CharacterScreen::render(game::GameHandler& gameHandler) {
     if (deleteConfirmStage != 0)
         renderDeleteConfirm(characters[static_cast<size_t>(selectedCharacterIndex)], screen.x, screen.y);
     if (showAddonsWindow_) renderAddonsSheet(screen.x, screen.y);
+    if (renameGuid_ != 0) renderRenameSheet(screen.x, screen.y);
     ui_.end();
 
     // Screen callbacks may replace the character vector, start map loading or
@@ -335,6 +344,17 @@ void CharacterScreen::render(game::GameHandler& gameHandler) {
     if (deferredDeleteGuid_ != 0) {
         const uint64_t guid = std::exchange(deferredDeleteGuid_, 0);
         if (onDeleteCharacter) onDeleteCharacter(guid);
+        return;
+    }
+    if (deferredRenameGuid_ != 0) {
+        const uint64_t guid = std::exchange(deferredRenameGuid_, 0);
+        if (renameRaceMode_ != 0) {   // 4.1904 CMSG_CHAR_FACTION_CHANGE / CMSG_CHAR_RACE_CHANGE
+            setStatus(renameRaceMode_ == 1 ? "Changing faction..." : "Changing race...");
+            if (onChangeRace) onChangeRace(guid, deferredRenameName_, deferredRace_, renameRaceMode_ == 1);
+            return;
+        }
+        setStatus(renameIsCustomize_ ? "Customizing character..." : "Renaming character...");
+        if (onRenameCharacter) onRenameCharacter(guid, deferredRenameName_);
         return;
     }
     if (goBack) { if (onBack) onBack(); return; }
@@ -345,6 +365,32 @@ void CharacterScreen::render(game::GameHandler& gameHandler) {
                     gameHandler.getState() == game::WorldState::CHAR_LIST_RECEIVED)) {
         gameHandler.requestCharacterList();
         setStatus("Retrieving character list...");
+    }
+    // the 3.3.5a client does not log in a character waiting for a rename or a customization (SMSG_CHAR_ENUM
+    // flags, AzerothCore Player::BuildEnumData); it asks for the new name and sends CMSG_CHAR_RENAME / _CUSTOMIZE.
+    if (enterGuid != 0 && !disconnected && !characterSelected && !modalUp) {   // 4.1905 local characters too
+        for (const auto& character : gameHandler.getCharacters()) {
+            if (character.guid != enterGuid || (!character.needsRename() && !character.needsCustomize() &&
+                                                !character.needsFactionChange() && !character.needsRaceChange())) continue;
+            renameGuid_ = enterGuid;
+            renameIsCustomize_ = !character.needsRename();
+            renameName_.setText(character.name);
+            // AT_LOGIN_CHANGE_FACTION / _RACE: the races the character's class may be, of the other faction for a
+            // faction change and of its own (but not its current race) for a race change; the server checks again.
+            renameRaceMode_ = character.needsRename() || character.needsCustomize() ? 0 : character.needsFactionChange() ? 1 : 2;
+            renameRaces_.clear(); renameRaceChoice_ = 0;
+            if (renameRaceMode_ != 0) {
+                const auto alliance = [](uint8_t r) { return r == 1 || r == 3 || r == 4 || r == 7 || r == 11; };
+                const uint8_t current = static_cast<uint8_t>(character.race);
+                for (uint8_t r : {1, 2, 3, 4, 5, 6, 7, 8, 10, 11}) {
+                    if (!game::isValidRaceClassCombo(static_cast<game::Race>(r), character.characterClass)) continue;
+                    if (renameRaceMode_ == 1 ? alliance(r) == alliance(current) : (alliance(r) != alliance(current) || r == current)) continue;
+                    renameRaces_.push_back(r);
+                }
+            }
+            enterGuid = 0;
+            break;
+        }
     }
     if (enterGuid != 0 && !disconnected && !characterSelected && !modalUp) {
         characterSelected = true;
@@ -444,9 +490,69 @@ void CharacterScreen::renderDeleteConfirm(const game::Character& character, floa
     ui_.setLayer(PaperLayer::Page);
 }
 
+void CharacterScreen::renderRenameSheet(float screenW, float screenH) {
+    const PaperTheme& theme = ui_.theme();
+    const auto px = [this](float units) { return ui_.px(units); };
+    ui_.setLayer(PaperLayer::Overlay);
+    ui_.scrim(0.5f);
+    const float w = std::min(px(480), screenW - px(40));
+    const float h = px(renameRaceMode_ != 0 ? 400.0f : 280.0f);
+    const ImVec2 a((screenW - w) * 0.5f, (screenH - h) * 0.5f);
+    const ImVec2 b(a.x + w, a.y + h);
+    ui_.sheet(a, b, /*taped=*/false);
+    ui_.claimMouse(a, b);
+    Column col{a.x + px(28), b.x - px(28), a.y + px(28)};
+    ui_.text(col.at(), renameIsCustomize_ ? "Customize Character" : "Rename Character", px(26), theme.ink,
+             /*titleFace=*/true);
+    col.gap(px(30));
+    const char* why = renameRaceMode_ == 1 ? "The realm has unlocked a faction change for this character. Choose its new race and confirm its name."
+        : renameRaceMode_ == 2 ? "The realm has unlocked a race change for this character. Choose its new race and confirm its name."
+        : renameIsCustomize_
+        ? "The realm has unlocked this character's customization. Confirm its name to continue; the look stays as it is."
+        : "The realm asks this character to choose a new name before entering the world.";
+    col.gap(ui_.wrapped(col.at(), col.width(), why, px(kBodySize), theme.inkSoft) + px(10));
+    PaperUI::FieldOpts opts;
+    opts.placeholder = "Character name";
+    const auto field = ui_.field("rename.name", col.at(), ImVec2(col.x1, col.at().y + px(34)), renameName_, opts);
+    if (renameRaceMode_ != 0) {   // 4.1904 the new race: one button per race the character may become
+        col.gap(px(46));
+        static const char* kRaceNames[] = {"", "Human", "Orc", "Dwarf", "Night Elf", "Undead", "Tauren", "Gnome", "Troll",
+                                           "", "Blood Elf", "Draenei"};
+        float x = col.x0;
+        for (size_t i = 0; i < renameRaces_.size(); ++i) {
+            const float bw = px(96);
+            if (x + bw > col.x1) { x = col.x0; col.gap(px(40)); }
+            const std::string id = "rename.race." + std::to_string(renameRaces_[i]);
+            if (ui_.button(id.c_str(), ImVec2(x, col.at().y), ImVec2(x + bw, col.at().y + px(32)), kRaceNames[renameRaces_[i]],
+                           i == renameRaceChoice_ ? PaperUI::ButtonKind::Primary : PaperUI::ButtonKind::Quiet))
+                renameRaceChoice_ = i;
+            x += bw + px(8);
+        }
+    }
+    const float y = b.y - px(28) - px(kButtonH);
+    const float bh = px(kButtonH);
+    if (ui_.button("rename.cancel", ImVec2(col.x0, y), ImVec2(col.x0 + px(110), y + bh), "Cancel") ||
+        ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+        renameGuid_ = 0;
+    }
+    const bool ok = !renameName_.text().empty() && (renameRaceMode_ == 0 || renameRaceChoice_ < renameRaces_.size());
+    if ((ui_.button("rename.confirm", ImVec2(col.x1 - px(150), y), ImVec2(col.x1, y + bh),
+                    renameRaceMode_ == 1 ? "Change Faction" : renameRaceMode_ == 2 ? "Change Race" :
+                    renameIsCustomize_ ? "Customize" : "Rename", PaperUI::ButtonKind::Primary, ok) ||
+         (field.submitted && ok)) && renameGuid_ != 0) {
+        deferredRenameGuid_ = std::exchange(renameGuid_, 0);
+        deferredRenameName_ = renameName_.text();
+        deferredRace_ = renameRaceMode_ != 0 ? renameRaces_[renameRaceChoice_] : 0;
+    }
+    ui_.setLayer(PaperLayer::Page);
+}
+
 void CharacterScreen::setStatus(const std::string& message, bool isError) {
     statusMessage = message;
     statusIsError = isError;
+    // A failed import or rejected slot never sends a world-entry callback.
+    // Allow the same selection to be retried without leaving this screen.
+    if (isError && localRealmMode_) characterSelected = false;
 }
 
 void CharacterScreen::renderAddonsSheet(float screenW, float screenH) {

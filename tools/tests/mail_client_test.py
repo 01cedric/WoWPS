@@ -20,7 +20,7 @@ using namespace wowee::game;
 struct ItemDef{uint32_t itemId=117,stackCount=20;};
 struct ItemSlot{ItemDef item;bool empty()const{return !item.itemId;}};
 struct Inventory{static constexpr int NUM_EQUIP_SLOTS=19;};
-struct MailAttachment{uint8_t slot=0;uint32_t itemGuidLow=0,itemId=0,stackCount=0;};
+struct MailAttachment{uint8_t slot=0;uint32_t itemGuidLow=0,itemId=0,enchantId=0,randomPropertyId=0,randomSuffix=0,stackCount=1,chargesOrDurability=0,maxDurability=0;}; // the production layout (world_packets.hpp)
 struct MailMessage{uint32_t messageId=0,flags=0,stationeryId=0;uint64_t senderGuid=0,money=0,cod=0;bool read=false;float expirationTime=0;std::string senderName,subject,body;std::vector<MailAttachment> attachments;};
 struct Realm {
  LocalRealmPlayer player;bool online=true,access=true,ok=true,queue=true;uint64_t revision=1,result=1;unsigned sends=0,requests=0;

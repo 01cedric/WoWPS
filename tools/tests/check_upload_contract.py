@@ -26,7 +26,7 @@ assert "5000000000ull" in wait
 ui = section("VkDescriptorSet VkContext::uploadImGuiTexture(", "void VkContext::releaseSurface(")
 assert ui.index("uiTextures_.reserve") < ui.index("vkCreateBuffer")
 assert ui.index("vkCreateImageView") < ui.index("immediateSubmit")
-assert ui.index("vkAllocateDescriptorSets") < ui.index("immediateSubmit")
+assert ui.index("trackedVkAllocateDescriptorSets") < ui.index("immediateSubmit")
 assert ui.index("uiTextures_.push_back") < ui.index("immediateSubmit")
 assert "if (!uploaded)" in ui
 assert "vkBindBufferMemory(device, stagingBuffer, stagingMemory, 0) != VK_SUCCESS" in ui

@@ -1347,6 +1347,19 @@ uint32_t WidgetTree::hitTestWheel(float x, float y) const {
     return hitTestFor(x, y, true);
 }
 
+// A faded popup can leave its button labels visible over the backpack.
+// Keep logical visibility and OnHide independent of opacity, but use the
+// same ancestor test for rendering and routing pointer input.
+static bool paintedChain(const WidgetTree& tree, const Widget& w) {
+    const Widget* current=&w;
+    for(unsigned depth=0; current && depth<256;++depth) {
+        if(!current->shown || current->alpha<=.001f) return false;
+        if(!current->parent) return true;
+        current=tree.get(current->parent);
+    }
+    return false;
+}
+
 uint32_t WidgetTree::hitTestFor(float x, float y, bool forWheel) const {
     if(!std::isfinite(x) || !std::isfinite(y))return 0;
     const Widget* best = nullptr;
@@ -1381,6 +1394,7 @@ uint32_t WidgetTree::hitTestFor(float x, float y, bool forWheel) const {
         if (hx1 <= hx0 || hy1 <= hy0) continue;  // inset to nothing: unclickable
         if (x < hx0 || x > hx1) continue;
         if (y < hy0 || y > hy1) continue;
+        if (!paintedChain(*this,w)) continue;
         // Scrolled out of sight is out of reach. A scroll frame shows a window
         // onto a taller child, and the part of that child above or below the
         // window is not drawn - so it must not be clickable either, or a quest
@@ -1473,7 +1487,7 @@ void WidgetTree::considerForDraw(const Widget& w) {
     // below, because that filter drops precisely those containers.
     if (w.kind == WidgetKind::Frame) hitCandidates_.push_back(w.id);
     {
-        if (w.alpha <= 0.001f) return;
+        if (!paintedChain(*this,w)) return;
         // Frames are containers, except when they carry a backdrop or are a
         // status bar - then the frame itself has something to paint, and it
         // paints underneath its own regions because they sit a level above it.

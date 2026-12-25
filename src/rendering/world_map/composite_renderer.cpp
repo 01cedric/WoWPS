@@ -2,8 +2,6 @@
 // Extracted from WorldMap::initialize, shutdown, compositePass, loadZoneTextures,
 // loadOverlayTextures, destroyZoneTextures (Phase 7 of refactoring plan).
 #include "rendering/world_map/composite_renderer.hpp"
-#include <cstdio>
-#include <new>
 #include "rendering/vk_context.hpp"
 #include "rendering/vk_texture.hpp"
 #include "rendering/vk_render_target.hpp"
@@ -24,14 +22,16 @@ CompositeRenderer::~CompositeRenderer() {
 }
 
 void CompositeRenderer::ensureTextureSlots(size_t zoneCount, const std::vector<Zone>& zones) {
+    if (zoneTextureSlots_.size() >= zoneCount) return;
     zoneTextureSlots_.resize(zoneCount);
-    for (size_t i = 0; i < zoneCount; ++i) {
+    for (size_t i = 0; i < zoneCount; i++) {
         auto& slots = zoneTextureSlots_[i];
-        slots.overlays.resize(zones[i].overlays.size());
-        for (size_t oi = 0; oi < zones[i].overlays.size(); ++oi) {
-            const auto& ov = zones[i].overlays[oi];
-            slots.overlays[oi].tiles.resize(static_cast<size_t>(ov.tileCols) *
-                                           static_cast<size_t>(ov.tileRows), nullptr);
+        if (slots.overlays.size() != zones[i].overlays.size()) {
+            slots.overlays.resize(zones[i].overlays.size());
+            for (size_t oi = 0; oi < zones[i].overlays.size(); oi++) {
+                const auto& ov = zones[i].overlays[oi];
+                slots.overlays[oi].tiles.resize(static_cast<size_t>(ov.tileCols) * static_cast<size_t>(ov.tileRows), nullptr);
+            }
         }
     }
 }
@@ -81,7 +81,7 @@ bool CompositeRenderer::initialize(VkContext* ctx, pipeline::AssetManager* am) {
     poolInfo.maxSets = MAX_DESC_SETS;
     poolInfo.poolSizeCount = 1;
     poolInfo.pPoolSizes = &poolSize;
-    vkCreateDescriptorPool(device, &poolInfo, nullptr, &descPool);
+    trackedVkCreateDescriptorPool(device, &poolInfo, nullptr, &descPool);
 
     // --- Allocate descriptor sets ---
     constexpr uint32_t tileSetCount = 24;
@@ -95,7 +95,7 @@ bool CompositeRenderer::initialize(VkContext* ctx, pipeline::AssetManager* am) {
     allocInfo.pSetLayouts = layouts.data();
 
     std::vector<VkDescriptorSet> allSets(totalSets);
-    vkAllocateDescriptorSets(device, &allocInfo, allSets.data());
+    trackedVkAllocateDescriptorSets(device, &allocInfo, allSets.data());
 
     uint32_t si = 0;
     for (auto& tileRow : tileDescSets)
@@ -258,12 +258,12 @@ void CompositeRenderer::shutdown() {
 }
 
 void CompositeRenderer::loadZoneTextures(int zoneIdx, std::vector<Zone>& zones,
-                                          const std::string& mapName) try {
-    if (std::chrono::steady_clock::now() < textureRetryAt_) return;
+                                          const std::string& mapName) {
     if (zoneIdx < 0 || zoneIdx >= static_cast<int>(zones.size())) return;
     ensureTextureSlots(zones.size(), zones);
     auto& slots = zoneTextureSlots_[zoneIdx];
     if (slots.tilesLoaded) return;
+    slots.tilesLoaded = true;
 
     const auto& zone = zones[zoneIdx];
     const std::string& folder = zone.areaName;
@@ -276,7 +276,6 @@ void CompositeRenderer::loadZoneTextures(int zoneIdx, std::vector<Zone>& zones,
     int loaded = 0;
 
     for (int i = 0; i < 12; i++) {
-        if (slots.tileTextures[i]) continue;
         std::string path = "Interface\\WorldMap\\" + folder + "\\" +
                            folder + std::to_string(i + 1) + ".blp";
         auto blpImage = assetManager->loadTexture(path);
@@ -286,28 +285,20 @@ void CompositeRenderer::loadZoneTextures(int zoneIdx, std::vector<Zone>& zones,
         }
 
         auto tex = std::make_unique<VkTexture>();
-        if (!tex->upload(*vkCtx, blpImage.data.data(), blpImage.width, blpImage.height,
-                         VK_FORMAT_R8G8B8A8_UNORM, false)) throw std::bad_alloc();
+        tex->upload(*vkCtx, blpImage.data.data(), blpImage.width, blpImage.height,
+                    VK_FORMAT_R8G8B8A8_UNORM, false);
         tex->createSampler(device, VK_FILTER_LINEAR, VK_FILTER_LINEAR,
                            VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, 1.0f);
 
+        slots.tileTextures[i] = tex.get();
         zoneTextures.push_back(std::move(tex));
-        slots.tileTextures[i] = zoneTextures.back().get();
-        compositedIdx_ = -1;
         loaded++;
     }
 
-    slots.tilesLoaded = true;
     LOG_INFO("CompositeRenderer: loaded ", loaded, "/12 tiles for '", folder, "'");
-} catch (const std::bad_alloc&) {
-    textureRetryAt_ = std::chrono::steady_clock::now() + std::chrono::seconds(1);
-    if (assetManager) assetManager->trimFileCache();
-    if (vkCtx) vkCtx->finishInterruptedUploadBatch();
-    std::fprintf(stderr, "[WORLD_MAP_MEMORY] texture upload deferred; retaining completed tiles\n");
 }
 
-void CompositeRenderer::loadOverlayTextures(int zoneIdx, std::vector<Zone>& zones) try {
-    if (std::chrono::steady_clock::now() < textureRetryAt_) return;
+void CompositeRenderer::loadOverlayTextures(int zoneIdx, std::vector<Zone>& zones) {
     if (zoneIdx < 0 || zoneIdx >= static_cast<int>(zones.size())) return;
     ensureTextureSlots(zones.size(), zones);
 
@@ -325,10 +316,10 @@ void CompositeRenderer::loadOverlayTextures(int zoneIdx, std::vector<Zone>& zone
         const auto& ov = zone.overlays[oi];
         auto& ovSlots = slots.overlays[oi];
         if (ovSlots.tilesLoaded) continue;
+        ovSlots.tilesLoaded = true;
 
         int tileCount = ov.tileCols * ov.tileRows;
         for (int t = 0; t < tileCount; t++) {
-            if (ovSlots.tiles[t]) continue;
             std::string tileName = ov.textureName + std::to_string(t + 1);
             std::string path = "Interface\\WorldMap\\" + folder + "\\" + tileName + ".blp";
             auto blpImage = assetManager->loadTexture(path);
@@ -338,25 +329,18 @@ void CompositeRenderer::loadOverlayTextures(int zoneIdx, std::vector<Zone>& zone
             }
 
             auto tex = std::make_unique<VkTexture>();
-            if (!tex->upload(*vkCtx, blpImage.data.data(), blpImage.width, blpImage.height,
-                             VK_FORMAT_R8G8B8A8_UNORM, false)) throw std::bad_alloc();
+            tex->upload(*vkCtx, blpImage.data.data(), blpImage.width, blpImage.height,
+                        VK_FORMAT_R8G8B8A8_UNORM, false);
             tex->createSampler(device, VK_FILTER_LINEAR, VK_FILTER_LINEAR,
                                VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, 1.0f);
 
+            ovSlots.tiles[t] = tex.get();
             zoneTextures.push_back(std::move(tex));
-            ovSlots.tiles[t] = zoneTextures.back().get();
-            compositedIdx_ = -1;
             totalLoaded++;
         }
-        ovSlots.tilesLoaded = true;
     }
 
     LOG_INFO("CompositeRenderer: loaded ", totalLoaded, " overlay tiles for '", folder, "'");
-} catch (const std::bad_alloc&) {
-    textureRetryAt_ = std::chrono::steady_clock::now() + std::chrono::seconds(1);
-    if (assetManager) assetManager->trimFileCache();
-    if (vkCtx) vkCtx->finishInterruptedUploadBatch();
-    std::fprintf(stderr, "[WORLD_MAP_MEMORY] texture upload deferred; retaining completed tiles\n");
 }
 
 void CompositeRenderer::detachZoneTextures() {
@@ -421,8 +405,7 @@ void CompositeRenderer::compositePass(VkCommandBuffer cmd,
     pendingCompositeIdx_ = -1;
 
     if (compositedIdx_ == zoneIdx) return;
-    // Slot allocation belongs to texture preparation, never command recording.
-    if (zoneIdx >= static_cast<int>(zoneTextureSlots_.size())) return;
+    ensureTextureSlots(zones.size(), zones);
 
     const auto& zone = zones[zoneIdx];
     const auto& slots = zoneTextureSlots_[zoneIdx];
@@ -453,7 +436,7 @@ void CompositeRenderer::compositePass(VkCommandBuffer cmd,
     vkCmdBindVertexBuffers(cmd, 0, 1, &quadVB, &offset);
 
     // --- Pass 1: Draw base map tiles (opaque) ---
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, tilePipeline);
+    countedCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, tilePipeline);
 
     for (int i = 0; i < 12; i++) {
         if (!slots.tileTextures[i] || !slots.tileTextures[i]->isValid()) continue;
@@ -461,7 +444,7 @@ void CompositeRenderer::compositePass(VkCommandBuffer cmd,
         int col = i % GRID_COLS;
         int row = i / GRID_COLS;
 
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+        countedCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                 tilePipelineLayout, 0, 1,
                                 &tileDescSets[frameIdx][i], 0, nullptr);
 
@@ -472,19 +455,18 @@ void CompositeRenderer::compositePass(VkCommandBuffer cmd,
         vkCmdPushConstants(cmd, tilePipelineLayout, VK_SHADER_STAGE_VERTEX_BIT,
                            0, sizeof(push), &push);
 
-        vkCmdDraw(cmd, 6, 1, 0, 0);
+        countedCmdDraw(cmd, 6, 1, 0, 0);
     }
 
     // --- Draw explored overlay textures on top of the base map ---
     bool hasOverlays = !zone.overlays.empty() && zone.areaID != 0;
     if (hasOverlays && overlayPipeline_) {
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, overlayPipeline_);
+        countedCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, overlayPipeline_);
 
         uint32_t descSlot = 0;
         for (int oi = 0; oi < static_cast<int>(zone.overlays.size()); oi++) {
             if (exploredOverlays.count(oi) == 0) continue;
             const auto& ov = zone.overlays[oi];
-            if (oi >= static_cast<int>(slots.overlays.size())) continue;
             const auto& ovSlots = slots.overlays[oi];
 
             for (int t = 0; t < static_cast<int>(ovSlots.tiles.size()); t++) {
@@ -501,7 +483,7 @@ void CompositeRenderer::compositePass(VkCommandBuffer cmd,
                 ovWrite.pImageInfo = &ovImgInfo;
                 vkUpdateDescriptorSets(device, 1, &ovWrite, 0, nullptr);
 
-                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                countedCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                         overlayPipelineLayout_, 0, 1,
                                         &overlayDescSets_[frameIdx][descSlot], 0, nullptr);
 
@@ -521,7 +503,7 @@ void CompositeRenderer::compositePass(VkCommandBuffer cmd,
                                    0, sizeof(WorldMapTilePush), &ovPush);
                 vkCmdPushConstants(cmd, overlayPipelineLayout_, VK_SHADER_STAGE_FRAGMENT_BIT,
                                    16, sizeof(glm::vec4), &ovPush.tintColor);
-                vkCmdDraw(cmd, 6, 1, 0, 0);
+                countedCmdDraw(cmd, 6, 1, 0, 0);
 
                 descSlot++;
             }
@@ -535,8 +517,8 @@ void CompositeRenderer::compositePass(VkCommandBuffer cmd,
             if (exploredOverlays.count(oi) > 0) { hasAnyExplored = true; break; }
         }
         if (!hasAnyExplored && !zone.overlays.empty()) {
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, overlayPipeline_);
-            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+            countedCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, overlayPipeline_);
+            countedCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                     overlayPipelineLayout_, 0, 1,
                                     &fogDescSet_, 0, nullptr);
 
@@ -549,7 +531,7 @@ void CompositeRenderer::compositePass(VkCommandBuffer cmd,
                                0, sizeof(WorldMapTilePush), &fogPush);
             vkCmdPushConstants(cmd, overlayPipelineLayout_, VK_SHADER_STAGE_FRAGMENT_BIT,
                                16, sizeof(glm::vec4), &fogPush.tintColor);
-            vkCmdDraw(cmd, 6, 1, 0, 0);
+            countedCmdDraw(cmd, 6, 1, 0, 0);
         }
     }
 

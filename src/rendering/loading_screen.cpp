@@ -90,7 +90,7 @@ void LoadingScreen::shutdown() noexcept {
     auto destroy = [device, pool, layout, current, textures = std::move(textures)]() noexcept {
         // Sets are owned here, not by ImGui. A backend restart therefore cannot
         // invalidate a painting while a blocking world load is using it.
-        if (pool) vkDestroyDescriptorPool(device, pool, nullptr);
+        if (pool) trackedVkDestroyDescriptorPool(device, pool, nullptr);
         for (const auto& texture : current) destroyTexture(device, texture);
         for (const auto& texture : textures) destroyTexture(device, texture);
         if (layout) vkDestroyDescriptorSetLayout(device, layout, nullptr);
@@ -136,7 +136,7 @@ bool LoadingScreen::createDescriptorResources() {
     poolInfo.maxSets = 16;
     poolInfo.poolSizeCount = 1;
     poolInfo.pPoolSizes = &size;
-    if (vkCreateDescriptorPool(device, &poolInfo, nullptr, &descriptorPool) != VK_SUCCESS) {
+    if (trackedVkCreateDescriptorPool(device, &poolInfo, nullptr, &descriptorPool) != VK_SUCCESS) {
         vkDestroyDescriptorSetLayout(device, descriptorLayout, nullptr);
         descriptorLayout = VK_NULL_HANDLE;
         return false;
@@ -167,7 +167,7 @@ bool LoadingScreen::uploadTexture(const unsigned char* pixels, uint32_t width,
     auto fail = [&](const char* stage) {
         LOG_ERROR("Loading texture upload failed at ", stage, " (", width, "x", height, ")");
         cleanupStaging();
-        if (texture.descriptor) vkFreeDescriptorSets(device, descriptorPool, 1, &texture.descriptor);
+        if (texture.descriptor) trackedVkFreeDescriptorSets(device, descriptorPool, 1, &texture.descriptor);
         destroyTexture(device, texture);
         return false;
     };
@@ -219,7 +219,7 @@ bool LoadingScreen::uploadTexture(const unsigned char* pixels, uint32_t width,
     setInfo.descriptorPool = descriptorPool;
     setInfo.descriptorSetCount = 1;
     setInfo.pSetLayouts = &descriptorLayout;
-    if (vkAllocateDescriptorSets(device, &setInfo, &texture.descriptor) != VK_SUCCESS) return fail("descriptor");
+    if (trackedVkAllocateDescriptorSets(device, &setInfo, &texture.descriptor) != VK_SUCCESS) return fail("descriptor");
     VkDescriptorImageInfo imageDescriptor{sampler, texture.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
     write.dstSet = texture.descriptor;

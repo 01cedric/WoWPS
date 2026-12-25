@@ -1,0 +1,19 @@
+{
+ "owners": 3555,
+ "ownersWithMenu": 3550,
+ "ownersWithGossipFlag": 3554,
+ "gameObjectOwners": 227,
+ "menusReached": 4545,
+ "options": 4254,
+ "optionTypeDropped": 53,
+ "menus": 4518,
+ "menuTexts": 5338,
+ "menusEmpty": 27,
+ "optionConditionDropped": 58,
+ "textConditionDropped": 30,
+ "texts": 4593,
+ "textVariants": 5298,
+ "textsEmpty": 19,
+ "scriptTexts": 54,
+ "fingerprint": 3913816645
+}

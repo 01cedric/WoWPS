@@ -13,7 +13,7 @@ sys.path.insert(0, str(ROOT / "tools/local_realm"))
 import patch_gossip_catalog as tool  # noqa: E402
 
 CATALOG = ROOT / "assets/local_realm/catalog"
-REPORT = ROOT / "docs/GOSSIP_CATALOG_REPORT.json"
+REPORT = ROOT / "tools/tests/fixtures/GOSSIP_CATALOG_REPORT.json"
 
 
 def owners():
@@ -21,6 +21,15 @@ def owners():
     magic, count, width = struct.unpack_from("<8sII", data, 0)
     assert magic == tool.OWNERS_MAGIC and width == 12 and len(data) == 16 + 12 * count
     return [struct.unpack_from("<III", data, 16 + 12 * i) for i in range(count)]
+
+
+def gameobject_owners(path=CATALOG / "gossip_go_owners.pack"):
+    data = path.read_bytes()
+    magic, count, width = struct.unpack_from("<8sII", data, 0)
+    assert magic == b"WPGOG01\0" and width == 8 and len(data) == 16 + 8 * count
+    rows = [struct.unpack_from("<II", data, 16 + 8 * i) for i in range(count)]
+    assert [r[0] for r in rows] == sorted({r[0] for r in rows})
+    return rows
 
 
 def parse_menu(blob):
@@ -66,9 +75,13 @@ class GossipCatalogTests(unittest.TestCase):
         self.assertEqual(len(rows), report["owners"])
         self.assertEqual([r[0] for r in rows], sorted({r[0] for r in rows}))
         self.assertTrue(all(r[1] or r[2] & 1 for r in rows))
+        go_rows = gameobject_owners()
+        self.assertEqual(len(go_rows), report["gameObjectOwners"])
+        self.assertIn((148836, 1288), go_rows)  # Altar of Hakkar: GO data3 gossip menu.
         data, index = tool.keyed_pack_index(CATALOG / "gossip.pack")
         self.assertEqual(len(index), report["menus"])
         self.assertIn(0, index)  # the default per-npcflag options
+        self.assertIn(1288, index)  # reachable from the pinned Altar of Hakkar GO.
         texts_seen, options_seen = 0, 0
         for menu, (offset, length) in index.items():
             texts, options = parse_menu(data[offset:offset + length])
@@ -80,7 +93,9 @@ class GossipCatalogTests(unittest.TestCase):
                 self.assertTrue(o[7])
             for _, conditions in texts + [(None, o[9]) for o in options]:
                 for c in conditions:
-                    self.assertIn(c[0], tool.CONDITION_LIST)
+                    # 4.1747 since 4.1705 a CONDITION_INSTANCE_INFO boss state (13) is carried too, checked against
+                    # the player's instance instead of the player (patch_gossip_catalog.py).
+                    self.assertIn(c[0], tool.CONDITION_LIST | {13})
                     self.assertIn(c[2], (0, 1))
         self.assertEqual(texts_seen, report["menuTexts"])
         self.assertEqual(options_seen, report["options"])
@@ -119,7 +134,7 @@ class GossipCatalogTests(unittest.TestCase):
         self.assertEqual(sorted(c[0] for c in options[0][9]), [2, 8, 16])
         # Manifest: the three packs are listed with their sizes.
         manifest = json.loads((CATALOG / "manifest.json").read_text())
-        for name in ("gossip.pack", "gossip_texts.pack", "gossip_owners.pack"):
+        for name in ("gossip.pack", "gossip_texts.pack", "gossip_owners.pack", "gossip_go_owners.pack"):
             self.assertEqual(manifest["files"][name]["bytes"], (CATALOG / name).stat().st_size)
         self.assertTrue(manifest["fingerprint"])
 
@@ -133,10 +148,10 @@ class GossipCatalogTests(unittest.TestCase):
             for name in ("spawns.pack", "manifest.json"):
                 shutil.copy(CATALOG / name, copy / name)
             result = tool.patch(copy, tables, tool.spawned_entries_of(copy))
-            for name in ("gossip.pack", "gossip_texts.pack", "gossip_owners.pack"):
+            for name in ("gossip.pack", "gossip_texts.pack", "gossip_owners.pack", "gossip_go_owners.pack"):
                 self.assertEqual((copy / name).read_bytes(), (CATALOG / name).read_bytes(), name)
             report = json.loads(REPORT.read_text())
-            for key in ("owners", "menus", "options", "texts", "menuTexts", "textVariants"):
+            for key in ("owners", "gameObjectOwners", "menus", "options", "texts", "menuTexts", "textVariants"):
                 self.assertEqual(result[key], report[key])
 
 

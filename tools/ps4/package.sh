@@ -8,7 +8,7 @@
 # cmake/ps4.toolchain.cmake; it must contain wowee.elf. The package stages
 # everything the client reads at runtime from its own directory (assets/,
 # Data/, addons/) next to eboot.bin. Game data is NOT packaged: users put their
-# own MPQs in /data/wow_ps/Data on the console (see README.md).
+# own MPQs in /data/wow_ps/gamefiles/wotlk/Data on the console (see README.md).
 set -euo pipefail
 
 BUILD_DIR="${1:?usage: package.sh <build-dir> [out-dir]}"
@@ -109,24 +109,7 @@ done
 
 python3 "$REPO_DIR/tools/ps4/verify_shaders.py"
 
-# Resolve and validate the exact generated staging target before cleanup.
-OUT_DIR="$(python3 - "$REPO_DIR" "$BUILD_DIR" "$OUT_DIR" "$OO_PS4_TOOLCHAIN" <<'PY'
-from pathlib import Path
-import sys
-repo, build, output, sdk = (Path(p).resolve() for p in sys.argv[1:])
-protected = (Path('/'), Path.home().resolve(), repo, build, sdk)
-if any(output == p or output in p.parents for p in protected):
-    sys.exit('error: unsafe package output directory')
-if sdk in output.parents or (repo in output.parents and build not in output.parents):
-    sys.exit('error: package staging must not overwrite source or toolchain files')
-if Path(sys.argv[3]).is_symlink():
-    sys.exit('error: package output must not be a symlink')
-if output.exists() and any(output.iterdir()) and not (output / 'sce_sys/param.sfo').is_file():
-    sys.exit('error: refusing to clean a nonempty directory without package metadata')
-print(output)
-PY
-)"
-rm -rf -- "$OUT_DIR"
+rm -rf "$OUT_DIR"
 mkdir -p "$OUT_DIR/sce_sys/about" "$OUT_DIR/sce_module"
 
 echo "==> eboot.bin"
@@ -191,10 +174,18 @@ find "$REPO_DIR/assets/shaders" -maxdepth 1 -name '*.spv' -exec cp {} "$OUT_DIR/
 for d in textures local_realm; do
     [ -d "$REPO_DIR/assets/$d" ] && cp -r "$REPO_DIR/assets/$d" "$OUT_DIR/assets/$d"
 done
-for f in grass_biomes.json krayonload.png krayonsignin.png WoWPS.png; do
+for f in game_covers.conf menu.wav grass_biomes.json krayonload.png krayonsignin.png WoWPS.png; do
     [ -f "$REPO_DIR/assets/$f" ] && cp "$REPO_DIR/assets/$f" "$OUT_DIR/assets/$f"
 done
-cp -r "$REPO_DIR/Data" "$OUT_DIR/Data"
+# Copy metadata only, even if a developer mounted a client below Data/.
+mkdir -p "$OUT_DIR/Data/expansions/wotlk" "$OUT_DIR/Data/opcodes"
+for f in update_fields.json opcodes.json expansion.json dbc_layouts.json; do
+    cp "$REPO_DIR/Data/expansions/wotlk/$f" "$OUT_DIR/Data/expansions/wotlk/"
+done
+for f in canonical.json aliases.json; do
+    cp "$REPO_DIR/Data/opcodes/$f" "$OUT_DIR/Data/opcodes/"
+done
+# WotLK archives are read directly from /data/wow_ps/gamefiles/wotlk/Data/.
 if [ -d "$REPO_DIR/addons" ]; then
     cp -r "$REPO_DIR/addons" "$OUT_DIR/addons"
     cmake -DDIR="$OUT_DIR/addons" -P "$REPO_DIR/cmake/strip_saved_vars.cmake"
@@ -206,6 +197,11 @@ echo "==> pkg"
   "$TOOLS/create-gp4" -out pkg.gp4 --content-id="$CONTENT_ID" --files "$FILES" && \
   python3 "$REPO_DIR/tools/ps4/gp4_rootdir.py" pkg.gp4 . && \
   "$TOOLS/PkgTool.Core" pkg_build pkg.gp4 . )
+
+echo "==> validate pkg"
+# Reuse the same host crypto setup as pkg_build. In particular, a temporary
+# compatibility shim need not survive between separate WSL invocations.
+python3 "$REPO_DIR/tools/ps4/validate_pkg.py" "$TOOLS/PkgTool.Core" "$OUT_DIR/$CONTENT_ID.pkg"
 
 echo
 echo "Package: $OUT_DIR/$CONTENT_ID.pkg"

@@ -49,7 +49,13 @@ int main() {
     // Simulate a historical offline record too: reset must purge both stored
     // and live recipients without requiring their caster to log in with them.
     offline.statAuras={{974,60000,0,0,11,0,1,5,900,0,17,true}};
+    caster.money=0;
+    assert(!persisted.execute(caster,{LocalAction::ResetTalents},{&caster,&online},result));
+    assert(result=="You don't have enough money" && !caster.talents.empty());
+    assert(providerCalls==1 && online.statAuras.size()==1 && offline.statAuras.size()==1);
+    caster.money=10000;
     assert(persisted.execute(caster,{LocalAction::ResetTalents},{&caster,&online},result));
+    assert(!caster.money && caster.resetTalentsCost==10000);
     assert(providerCalls==2&&offline.statAuras.empty()&&online.statAuras.empty()&&caster.talents.empty());
     std::cout<<"PASS P03 persistence scope: offline recipient aura removed on transfer, ICD preserved, active/saved owners deduplicated, reset purges offline and live recipients\n";
     std::cout<<"PASS P03 authority runtime: actual cast/damage/heal dispatch; passive learned rank and reset; explicit triggered chain and per-root dedup; charge debit; cast-phase isolation; child identity; parent/root/caster attribution; departed original caster healing snapshot\n";

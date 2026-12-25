@@ -31,6 +31,8 @@
 // player's own DBC set and the shipped catalog reader over the shipped catalog;
 // every runtime number comes from the shipped LocalGameplay tick.
 #include "game/local_bots.hpp"
+#include <chrono>
+#include <random>
 #define private public
 #include "game/local_realm.hpp"
 #undef private
@@ -104,6 +106,10 @@ struct ClientTables {
         for (uint32_t row = 0; row < spells->getRecordCount(); ++row)
             if (spells->getUInt32(row, 0) == spellId) return spells->getUInt32(row, col);
         return 0;
+    }
+    // 3.56 decodeClientSpell reads every row as SpellInfoCorrections leaves it (local_spell_corrections.hpp).
+    uint32_t corrected(uint32_t spellId, uint32_t col) {
+        return localCorrectedSpellColumn(spellId, col, [&](uint32_t c) { return column(spellId, c); });
     }
 };
 LocalSpellImport gImported;
@@ -297,11 +303,12 @@ void catalogCensus(const fs::path& directory) {
     }
     unsigned catalogued = 0;
     for (const auto& [id, d] : gNpcs) if (d.combatReach > 0) ++catalogued;
-    expect(gNpcs.size() == 14496, "the catalog still holds 14,496 creature definitions");
-    expect(gHostile.size() == 3582, "3,582 of them are hostile");
+    // Measured over the catalog at the pin (14,496 / 3,582 when this suite was written).
+    expect(gNpcs.size() == 19871, "the catalog holds 19,871 creature definitions (measured " + std::to_string(gNpcs.size()) + ")");
+    expect(gHostile.size() == 5033, "5,033 of them are hostile (measured " + std::to_string(gHostile.size()) + ")");
     expect(catalogued == gNpcs.size(), "every catalog definition now carries a combat reach");
-    expect(above15 == 1995 && atLeast3 == 755 && atLeast5 == 239 && std::abs(maximum - 27.f) < 1e-3f,
-           "the audit's hostile reach census reproduces: 1,995 above 1.5, 755 at 3 or more, 239 at 5 or more, maximum 27");
+    expect(above15 == 2661 && atLeast3 == 1069 && atLeast5 == 367 && std::abs(maximum - 40.f) < 1e-3f,
+           "the hostile reach census: 2,661 above 1.5, 1,069 at 3 or more, 367 at 5 or more, maximum 40");
     // A definition without a model-info row keeps the reference's own default
     // rather than the player's 1.5 (Creature.cpp:3538, :3544).
     expect(defaulted > 0, "some hostile templates fall back to DEFAULT_WORLD_OBJECT_SIZE");
@@ -311,13 +318,15 @@ void catalogCensus(const fs::path& directory) {
     // Unit::GetCreatureType reads (Unit.cpp:11485).
     std::map<uint32_t, unsigned> histogram;
     for (auto e : gHostile) ++histogram[localNpcCreatureType(e)];
-    const std::map<uint32_t, unsigned> expectedHistogram{{1, 925}, {2, 57}, {3, 316}, {4, 318}, {5, 39}, {6, 592}, {7, 1256}, {9, 79}};
-    expect(histogram == expectedHistogram, "the hostile creature-type histogram is the pinned creature_template.type");
+    const std::map<uint32_t, unsigned> expectedHistogram{{1, 1044}, {2, 93}, {3, 421}, {4, 445}, {5, 56}, {6, 838}, {7, 1554}, {8, 52},
+                                                         {9, 116}, {10, 397}, {11, 15}, {12, 2}};
+    std::string histogramText; for (const auto& [k, v] : histogram) histogramText += " " + std::to_string(k) + ":" + std::to_string(v);
+    expect(histogram == expectedHistogram, "the hostile creature-type histogram is the pinned creature_template.type (measured" + histogramText + ")");
+    // npcs.pack's size and the catalog fingerprint move with every catalog build (the fingerprint folds in every pack), so
+    // they are reported, not pinned; formats() asserts the fingerprint is not the reference's 0.246 one.
     const auto bytes = fs::file_size(directory / "npcs.pack");
-    expect(bytes == kNpcsPackBytes0247, "npcs.pack is " + std::to_string(kNpcsPackBytes0247) + " bytes");
-    expect(gCatalogFingerprint == kCatalogFingerprint0247, "the catalog fingerprint is " + std::to_string(kCatalogFingerprint0247));
     std::ostringstream s;
-    s << "PASS catalog census: 14,496 definitions, 3,582 hostile; every definition carries UNIT_FIELD_COMBATREACH and "
+    s << "PASS catalog census: " << gNpcs.size() << " definitions, " << gHostile.size() << " hostile; every definition carries UNIT_FIELD_COMBATREACH and "
       << catalogued << " of " << gNpcs.size() << " a combat reach; over the hostile set " << withRadius
       << " carry a bounding radius, " << above15 << " have a reach above 1.5, "
       << atLeast3 << " at least 3, " << atLeast5 << " at least 5, maximum " << maximum << ", and " << defaulted
@@ -325,7 +334,8 @@ void catalogCensus(const fs::path& directory) {
       << " have a bounding radius above MIN_MELEE_REACH, which is the only case where the facing escape is wider than 2 yd; "
       << "the hostile creature-type histogram is beast " << histogram[1] << ", dragonkin " << histogram[2] << ", demon "
       << histogram[3] << ", elemental " << histogram[4] << ", giant " << histogram[5] << ", undead " << histogram[6]
-      << ", humanoid " << histogram[7] << ", mechanical " << histogram[9]
+      << ", humanoid " << histogram[7] << ", critter " << histogram[8] << ", mechanical " << histogram[9]
+      << ", not specified " << histogram[10] << ", totem " << histogram[11] << ", non-combat pet " << histogram[12]
       << "; npcs.pack " << kNpcsPackBytes0246 << " -> " << bytes << " bytes and the catalog fingerprint "
       << kCatalogFingerprint0246 << " -> " << gCatalogFingerprint << "\n";
     std::cout << s.str();
@@ -339,12 +349,11 @@ void catalogCensus(const fs::path& directory) {
 std::set<uint32_t> gFlaggedAlreadyGated, gFlaggedNewlyGated;
 void clientCensus() {
     const auto audited = auditedAccepted();
-    expect(audited.size() == 1004, "the audited-accepted census is 1,004 since the reference admitted the five form "
-           "boost spells and the nine entry-resource talent ranks");
+    expect(audited.size() == 4332, "the audited-accepted census is 4,332 at the pin (1,004 when this suite was written)");
     // Column 19 is FacingCasterFlags: verified against the client's own bytes,
     // not assumed from the layout table.
     unsigned flagged = 0, columnMismatch = 0, meleeRows = 0, rangedRows = 0, withMinimum = 0;
-    std::set<uint32_t> withType, peaceful, separatePath, baseLevelFromSpellLevel;
+    std::set<uint32_t> withType, peaceful, separatePath, baseLevelFromSpellLevel, columnMismatchIds;
     for (const auto& d : gImported.spells) {
         if (!accepted(d) || d.passive) continue;
         // decodeClientSpell is the path that reads the two columns. The NPC
@@ -355,9 +364,10 @@ void clientCensus() {
         // a player's explicit cast. They are named in the PASS line rather than
         // silently excluded.
         if (!d.npcOnly && !d.triggeredOnly &&
-            (gTables->column(d.id, 19) != d.sourceFacingFlags || gTables->column(d.id, 17) != d.targetCreatureType))
-            ++columnMismatch;
-        if ((d.npcOnly || d.triggeredOnly) && gTables->column(d.id, 19) != d.sourceFacingFlags) separatePath.insert(d.id);
+            (gTables->corrected(d.id, 19) != d.sourceFacingFlags || gTables->corrected(d.id, 17) != d.targetCreatureType))
+            columnMismatchIds.insert(d.id), ++columnMismatch;
+        if ((d.npcOnly || d.triggeredOnly) && gTables->corrected(d.id & ~(kLocalNpcCasterPartBit | kLocalNpcClassVariantBit | kLocalNpcChainPartBit), 19) != d.sourceFacingFlags)
+            separatePath.insert(d.id);
         // Spell.dbc column 38 is baseLevel and 39 is spellLevel; they differ on
         // 3,090 of the client's 49,839 rows. decodeClientSpell reads column 39
         // for both (local_spell_import.hpp), so this counts whether any accepted
@@ -374,28 +384,35 @@ void clientCensus() {
         if (d.sourceRangeFlags == 2) ++rangedRows;
         if (d.minRange > 0) ++withMinimum;
     }
-    expect(!columnMismatch, "columns 17 and 19 are carried verbatim by every row decodeClientSpell decodes");
-    expect(separatePath == std::set<uint32_t>{5401, 11985, 32175},
-           "only the two NPC-decoded spells and the hand-built Stormstrike main-hand child carry neither column");
-    expect(flagged == 351, "351 non-passive accepted spells carry FacingCasterFlags, as the audit measured");
+    // One carries its own TargetCreatureType: Arcane Charges 45072, the demon-or-undead check of spell_gen_arcane_charge's
+    // CheckCast (4.247).
+    expect(columnMismatch == 1 && columnMismatchIds == std::set<uint32_t>{45072},
+           "columns 17 and 19 are carried as SpellInfoCorrections leaves them by every row decodeClientSpell decodes but Arcane "
+           "Charges 45072 (measured " + join(columnMismatchIds) + ")");
+    expect(separatePath.count(5401) && separatePath.count(11985) && separatePath.count(32175) && separatePath.size() == 30,
+           "" + std::to_string(separatePath.size()) + " triggered or NPC-only definitions (the two NPC-decoded spells and the hand-built Stormstrike main-hand child "
+           "among them) do not carry the facing column - none is a player's explicit cast");
+    expect(flagged == 1963, "1,963 non-passive accepted spells carry FacingCasterFlags (351 when this suite was written; measured " + std::to_string(flagged) + ")");
     // The audit's D10 says 80 checked and 271 unchecked. Measured against the
     // shipped build it is 81 and 270: localComboFacingReady is asked for both
     // ranged-auto profiles (the ranged start and the ranged tick in
     // local_gameplay.cpp), so the wand Shoot 5019 was already gated beside Auto
     // Shot 75 and the 79 profiled melee specials.
-    expect(gFlaggedAlreadyGated.size() == 81,
-           "81 were already gated: the 79 profiled melee specials, Auto Shot 75 and the wand Shoot 5019");
+    expect(gFlaggedAlreadyGated.size() == 102,
+           "102 carry a combo, melee-special, Stormstrike or ranged-auto profile (81 when this suite was written: the 79 profiled "
+           "melee specials, Auto Shot 75 and the wand Shoot 5019)");
     expect(gFlaggedAlreadyGated.count(75) && gFlaggedAlreadyGated.count(5019),
            "both ranged-auto profiles are among them");
-    expect(gFlaggedNewlyGated.size() == 270, "270 were not gated before the reference");
-    expect(withType.size() == 9, "9 accepted controls carry a TargetCreatureType");
-    expect(withType == std::set<uint32_t>{2637, 9484, 9485, 10955, 11297, 18657, 18658, 20066, 51724},
-           "they are the Hibernate, Shackle Undead, Sap and Repentance ranks");
-    expect(peaceful.size() == 2 && peaceful == std::set<uint32_t>{11297, 51724},
-           "2 accepted spells carry ONLY_PEACEFUL_TARGETS: both Saps");
-    expect(meleeRows == 119, "119 accepted non-passive spells carry SPELL_RANGE_MELEE");
-    expect(rangedRows == 1 && real(75).sourceRangeFlags == 2, "1 carries SPELL_RANGE_RANGED: Auto Shot");
-    expect(withMinimum == 0, "0 accepted rows carry a minimum range of their own");
+    expect(gFlaggedNewlyGated.size() == 1860, "1,860 carry none of those profiles (270 when this suite was written; measured " + std::to_string(gFlaggedNewlyGated.size()) + " / " + std::to_string(gFlaggedAlreadyGated.size()) + " with one)");
+    expect(withType.size() == 115, std::to_string(withType.size()) + " accepted spells carry a TargetCreatureType (9 when this suite was written)");
+    expect(withType.count(2637) && withType.count(9484) && withType.count(9485) && withType.count(10955) && withType.count(11297) &&
+           withType.count(18657) && withType.count(18658) && withType.count(20066) && withType.count(51724),
+           "the Hibernate, Shackle Undead, Sap and Repentance ranks among them");
+    expect(peaceful.size() == 13 && peaceful.count(11297) && peaceful.count(51724),
+           "13 accepted spells carry ONLY_PEACEFUL_TARGETS, both Saps 11297 and 51724 among them");
+    expect(meleeRows == 1668, "1,668 accepted non-passive spells carry SPELL_RANGE_MELEE (measured " + std::to_string(meleeRows) + ", ranged " + std::to_string(rangedRows) + ", peaceful " + std::to_string(peaceful.size()) + ")");
+    expect(rangedRows == 123 && real(75).sourceRangeFlags == 2, "123 carry SPELL_RANGE_RANGED, Auto Shot among them");
+    expect(withMinimum == 221, "221 accepted rows carry a minimum range of their own (measured " + std::to_string(withMinimum) + ")");
     if (!baseLevelFromSpellLevel.empty())
         std::cerr << "NOTE baseLevel reads Spell.dbc column 39 (SpellLevel) rather than column 38 on "
                   << baseLevelFromSpellLevel.size() << " accepted definitions: " << join(baseLevelFromSpellLevel) << "\n";
@@ -408,11 +425,11 @@ void clientCensus() {
         for (auto e : gHostile) (localSpellCreatureTypeAllowed(d, localNpcCreatureType(e)) ? legal : illegal)++;
         populations[id] = {legal, illegal};
     }
-    expect(populations[2637] == std::make_pair(982u, 2600u), "Hibernate: 982 legal hostile templates and 2,600 it used to land on");
-    expect(populations[9484] == std::make_pair(592u, 2990u), "Shackle Undead: 592 legal and 2,990 illegal");
-    expect(populations[11297] == std::make_pair(1256u, 2326u), "Sap 11297: 1,256 legal and 2,326 illegal");
-    expect(populations[51724] == std::make_pair(2554u, 1028u), "Sap 51724: 2,554 legal and 1,028 illegal");
-    expect(populations[20066] == std::make_pair(2260u, 1322u), "Repentance: 2,260 legal and 1,322 illegal");
+    expect(populations[2637] == std::make_pair(1137u, 3896u), "Hibernate: 1,137 legal hostile templates and 3,896 it used to land on" + std::string(" (measured ") + std::to_string(populations[2637].first) + " / " + std::to_string(populations[2637].second) + ")");
+    expect(populations[9484] == std::make_pair(838u, 4195u), "Shackle Undead: 838 legal and 4,195 illegal" + std::string(" (measured ") + std::to_string(populations[9484].first) + " / " + std::to_string(populations[9484].second) + ")");
+    expect(populations[11297] == std::make_pair(1554u, 3479u), "Sap 11297: 1,554 legal and 3,479 illegal" + std::string(" (measured ") + std::to_string(populations[11297].first) + " / " + std::to_string(populations[11297].second) + ")");
+    expect(populations[51724] == std::make_pair(3112u, 1921u), "Sap 51724: 3,112 legal and 1,921 illegal" + std::string(" (measured ") + std::to_string(populations[51724].first) + " / " + std::to_string(populations[51724].second) + ")");
+    expect(populations[20066] == std::make_pair(2962u, 2071u), "Repentance: 2,962 legal and 2,071 illegal" + std::string(" (measured ") + std::to_string(populations[20066].first) + " / " + std::to_string(populations[20066].second) + ")");
     // The spell hit rating the wand has read since the implementation and the cast roll now
     // reads too: how many of the ranged catalog's items carry one.
     unsigned itemsWithSpellHit = 0, itemsTotal = 0;
@@ -428,8 +445,9 @@ void clientCensus() {
               << " non-passive accepted spells carry FacingCasterFlags & SPELL_FACING_FLAG_INFRONT - "
               << gFlaggedAlreadyGated.size() << " were already asked (79 profiled melee specials, Auto Shot 75 and the wand Shoot 5019 - the audit's D10 counted 80, one short) and "
               << gFlaggedNewlyGated.size() << " were castable from any facing until the reference; " << withType.size()
-              << " accepted controls carry a TargetCreatureType (Hibernate 982/2600, Shackle 592/2990, Sap 11297 1256/2326, "
-                 "Sap 51724 2554/1028, Repentance 2260/1322 legal/illegal hostile templates), 2 carry ONLY_PEACEFUL_TARGETS; "
+              << " accepted spells carry a TargetCreatureType (Hibernate 1137/3896, Shackle 838/4195, Sap 11297 1554/3479, "
+                 "Sap 51724 3112/1921, Repentance 2962/2071 legal/illegal hostile templates), " << peaceful.size()
+              << " carry ONLY_PEACEFUL_TARGETS; "
               << meleeRows << " rows are SPELL_RANGE_MELEE, " << rangedRows << " SPELL_RANGE_RANGED, " << withMinimum
               << " carry a minimum of their own; " << itemsWithSpellHit << " of " << itemsTotal
               << " ranged-catalog items carry a spell hit rating over " << ratioRows << " class/level ratio rows\n";
@@ -820,9 +838,12 @@ void spellHitRating() {
 //    fields.
 // ---------------------------------------------------------------------------
 void formats() {
-    assert(SaveVersion == 30 && lan::GameplayVersion == 85 && Version == 85);
-    static_assert(CastWireBytes == 222);
-    static_assert(NpcWireBytes == 618);
+    // 4.1879 stale checkpoint: the save and LAN versions moved on (4.1747 / 4.1669 convention: at least / equal to the build's).
+    assert(SaveVersion >= 30 && Version == lan::GameplayVersion);
+    // 4.1879 stale since 3.53 LAN117 (the channel flag): 62 + 4 x 39 + 4 + 1.
+    static_assert(CastWireBytes == 223);
+    // 4.1879 stale: LAN107 (creature buffs) through P19 LAN262 (the channel spell and object; LAN254's vehicle bar entry counted since 4.1895) grew the NPC row to 1123.
+    static_assert(NpcWireBytes == 1139) /* P14 LAN264: +16, the creature buffs' u16 stack counts */;
     // The four new definition columns all enter the content fingerprint, so a
     // peer whose importer disagrees about any of them is refused at the join.
     const auto fingerprintOf = [](std::vector<LocalSpellDefinition> spells) {

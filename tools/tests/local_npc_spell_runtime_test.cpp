@@ -19,6 +19,7 @@ int main() {
         assert(events[0].spellTypeMask==7&&events[2].spellTypeMask==7);
         assert(events[1].attackType==LocalCombatAttackType::Magic&&!events[1].actorIsPlayer);
         assert(f.game.npcs()[0].npcSpellTimerMs>0);
+        assert(!f.game.npcs()[0].npcCastFailSerial&&!f.game.npcs()[0].npcCastFailSpell); // P20 a finished cast: no SendInterrupted
     }
     for(unsigned invalid=0;invalid<6;++invalid) {
         NpcSpellFixture f;f.arm();
@@ -28,7 +29,12 @@ int main() {
         if(invalid==3)++f.p.instanceId;
         if(invalid==4)f.p.x=40; // Still engaged, but outside the cast's range.
         if(invalid==5){auto n=f.game.npcs()[0];n.dead=true;n.respawnTimer=60;f.game.setRemoteNpcs({n});}
+        const uint32_t casting=f.game.npcs()[0].npcCastingSpellId;
         f.tick();assert(f.spells().empty());assert(!f.game.npcs()[0].npcCastingSpellId);
+        // P20 LAN273 Spell::cancel / _cast refusing the cast (its target dead, gone, out of reach): SendInterrupted's
+        // SMSG_SPELL_FAILED_OTHER - the counter advanced, the cancelled spell kept. A dead caster casts nothing.
+        if(invalid<5)assert(casting&&f.game.npcs()[0].npcCastFailSerial==1&&f.game.npcs()[0].npcCastFailSpell==casting);
+        else assert(!f.game.npcs()[0].npcCastFailSerial);
     }
     {
         NpcSpellFixture f;f.arm();auto n=f.game.npcs()[0];n.targetGuid=f.q.guid;n.threat[0]={f.q.guid,100000};
@@ -40,6 +46,7 @@ int main() {
         assert(events.size()==1&&events[0].kind==LocalCombatEventKind::SpellCast);
         assert(f.game.npcs()[0].npcSpellLaunched);f.p.x=45; // Launched missile retains its recipient beyond cast range.
         f.tick(3);events=f.spells();assert(events.size()==3&&events[1].target==f.p.guid);
+        assert(!f.game.npcs()[0].npcCastFailSerial); // P20 the missile landed: no SendInterrupted
     }
     {
         NpcSpellFixture f;auto n=f.game.npcs()[0];n.npcSpellTimerInitialized=true;n.npcSpellTimerMs=1;
@@ -59,8 +66,11 @@ int main() {
         LocalStatAura a{shield.id,60000,0,0,f.p.guid};a.absorbRemaining=10000;f.p.statAuras.push_back(a);
         LocalStatAura b{proc.id,60000,0,0,f.p.guid};b.procCharges=1;f.p.statAuras.push_back(b);
         bool absorbed=false;
-        for(unsigned attempt=0;attempt<32&&!absorbed;++attempt){f.arm();f.tick();for(const auto& e:f.spells())if(e.absorbed){absorbed=true;assert(!e.effective);}}
-        assert(absorbed&&f.p.mana>=3&&f.q.mana==0);
+        // 2.50: both players' mana restarts at 0 per attempt, and the proc's 3
+        // mana is measured against the bystander, whom the same regeneration
+        // ticks reach (a missed first attempt made the old q.mana==0 flaky).
+        for(unsigned attempt=0;attempt<32&&!absorbed;++attempt){f.p.mana=f.q.mana=0;f.arm();f.tick();for(const auto& e:f.spells())if(e.absorbed){absorbed=true;assert(!e.effective);}}
+        assert(absorbed&&f.p.mana>=f.q.mana+3);
         bool owner=false;for(const auto& e:f.game.combatEvents())if(e.kind==LocalCombatEventKind::ProcMana){assert(e.auraOwnerGuid==f.p.guid);owner=true;}
         assert(owner);
     }

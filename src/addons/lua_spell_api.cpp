@@ -66,9 +66,45 @@ static int lua_SpellTargetItem(lua_State* L) { lua_pushboolean(L, 0); return 1; 
 // carries no item here, so there is nothing to drop.
 static int lua_DropItemOnUnit(lua_State* L) { lua_pushboolean(L, 0); return 1; }
 
-// The totem bar's per-slot spell choice, which needs the multi-cast action bar
-// this client does not model.
-static int lua_SetMultiCastSpell(lua_State* L) { (void)L; return 0; }
+// SetMultiCastSpell(action, spell): the totem bar's choice for one button,
+// the multi-cast action buttons 133-144 (1-based) a Call of the Elements casts.
+// the totem bar's own queries: HasMultiCastActionBar() - the character knows
+// Call of the Elements; GetMultiCastTotemSpells(slot) - the known spells that
+// summon into that totem slot (1 fire, 2 earth, 3 water, 4 air) and may be
+// multi-cast (SPELL_ATTR7_CAN_BE_MULTI_CAST).
+static int lua_HasMultiCastActionBar(lua_State* L) {
+    auto* gh = getGameHandler(L);
+    const auto* realm = gh ? gh->localServiceRealm() : nullptr;
+    const auto* player = realm ? realm->localPlayer() : nullptr;
+    bool has = false;
+    if (player) for (const auto id : player->knownSpells)
+        if (const auto* d = realm->content().spell(id); d && d->castButtonsCount) { has = true; break; }
+    lua_pushboolean(L, has);
+    return 1;
+}
+static int lua_GetMultiCastTotemSpells(lua_State* L) {
+    auto* gh = getGameHandler(L);
+    const auto* realm = gh ? gh->localServiceRealm() : nullptr;
+    const auto* player = realm ? realm->localPlayer() : nullptr;
+    const int slot = static_cast<int>(luaL_optnumber(L, 1, 0));
+    if (!player || slot < 1 || slot > 4) return 0;
+    int count = 0;
+    for (const auto id : player->knownSpells) {
+        const auto* d = realm->content().spell(id);
+        if (!d || !d->canBeMultiCast || d->totemSlot != slot || !d->unsupportedReason.empty()) continue;
+        lua_pushnumber(L, id); ++count;
+        if (count >= 16) break;
+    }
+    return count;
+}
+static int lua_SetMultiCastSpell(lua_State* L) {
+    auto* gh = getGameHandler(L);
+    const int action = static_cast<int>(luaL_optnumber(L, 1, 0));
+    const uint32_t spell = static_cast<uint32_t>(luaL_optnumber(L, 2, 0));
+    if (!gh || action < 133 || action > 144) return 0;
+    gh->setActionBarSlot(action - 1, spell ? game::ActionBarSlot::SPELL : game::ActionBarSlot::EMPTY, spell);
+    return 0;
+}
 
 
 // --- Totems ---
@@ -845,6 +881,7 @@ static int lua_GetSpellCooldown(lua_State* L) {
     // asks in the last of those three.
     const uint32_t spellId = spellIdForCall(L, gh);
     float cd = gh->getSpellCooldown(spellId);
+    if (cd <= 0.01f) cd = gh->getLocalPetCooldown(spellId); // 4.1497 the spellbook's pet tab on a local realm
     // Also check GCD - if spell has no individual cooldown but GCD is active,
     // return the GCD timing (this is how WoW handles it)
     float gcdRem = gh->getGCDRemaining();
@@ -1118,7 +1155,28 @@ static int lua_CancelUnitBuff(lua_State* L) {
     if (!gh) return 0;
     std::string uidStr(luaL_optstring(L, 1, "player"));
     toLowerInPlace(uidStr);
-    if (uidStr != "player") return 0;   // only one's own auras can be cancelled
+    // CancelUnitBuff("pet", index | name): the 3.3.5a pet frame's right click on a pet buff sends
+    // CMSG_PET_CANCEL_AURA (uint64 pet + uint32 spell; AzerothCore's HandlePetCancelAuraOpcode removes it when the
+    // aura is positive and cancelable). External realm; a no-op in local mode, where the request builder returns.
+    if (uidStr == "pet") {
+        const uint64_t pet = gh->getPetGuid();
+        const auto* petAuras = pet ? gh->getUnitAuras(pet) : nullptr;
+        if (!petAuras) return 0;
+        const bool petByName = lua_isstring(L, 2) && !lua_isnumber(L, 2);
+        std::string want = petByName ? std::string(lua_tostring(L, 2)) : std::string();
+        toLowerInPlace(want);
+        const int wantIndex = petByName ? 0 : static_cast<int>(luaL_optnumber(L, 2, 0));
+        int count = 0;
+        for (const auto& a : *petAuras) {
+            if (a.isEmpty() || (a.flags & 0x80) != 0) continue;
+            bool hit = false;
+            if (petByName) { std::string have = gh->getSpellName(a.spellId); toLowerInPlace(have); hit = have == want; }
+            else hit = ++count == wantIndex;
+            if (hit) { gh->sendPetCancelAura(a.spellId); return 0; }
+        }
+        return 0;
+    }
+    if (uidStr != "player") return 0;   // only one's own and the pet's auras can be cancelled
 
     const auto& auras = gh->getPlayerAuras();
     const bool byName = lua_isstring(L, 2) && !lua_isnumber(L, 2);
@@ -1237,11 +1295,13 @@ void registerSpellLuaAPI(lua_State* L) {
             // kind of targeting and escape has to put it down.
             auto* gh = getGameHandler(L);
             if (gh && gh->isAwaitingItemTarget()) gh->cancelItemTargeting();
+            if (gh) gh->clearPendingGlyph();
+            if (gh) gh->cancelGroundTargeting(); // 4.369
             return 0;
         }},
                 {"SpellIsTargeting", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
-            lua_pushboolean(L, gh && gh->isAwaitingItemTarget());
+            lua_pushboolean(L, gh && (gh->isAwaitingItemTarget() || gh->pendingGlyphItem() || gh->pendingGroundSpell()));
             return 1;
         }},
                 {"IsSpellInRange",    lua_IsSpellInRange},
@@ -1270,6 +1330,8 @@ void registerSpellLuaAPI(lua_State* L) {
                 {"SpellTargetItem",   lua_SpellTargetItem},
                 {"DropItemOnUnit",    lua_DropItemOnUnit},
                 {"SetMultiCastSpell", lua_SetMultiCastSpell},
+                {"HasMultiCastActionBar", lua_HasMultiCastActionBar},
+                {"GetMultiCastTotemSpells", lua_GetMultiCastTotemSpells},
                 {"CastSpell",         lua_CastSpell},
                 {"IsPassiveSpell",    lua_IsPassiveSpell},
                 // 1.12's name for the same question - renamed at 2.0, and
@@ -1313,7 +1375,8 @@ void registerSpellLuaAPI(lua_State* L) {
                 {"IsCurrentSpell", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
             uint32_t spellId = static_cast<uint32_t>(luaL_checknumber(L, 1));
-            lua_pushboolean(L, gh && gh->getCurrentCastSpellId() == spellId ? 1 : 0);
+            // a queued next-swing attack is a current spell too.
+            lua_pushboolean(L, gh && spellId && (gh->getCurrentCastSpellId() == spellId || gh->getQueuedMeleeSpellId() == spellId) ? 1 : 0);
             return 1;
         }},
                 {"IsAutoRepeatSpell", [](lua_State* L) -> int {
@@ -1344,6 +1407,13 @@ void registerSpellLuaAPI(lua_State* L) {
                 // in two different files and it needs both. A stub here would
                 // be dead - the bootstrap runs after these are registered - and
                 // framexml_lua_override_check exists to catch exactly that.
+                {"GetShapeshiftFormID", [](lua_State* L) -> int {
+            auto* gh = getGameHandler(L);
+            const auto form = gh ? gh->getShapeshiftFormId() : 0;
+            if (form) lua_pushnumber(L, form);
+            else lua_pushnil(L);
+            return 1;
+        }},
                 {"GetShapeshiftForm", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
             lua_pushnumber(L, gh ? gh->getShapeshiftFormId() : 0);

@@ -5,9 +5,9 @@
 
 namespace wowee::game {
 // Generated from pinned AC 4e80596cdaa21fa31830522f6f2d7ed8750bfffd game_graveyard.sql.
-// Only IDs referenced by graveyard_zone are retained. No authored/synthetic positions.
+// Only IDs referenced by graveyard_zone (and the battleground scripts' own) are retained. No authored/synthetic positions.
 struct LocalGraveyardPosition { uint32_t id, mapId; float x,y,z; };
-inline constexpr std::array<LocalGraveyardPosition, 582> kLocalGraveyardPositions{{
+inline constexpr std::array<LocalGraveyardPosition, 601> kLocalGraveyardPositions{{
     {2u, 0u, -9194.310000000f, -2313.260000000f, 88.826500000f},
     {3u, 0u, -10774.300000000f, -1189.670000000f, 33.149400000f},
     {4u, 0u, -10546.900000000f, 1197.240000000f, 31.726300000f},
@@ -84,6 +84,7 @@ inline constexpr std::array<LocalGraveyardPosition, 582> kLocalGraveyardPosition
     {670u, 451u, 16620.700000000f, 16622.700000000f, 21.338200000f},
     {671u, 451u, 16619.500000000f, 16577.500000000f, 43.901800000f},
     {689u, 30u, 676.000000000f, -374.000000000f, 30.000000000f},
+    {690u, 30u, -1090.480000000f, -253.309000000f, 57.672400000f},
     {709u, 1u, -634.635000000f, -4296.030000000f, 40.525400000f},
     {729u, 30u, 73.417800000f, -496.433000000f, 48.731900000f},
     {749u, 30u, -531.218000000f, -405.231000000f, 49.551400000f},
@@ -293,6 +294,12 @@ inline constexpr std::array<LocalGraveyardPosition, 582> kLocalGraveyardPosition
     {1100u, 530u, 1606.360000000f, 4792.580000000f, 138.085000000f},
     {1101u, 530u, 1596.310000000f, 4948.650000000f, 169.669000000f},
     {1102u, 530u, 1616.900000000f, 5077.050000000f, 174.761000000f},
+    {1103u, 566u, 2523.690000000f, 1596.600000000f, 1269.350000000f},
+    {1104u, 566u, 1807.740000000f, 1539.420000000f, 1267.630000000f},
+    {1105u, 566u, 2013.060000000f, 1677.240000000f, 1182.130000000f},
+    {1106u, 566u, 2012.400000000f, 1455.410000000f, 1172.200000000f},
+    {1107u, 566u, 2351.790000000f, 1455.400000000f, 1185.330000000f},
+    {1108u, 566u, 2355.300000000f, 1683.710000000f, 1173.150000000f},
     {1134u, 530u, 3491.410000000f, 4127.390000000f, 119.837000000f},
     {1135u, 530u, 3578.560000000f, 3957.100000000f, 117.999000000f},
     {1136u, 530u, 3586.960000000f, 3717.310000000f, 115.593000000f},
@@ -489,6 +496,11 @@ inline constexpr std::array<LocalGraveyardPosition, 582> kLocalGraveyardPosition
     {1343u, 571u, 6246.950000000f, 5164.340000000f, -83.203100000f},
     {1344u, 571u, 6274.770000000f, 4409.440000000f, -68.901000000f},
     {1345u, 571u, 5519.070000000f, 3593.280000000f, -14.218600000f},
+    {1346u, 607u, 1388.800000000f, 203.355000000f, 32.152700000f},
+    {1347u, 607u, 1396.060000000f, -288.037000000f, 32.081500000f},
+    {1348u, 607u, 1122.280000000f, 4.416180000f, 68.935800000f},
+    {1349u, 607u, 964.595000000f, -189.784000000f, 90.660500000f},
+    {1350u, 607u, 1457.190000000f, -53.713300000f, 5.181090000f},
     {1352u, 571u, 5703.970000000f, -2467.940000000f, 287.550000000f},
     {1353u, 571u, 5557.910000000f, -1615.610000000f, 242.247000000f},
     {1354u, 571u, 5244.650000000f, -2133.330000000f, 244.753000000f},
@@ -589,6 +601,13 @@ inline constexpr std::array<LocalGraveyardPosition, 582> kLocalGraveyardPosition
     {1473u, 0u, -5329.980000000f, -3779.330000000f, 310.214000000f},
     {1474u, 571u, 5463.840000000f, 2840.680000000f, 418.675000000f},
     {1478u, 571u, 8466.050000000f, 450.370000000f, 596.072000000f},
+    {1480u, 628u, 635.385000000f, -279.658000000f, 11.383600000f},
+    {1481u, 628u, 774.179000000f, -1094.280000000f, 135.413000000f},
+    {1482u, 628u, 774.839000000f, -660.219000000f, 8.884680000f},
+    {1483u, 628u, 455.207000000f, -314.594000000f, 50.991000000f},
+    {1484u, 628u, 1141.490000000f, -1226.220000000f, 14.947300000f},
+    {1485u, 628u, 278.356000000f, -876.965000000f, 48.916300000f},
+    {1486u, 628u, 1302.600000000f, -814.651000000f, 48.916300000f},
     {1682u, 571u, 6447.490000000f, 2060.860000000f, 564.030000000f},
 }};
 inline std::vector<LocalGraveyardSite> buildPinnedLocalGraveyards() {
@@ -603,6 +622,13 @@ inline std::vector<LocalGraveyardSite> buildPinnedLocalGraveyards() {
         site.raceMask=link.team==469?alliance:link.team==67?horde:0;
         site.x=it->x;site.y=it->y;site.z=it->z;
         // Neither upstream coordinate table supplies facing; retain default orientation zero.
+        sites.push_back(site);
+    }
+    // Battleground script graveyards (BattlegroundEY): neutral, in their battleground zone.
+    for (const auto& [id, zone] : std::array<std::pair<uint32_t,uint32_t>, 19>{{{690u, 2597u}, {1103u, 3820u}, {1104u, 3820u}, {1105u, 3820u}, {1106u, 3820u}, {1107u, 3820u}, {1108u, 3820u}, {1346u, 4384u}, {1347u, 4384u}, {1348u, 4384u}, {1349u, 4384u}, {1350u, 4384u}, {1480u, 4710u}, {1481u, 4710u}, {1482u, 4710u}, {1483u, 4710u}, {1484u, 4710u}, {1485u, 4710u}, {1486u, 4710u}}}) {
+        auto it=std::lower_bound(kLocalGraveyardPositions.begin(),kLocalGraveyardPositions.end(),id,[](const auto& p,uint32_t v){return p.id<v;});
+        if(it==kLocalGraveyardPositions.end()||it->id!=id) continue;
+        LocalGraveyardSite site; site.id=id;site.mapId=it->mapId;site.zoneId=zone;site.x=it->x;site.y=it->y;site.z=it->z;
         sites.push_back(site);
     }
     return sites;

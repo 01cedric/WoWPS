@@ -44,6 +44,11 @@ struct WaterSurface {
     std::vector<float> heights;
     std::vector<uint8_t> mask;
 
+    // World-space cull box, fixed once the mesh is built (origin, steps, size
+    // and height range never change afterwards); render() reads it per frame.
+    glm::vec3 cullMin{0.0f};
+    glm::vec3 cullMax{0.0f};
+
     // Vulkan render data
     ::VkBuffer vertexBuffer = VK_NULL_HANDLE;
     VmaAllocation vertexAlloc = VK_NULL_HANDLE;
@@ -180,6 +185,9 @@ public:
     std::optional<float> getNearestWaterHeightAt(float glX, float glY, float queryZ, float maxAbove = 15.0f) const;
     std::optional<uint16_t> getWaterTypeAt(float glX, float glY) const;
     bool isWmoWaterAt(float glX, float glY) const;
+    /// 4.992 the ADT chunk at this point holds a deep (dark water) liquid layer of this
+    /// LiquidType.dbc row (map_extractor's MAP_LIQUID_TYPE_DARK_WATER source data).
+    bool isDeepLiquidAt(float glX, float glY, uint16_t liquidType) const;
 
     int getSurfaceCount() const { return static_cast<int>(surfaces.size()); }
 
@@ -276,6 +284,8 @@ private:
     std::vector<VkFramebuffer> water1xFramebuffers;
 
     std::vector<WaterSurface> surfaces;
+    struct DeepLiquidChunk { int tileX, tileY, chunkX, chunkY; uint16_t liquidType; };
+    std::vector<DeepLiquidChunk> deepLiquidChunks_;
     bool renderingEnabled = true;
     bool refractionEnabled = false;
     VkExtent2D renderExtent_{.width = 0, .height = 0};

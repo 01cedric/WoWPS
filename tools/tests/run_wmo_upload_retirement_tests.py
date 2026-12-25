@@ -19,6 +19,8 @@ fixture=r'''
 #include <unordered_set>
 #include <vector>
 #define LOG_INFO(...) ((void)0)
+#include "rendering/texture_cache_eviction.hpp"
+using wowee::rendering::TextureEvictionCandidate;using wowee::rendering::TextureEvictionPlan;using wowee::rendering::selectTextureEvictions;
 namespace core {struct Logger {static Logger& getInstance(){static Logger l;return l;}
  template<class...T>void info(T&&...){} };}
 std::set<int> destroyed;
@@ -35,16 +37,19 @@ struct WMORenderer {
  struct Group {std::vector<Batch> mergedBatches;};
  struct Model {bool terrainManaged=true;std::vector<Group> groups;std::vector<VkTexture*> textures;};
  struct Instance {uint32_t modelId;};
- struct TextureCacheEntry {std::unique_ptr<VkTexture> texture,normalHeightMap;size_t approxBytes=4096;};
+ struct TextureCacheEntry {std::unique_ptr<VkTexture> texture,normalHeightMap;size_t approxBytes=4096;uint64_t lastUse=0,createdSerial=0;};
  Context* vkCtx_;std::vector<Instance> instances;
  std::unordered_map<uint32_t,Model> loadedModels,loadingModels_;
  std::unordered_map<std::string,TextureCacheEntry> textureCache;
  size_t textureCacheBytes_=0;unsigned unloaded=0,destroyedGroups=0;
+ uint64_t textureCacheCounter_=0,textureUploadedWatermark_=0,textureProtectAbove_=UINT64_MAX;size_t textureCacheBudgetBytes_=SIZE_MAX;
  void destroyGroupGPU(Group&,bool defer){assert(defer);++destroyedGroups;}
  void unloadModel(uint32_t id){++unloaded;loadedModels.erase(id);}
  VkTexture* texture(int id){auto p=std::make_unique<VkTexture>();p->id=id;auto* raw=p.get();
   textureCache.emplace(std::to_string(id),TextureCacheEntry{std::move(p),nullptr,4096});textureCacheBytes_+=4096;return raw;}
  void cleanupUnusedModels(const std::unordered_set<uint32_t>& pendingModelIds);
+ void collectReferencedTextures(std::unordered_set<VkTexture*>& out) const;
+ bool evictOrphanTexturesFor(size_t needBytes);
 };
 BODY
 int main(){
@@ -71,5 +76,5 @@ int main(){
 '''.replace('BODY',body)
 with tempfile.TemporaryDirectory(prefix='wowps-wmo-retire-') as tmp:
  cpp=Path(tmp)/'test.cpp';exe=Path(tmp)/'test';cpp.write_text(fixture)
- subprocess.run([os.environ.get('CXX','c++'),'-std=c++20','-O2',str(cpp),'-o',str(exe)],check=True)
+ subprocess.run([os.environ.get('CXX','c++'),'-std=c++20','-O2','-I'+str(root/'include'),str(cpp),'-o',str(exe)],check=True)
  subprocess.run([str(exe)],check=True)

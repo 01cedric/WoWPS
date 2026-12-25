@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "azerothcore": "4e80596cdaa21fa31830522f6f2d7ed8750bfffd",
+  "combatRating": 24,
+  "itemStatTypes": [
+    44
+  ],
+  "classLevelRows": 800,
+  "itemRows": 578,
+  "formula": "rating x gtOCTClassCombatRatingScalar[(class-1)*32+25] / gtCombatRatings[2400+level-1]",
+  "sourceHashes": {
+    "gtCombatRatings.dbc": "92f4ef0247f6a23c7911e1a51ae0e9648e5d1ed1b5cbc1b01e646ddcae13f280",
+    "gtOCTClassCombatRatingScalar.dbc": "7a4f0d2bdf163ab83f7e9260d6f4c577477053847e5df3fc14df9e4248b680fa",
+    "item_template.sql": "5e6d2f81047958884ffe542236ea8a9e8d444d8836dc22ab54d49257b2bba960"
+  }
+}

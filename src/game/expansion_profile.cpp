@@ -116,6 +116,10 @@ size_t ExpansionRegistry::initialize(const std::string& dataRoot) {
 
     for (auto& entry : std::filesystem::directory_iterator(expansionsDir, ec)) {
         if (!entry.is_directory()) continue;
+        if (entry.path().filename() == "turtle") continue;
+#ifdef WOWEE_PS4
+        if (entry.path().filename() != "wotlk") continue;
+#endif
         std::string jsonPath = entry.path().string() + "/expansion.json";
         if (std::filesystem::exists(jsonPath, ec)) {
             loadProfile(jsonPath, entry.path().string());

@@ -13,7 +13,11 @@ assert 'volumeEligibility.allowed && !inspectSurfaceShadow' in end_frame
 assert 'inspectSurfaceShadow ? "surface-shadow-inspection" : volumeEligibility.reason' in end_frame
 assert 'shadowDepthView[frame] != VK_NULL_HANDLE' in end_frame
 assert 'shadowDepthLayout_[frame] == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL' in end_frame
-assert 'cameraIndoors_' not in end_frame, 'indoor bounds must not disable shadowed rays'
+# Indoors, terrain water under the floor does not submerge the camera (only a WMO's own liquid does): the one
+# read of the indoor flag in endFrame. It must not otherwise disable shadowed rays.
+water_filter = 'if (sample && cameraIndoors_ && !sample->fromWmo()) sample.reset();'
+assert end_frame.count(water_filter) == 1
+assert 'cameraIndoors_' not in end_frame.replace(water_filter, ''), 'indoor bounds must not disable shadowed rays'
 assert 'cameraIndoors_ = canQueryWmo &&' in renderer, 'retain existing indoor classification'
 
 source = r'''

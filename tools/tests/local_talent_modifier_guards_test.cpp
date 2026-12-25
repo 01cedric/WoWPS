@@ -13,7 +13,7 @@ int main() {
     LocalSpellDefinition cast;cast.spellFamily=4;cast.spellFamilyFlags={0,0x400,0};
     LocalSpellDefinition prerequisite;prerequisite.id=1;prerequisite.talentId=165;prerequisite.talentRank=1;prerequisite.allowableClasses=1;
     LocalSpellDefinition modifier;modifier.id=56927;modifier.talentId=2234;modifier.talentRank=1;modifier.passive=true;modifier.allowableClasses=1;modifier.spellFamily=4;
-    modifier.passiveCastModifiers[0]={0,true,true,2,{0,0x400,0}};
+    modifier.passiveCastModifiers[0]={0,true,true,false,2,{0,0x400,0}};
     c.spells={prerequisite,modifier};
     LocalRealmPlayer p;p.classId=1;p.level=80;p.talents={{2234,1}};
     const auto amount=[&]{return localSpellAmountAfterTalents(p,c,cast,1000,false);};

@@ -5,6 +5,9 @@
 #include <string>
 #include <vector>
 #include <chrono>
+#include <unordered_map>
+
+#include "audio/sound_tables.hpp"
 
 namespace wowee {
 namespace pipeline { class AssetManager; }
@@ -42,6 +45,15 @@ public:
     void update(float deltaTime);
     void playFootstep(FootstepSurface surface, bool sprinting);
     void playMountFootstep(FootstepSurface surface, FootstepBank bank);
+
+    /// 4.1868 The original chain: the player's model footstep id (ChrRaces -> CreatureDisplayInfo ->
+    /// CreatureModelData -> CreatureSoundData.SoundFootstepID) and the ground's TerrainType pick a
+    /// FootstepTerrainLookup row, whose SoundEntries files play (its splash column in shallow water).
+    /// False when no row names the pair or its files do not load - the caller keeps the surface banks.
+    bool playTerrainFootstep(uint32_t terrainTypeId, bool splash, bool sprinting);
+    void setPlayerModel(uint8_t race, bool female);
+    [[nodiscard]] uint32_t playerFootstepId() const { return playerFootstepId_; }
+    [[nodiscard]] const SoundTables& tables() const { return tables_; }
     void setVolumeScale(float scale) { volumeScale = scale; }
     [[nodiscard]] float getVolumeScale() const { return volumeScale; }
 
@@ -71,6 +83,13 @@ private:
     size_t sampleCount = 0;
 
     std::chrono::steady_clock::time_point lastPlayTime = std::chrono::steady_clock::time_point{};
+
+    SoundTables tables_;
+    uint32_t playerFootstepId_ = 0;
+    uint8_t playerRace_ = 0;
+    bool playerFemale_ = false;
+    /// SoundEntries id -> its loaded files (empty when none loaded, so a missing file is looked for once).
+    std::unordered_map<uint32_t, std::vector<Sample>> tableSamples_;
 
     std::mt19937 rng;
     float volumeScale = 1.0f;

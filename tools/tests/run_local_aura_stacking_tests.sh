@@ -13,7 +13,7 @@ if [ "${SANITIZE:-0}" = 1 ]; then SAN_FLAGS=(-fsanitize=address,undefined -fno-o
 # every census and includes src/game/local_realm.cpp directly for the save and
 # LAN codecs and their version constants, so that translation unit must not
 # also be compiled here. The optional second argument writes the measured
-# trainable-set diff as JSON (docs/implementation_inventory/trainable_set_diff_0245.json).
+# trainable-set diff as JSON (trainable_set_diff.json).
 "${CXX:-c++}" -std=c++20 -O1 -g -ffunction-sections -fdata-sections "${SAN_FLAGS[@]}" \
     -I"$ROOT/include" -I"$ROOT/extern" -I"$ROOT/extern/glm" -I"$ROOT/tools/tests" \
     "$ROOT/tools/tests/local_aura_stacking_test.cpp" \

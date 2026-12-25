@@ -135,6 +135,12 @@ int main() {
         bad=summonSpell();bad.clientSpell=false;assert(!validLocalSummonPet(bad));
         bad=summonSpell();bad.passive=true;assert(!validLocalSummonPet(bad));
         bad=summonSpell();bad.triggeredOnly=true;assert(!validLocalSummonPet(bad));
+        { // 4.1664 an item proc's triggered guardian at the holder (Call of Eskhandar's 22649), and only that one.
+            auto guardian=summonSpell();guardian.summonPetKind=uint8_t(LocalPetKind::Guardian);guardian.summonPetDurationMs=120000;
+            guardian.summonGuardianAtCaster=true;guardian.itemSpell=true;guardian.triggeredOnly=true;assert(validLocalSummonPet(guardian));
+            guardian.itemSpell=false;assert(!validLocalSummonPet(guardian));
+            guardian.itemSpell=true;guardian.summonGuardianAtCaster=false;guardian.summonGuardianAtTarget=true;assert(!validLocalSummonPet(guardian));
+        }
         bad=summonSpell();bad.damage=1;assert(!validLocalSummonPet(bad));
         bad=summonSpell();bad.heal=1;assert(!validLocalSummonPet(bad));
         bad=summonSpell();bad.buffHealth=1;assert(!validLocalSummonPet(bad));

@@ -5,6 +5,7 @@
 #endif
 #define VMA_IMPLEMENTATION
 #include <set>
+#include <cassert>
 #include <thread>
 #include <mutex>
 #include "rendering/vk_context.hpp"
@@ -252,7 +253,7 @@ void VkContext::shutdown() {
 
     // Destroy all cached samplers.
     for (auto& [key, sampler] : samplerCache_) {
-        if (sampler) vkDestroySampler(device, sampler, nullptr);
+        if (sampler) trackedVkDestroySampler(device, sampler, nullptr);
     }
     samplerCache_.clear();
     LOG_INFO("Sampler cache cleared");
@@ -336,6 +337,7 @@ void VkContext::shutdown() {
 
 void VkContext::deferAfterFrameFence(std::function<void()>&& fn) {
     deferredCleanup_[currentFrame].push_back(std::move(fn));
+    WOWEE_GPU_LIFETIME(deferredQueued()); // 4.1500
 }
 
 void VkContext::deferAfterAllFrameFences(std::function<void()>&& fn) {
@@ -345,6 +347,8 @@ void VkContext::deferAfterAllFrameFences(std::function<void()>&& fn) {
     // Add to every slot; a shared counter ensures the lambda runs exactly once,
     // after the LAST slot has been fenced.
     enqueueAfterAllFences(deferredCleanup_, std::move(fn));
+    // one wrapper per frame slot is queued (and later run).
+    for (uint32_t fi = 0; fi < MAX_FRAMES_IN_FLIGHT; ++fi) WOWEE_GPU_LIFETIME(deferredQueued());
 }
 
 void VkContext::flushDeferredCleanup() {
@@ -365,8 +369,10 @@ void VkContext::flushDeferredCleanup() {
 void VkContext::runDeferredCleanup(uint32_t frameIndex) {
     auto& q = deferredCleanup_[frameIndex];
     if (q.empty()) return;
+    WOWEE_GPU_DEFERRED_SCOPE(); // 4.1500 releases in here are the fenced, safe kind
     for (auto& fn : q) {
         if (fn) fn();
+        WOWEE_GPU_LIFETIME(deferredRun());
     }
     q.clear();
 }
@@ -400,7 +406,7 @@ VkSampler VkContext::getOrCreateSampler(const VkSamplerCreateInfo& info) {
     // Create a new sampler outside the lock (vkCreateSampler is thread-safe
     // for distinct create infos, but we re-lock to insert).
     VkSampler sampler = VK_NULL_HANDLE;
-    if (vkCreateSampler(device, &adjusted, nullptr, &sampler) != VK_SUCCESS) {
+    if (trackedVkCreateSampler(device, &adjusted, nullptr, &sampler) != VK_SUCCESS) {
         LOG_ERROR("getOrCreateSampler: vkCreateSampler failed");
         return VK_NULL_HANDLE;
     }
@@ -411,7 +417,7 @@ VkSampler VkContext::getOrCreateSampler(const VkSamplerCreateInfo& info) {
         auto [it, inserted] = samplerCache_.emplace(key, sampler);
         if (!inserted) {
             // Another thread won the race - destroy our duplicate and use theirs.
-            vkDestroySampler(device, sampler, nullptr);
+            trackedVkDestroySampler(device, sampler, nullptr);
             return it->second;
         }
     }
@@ -1562,6 +1568,34 @@ void VkContext::gpuMark(VkCommandBuffer cmd, const char* label) {
     ++n;
 }
 
+void VkContext::sampleGpuHeapPressure() {
+    if (allocator == VK_NULL_HANDLE) return;
+    // The frame index lets VMA refresh driver budgets (VK_EXT_memory_budget)
+    // every few frames; without the extension it estimates from its own blocks.
+    vmaSetCurrentFrameIndex(allocator, ++gpuHeapFrame_);
+    const VkPhysicalDeviceMemoryProperties* props = nullptr;
+    vmaGetMemoryProperties(allocator, &props);
+    if (!props || props->memoryHeapCount == 0) return;
+    VmaBudget budgets[VK_MAX_MEMORY_HEAPS]{};
+    vmaGetHeapBudgets(allocator, budgets);
+    GpuHeapSample samples[VK_MAX_MEMORY_HEAPS]{};
+    const uint32_t count = std::min<uint32_t>(props->memoryHeapCount, VK_MAX_MEMORY_HEAPS);
+    for (uint32_t i = 0; i < count; ++i) {
+        samples[i].usage = budgets[i].usage;
+        samples[i].budget = budgets[i].budget;
+        samples[i].deviceLocal = (props->memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0;
+    }
+    const auto pressure = classifyGpuHeaps(samples, count);
+    const auto previous = static_cast<GpuHeapPressure>(
+        gpuHeapPressure_.exchange(static_cast<uint8_t>(pressure), std::memory_order_relaxed));
+    if (pressure != previous) {
+        uint64_t usage = 0, budget = 0;
+        for (uint32_t i = 0; i < count; ++i) if (samples[i].deviceLocal) { usage += samples[i].usage; budget += samples[i].budget; }
+        LOG_INFO("GPU heap pressure ", static_cast<int>(previous), " -> ", static_cast<int>(pressure),
+                 " (device-local usage ", usage / (1024 * 1024), " / budget ", budget / (1024 * 1024), " MiB)");
+    }
+}
+
 void VkContext::readGpuTimings(uint32_t slot) {
     if (!gpuTimingSupported_) return;
     gpuTimings_.clear();
@@ -1697,7 +1731,7 @@ bool VkContext::createDepthBuffer() {
     VmaAllocationCreateInfo allocInfo{};
     allocInfo.usage = VMA_MEMORY_USAGE_GPU_ONLY;
 
-    if (vmaCreateImage(allocator, &imgInfo, &allocInfo, &depthImage, &depthAllocation, nullptr) != VK_SUCCESS) {
+    if (trackedVmaCreateImage(allocator, &imgInfo, &allocInfo, &depthImage, &depthAllocation, nullptr) != VK_SUCCESS) {
         LOG_ERROR("Failed to create depth image");
         return false;
     }
@@ -1721,7 +1755,7 @@ bool VkContext::createDepthBuffer() {
 
 void VkContext::destroyDepthBuffer() {
     if (depthImageView) { vkDestroyImageView(device, depthImageView, nullptr); depthImageView = VK_NULL_HANDLE; }
-    if (depthImage) { vmaDestroyImage(allocator, depthImage, depthAllocation); depthImage = VK_NULL_HANDLE; depthAllocation = VK_NULL_HANDLE; }
+    if (depthImage) { trackedVmaDestroyImage(allocator, depthImage, depthAllocation); depthImage = VK_NULL_HANDLE; depthAllocation = VK_NULL_HANDLE; }
 }
 
 bool VkContext::createMsaaColorImage() {
@@ -1761,11 +1795,11 @@ bool VkContext::createMsaaColorImage() {
         imgInfo.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     }
 
-    if (vmaCreateImage(allocator, &imgInfo, &allocInfo, &msaaColorImage_, &msaaColorAllocation_, nullptr) != VK_SUCCESS) {
+    if (trackedVmaCreateImage(allocator, &imgInfo, &allocInfo, &msaaColorImage_, &msaaColorAllocation_, nullptr) != VK_SUCCESS) {
         // Retry without TRANSIENT (some drivers reject it at high sample counts)
         imgInfo.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
         allocInfo.preferredFlags = 0;
-        if (vmaCreateImage(allocator, &imgInfo, &allocInfo, &msaaColorImage_, &msaaColorAllocation_, nullptr) != VK_SUCCESS) {
+        if (trackedVmaCreateImage(allocator, &imgInfo, &allocInfo, &msaaColorImage_, &msaaColorAllocation_, nullptr) != VK_SUCCESS) {
             LOG_ERROR("Failed to create MSAA color image");
             return false;
         }
@@ -1790,7 +1824,7 @@ bool VkContext::createMsaaColorImage() {
 
 void VkContext::destroyMsaaColorImage() {
     if (msaaColorView_) { vkDestroyImageView(device, msaaColorView_, nullptr); msaaColorView_ = VK_NULL_HANDLE; }
-    if (msaaColorImage_) { vmaDestroyImage(allocator, msaaColorImage_, msaaColorAllocation_); msaaColorImage_ = VK_NULL_HANDLE; msaaColorAllocation_ = VK_NULL_HANDLE; }
+    if (msaaColorImage_) { trackedVmaDestroyImage(allocator, msaaColorImage_, msaaColorAllocation_); msaaColorImage_ = VK_NULL_HANDLE; msaaColorAllocation_ = VK_NULL_HANDLE; }
 }
 
 bool VkContext::createDepthResolveImage() {
@@ -1811,7 +1845,7 @@ bool VkContext::createDepthResolveImage() {
     VmaAllocationCreateInfo allocInfo{};
     allocInfo.usage = VMA_MEMORY_USAGE_GPU_ONLY;
 
-    if (vmaCreateImage(allocator, &imgInfo, &allocInfo, &depthResolveImage, &depthResolveAllocation, nullptr) != VK_SUCCESS) {
+    if (trackedVmaCreateImage(allocator, &imgInfo, &allocInfo, &depthResolveImage, &depthResolveAllocation, nullptr) != VK_SUCCESS) {
         LOG_ERROR("Failed to create depth resolve image");
         return false;
     }
@@ -1838,7 +1872,7 @@ void VkContext::destroyDepthResolveImage() {
         depthResolveImageView = VK_NULL_HANDLE;
     }
     if (depthResolveImage) {
-        vmaDestroyImage(allocator, depthResolveImage, depthResolveAllocation);
+        trackedVmaDestroyImage(allocator, depthResolveImage, depthResolveAllocation);
         depthResolveImage = VK_NULL_HANDLE;
         depthResolveAllocation = VK_NULL_HANDLE;
     }
@@ -1871,6 +1905,7 @@ void VkContext::setMsaaSamples(VkSampleCountFlagBits samples) {
     // Clamp to max supported
     VkSampleCountFlagBits maxSamples = getMaxUsableSampleCount();
     if (samples > maxSamples) samples = maxSamples;
+    if (msaaSamples_ == samples) return;
     msaaSamples_ = samples;
     swapchainDirty = true;
 }
@@ -2162,7 +2197,7 @@ bool VkContext::createImGuiResources() {
     dpInfo.poolSizeCount = 1;
     dpInfo.pPoolSizes = poolSizes;
 
-    if (vkCreateDescriptorPool(device, &dpInfo, nullptr, &imguiDescriptorPool) != VK_SUCCESS) {
+    if (trackedVkCreateDescriptorPool(device, &dpInfo, nullptr, &imguiDescriptorPool) != VK_SUCCESS) {
         LOG_ERROR("Failed to create ImGui descriptor pool");
         return false;
     }
@@ -2425,7 +2460,7 @@ bool VkContext::ensureUiTextureDescriptorPool() {
     poolInfo.pPoolSizes = &size;
     LOG_WARNING("UI textures allocate from this context's own descriptor pool, "
                 "so they outlive an ImGui backend restart");
-    if (vkCreateDescriptorPool(device, &poolInfo, nullptr, &uiTexturePool_) != VK_SUCCESS) {
+    if (trackedVkCreateDescriptorPool(device, &poolInfo, nullptr, &uiTexturePool_) != VK_SUCCESS) {
         LOG_ERROR("Could not create the UI texture descriptor pool");
         vkDestroyDescriptorSetLayout(device, uiTextureLayout_, nullptr);
         uiTextureLayout_ = VK_NULL_HANDLE;
@@ -2439,7 +2474,7 @@ bool VkContext::releaseImGuiTexture(VkDescriptorSet descriptor) {
     const auto it = std::find_if(uiTextures_.begin(), uiTextures_.end(),
         [descriptor](const UiTexture& texture) { return texture.descriptor == descriptor; });
     if (it == uiTextures_.end()) return false;
-    if (vkFreeDescriptorSets(device, uiTexturePool_, 1, &descriptor) != VK_SUCCESS) return false;
+    if (trackedVkFreeDescriptorSets(device, uiTexturePool_, 1, &descriptor) != VK_SUCCESS) return false;
     if (it->view) vkDestroyImageView(device, it->view, nullptr);
     if (it->image) vkDestroyImage(device, it->image, nullptr);
     if (it->memory) vkFreeMemory(device, it->memory, nullptr);
@@ -2589,7 +2624,7 @@ VkDescriptorSet VkContext::uploadImGuiTexture(const uint8_t* rgba, int width, in
         alloc.descriptorPool = uiTexturePool_;
         alloc.descriptorSetCount = 1;
         alloc.pSetLayouts = &uiTextureLayout_;
-        if (vkAllocateDescriptorSets(device, &alloc, &ds) != VK_SUCCESS) {
+        if (trackedVkAllocateDescriptorSets(device, &alloc, &ds) != VK_SUCCESS) {
             ds = VK_NULL_HANDLE;
         } else {
             VkDescriptorImageInfo info{};
@@ -2736,7 +2771,10 @@ bool VkContext::restoreSurface(SDL_Window* window, int width, int height) {
 bool VkContext::waitIdleForResourceChange(const char* stage) noexcept {
     if (device == VK_NULL_HANDLE || deviceLost_) return false;
     const VkResult result = vkDeviceWaitIdle(device);
-    if (result == VK_SUCCESS) return true;
+    if (result == VK_SUCCESS) {
+        WOWEE_GPU_LIFETIME(deviceIdle()); // 4.1500 nothing in flight until the next submit
+        return true;
+    }
     // Completion was not established. Preserve all resources whose ownership
     // may still belong to the GPU and prevent another frame from using them.
     deviceLost_ = true;
@@ -2753,7 +2791,41 @@ bool VkContext::waitIdleForResourceChange(const char* stage) noexcept {
 
 bool VkContext::waitIdleAndDrainCleanup(const char* stage) {
     if (!waitIdleForResourceChange(stage)) return false;
+#ifdef WOWEE_PS4
+    // Device idle completes rendering, but an outstanding presentation still
+    // owns an image. Finish it before the scene releases its resources.
+    if (!retainedFrameImage_ && deferredPresentValid_) {
+        const auto result = flushDeferredPresent();
+        deferredPresentPrimed_ = false;
+        if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) {
+            LOG_ERROR("PS4: scene handoff could not present at ", stage ? stage : "unknown",
+                      " result=", static_cast<int>(result));
+            if (result == VK_ERROR_OUT_OF_DATE_KHR) swapchainDirty = true;
+            else deviceLost_ = true;
+            return false;
+        }
+    }
+#endif
     flushDeferredCleanup();
+    if constexpr (kGpuLifetimeDebug) {
+        // package 2 runtime proof (debug builds): a drain leaves no queued release behind,
+        // and the tracked buffer count at each drain point (map transfer, session reset, logout,
+        // renderer resets, shutdown) shows a leak as a count that keeps growing across them.
+        const size_t left = gpuDeferredLeftAfterDrain(deferredCleanup_);
+        assert(left == 0 && "deferred cleanup must be empty after a drain");
+#if defined(WOWEE_GPU_LIFETIME_DEBUG) && WOWEE_GPU_LIFETIME_DEBUG
+        const GpuLifetimeCheckpoint c = GpuLifetimeTracker::instance().checkpoint();
+        LOG_INFO("[GPU_LIFETIME] stage=", stage ? stage : "unknown", " liveBuffers=", c.liveBuffers,
+                 " delta=", c.liveDelta, " untrackedReleases=", c.untrackedReleases,
+                 " deferredQueued=", c.deferredQueued, " deferredRun=", c.deferredRun,
+                 " inFlightReleases=", c.inFlightReleases, " leftAfterDrain=", left);
+        // the other tracked kinds: live count, change since the previous drain, untracked releases.
+        for (size_t k = 1; k < kGpuResourceKinds; ++k)
+            LOG_INFO("[GPU_LIFETIME] stage=", stage ? stage : "unknown", " ",
+                     gpuResourceKindName(static_cast<GpuResourceKind>(k)), " live=", c.live[k],
+                     " delta=", c.delta[k], " untracked=", c.untracked[k]);
+#endif
+    }
     return true;
 }
 
@@ -3129,6 +3201,7 @@ VkCommandBuffer VkContext::beginFrame(uint32_t& imageIndex) {
     // The wait above is what makes this slot's timestamps readable: the submit
     // that wrote them has completed. Read before the pool is reset below.
     readGpuTimings(currentFrame);
+    sampleGpuHeapPressure();
 #ifdef WOWEE_PS4
     markPhase(2);
 #endif
@@ -3147,12 +3220,6 @@ VkCommandBuffer VkContext::beginFrame(uint32_t& imageIndex) {
         if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) {
             LOG_ERROR("Failed to acquire swapchain image: ", static_cast<int>(result));
             if (result == VK_ERROR_DEVICE_LOST) deviceLost_ = true;
-            if (result == VK_ERROR_SURFACE_LOST_KHR) {
-                surfaceLost_ = true;
-#ifdef WOWEE_PS4
-                deviceLost_ = true; // VideoOut ownership is no longer provable.
-#endif
-            }
             return VK_NULL_HANDLE;
         }
 
@@ -3305,7 +3372,7 @@ void VkContext::ps4DebugComputeDispatch(VkCommandBuffer cmd, uint32_t imageIndex
         poolInfo.maxSets = imageCount;
         poolInfo.poolSizeCount = 1;
         poolInfo.pPoolSizes = &poolSize;
-        if (vkCreateDescriptorPool(device, &poolInfo, nullptr, &dc.descPool) != VK_SUCCESS) {
+        if (trackedVkCreateDescriptorPool(device, &poolInfo, nullptr, &dc.descPool) != VK_SUCCESS) {
             LOG_ERROR("PS4 debug compute: failed to create descriptor pool");
             return;
         }
@@ -3356,7 +3423,7 @@ void VkContext::ps4DebugComputeDispatch(VkCommandBuffer cmd, uint32_t imageIndex
         dsAlloc.descriptorSetCount = 1;
         dsAlloc.pSetLayouts = &dc.descSetLayout;
         VkDescriptorSet descSet = VK_NULL_HANDLE;
-        if (vkAllocateDescriptorSets(device, &dsAlloc, &descSet) != VK_SUCCESS) {
+        if (trackedVkAllocateDescriptorSets(device, &dsAlloc, &descSet) != VK_SUCCESS) {
             LOG_ERROR("PS4 debug compute: failed to allocate descriptor set for image ", imageIndex);
             vkDestroyBuffer(device, buffer, nullptr);
             return;
@@ -3415,14 +3482,14 @@ void VkContext::ps4DebugComputeDispatch(VkCommandBuffer cmd, uint32_t imageIndex
     flushDep.pMemoryBarriers = &flushBarrier;
     cmdPipelineBarrier2(cmd, flushDep);
 
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, dc.pipeline);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, dc.pipelineLayout,
+    countedCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, dc.pipeline);
+    countedCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, dc.pipelineLayout,
                             0, 1, &dc.imageDescSets[imageIndex], 0, nullptr);
     vkCmdPushConstants(cmd, dc.pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
 
     const uint32_t groupsX = (pc.width + 7) / 8;
     const uint32_t groupsY = (pc.height + 7) / 8;
-    vkCmdDispatch(cmd, groupsX, groupsY, 1);
+    countedCmdDispatch(cmd, groupsX, groupsY, 1);
 }
 
 void VkContext::ps4DebugSolidDraw(VkCommandBuffer cmd) {
@@ -3478,9 +3545,9 @@ void VkContext::ps4DebugSolidDraw(VkCommandBuffer cmd) {
     if (!ds.ready) return;
 
     float time = static_cast<float>(ds.frameCounter++) * (1.0f / 30.0f);
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ds.pipeline);
+    countedCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ds.pipeline);
     vkCmdPushConstants(cmd, ds.pipelineLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(time), &time);
-    vkCmdDraw(cmd, 3, 1, 0, 0);
+    countedCmdDraw(cmd, 3, 1, 0, 0);
 }
 #endif
 
@@ -3604,6 +3671,7 @@ void VkContext::endFrame(VkCommandBuffer cmd, uint32_t imageIndex) {
     if (bootTrace) platform::ps4::reportBootStage(submitResult == VK_SUCCESS
         ? "gpu: frame submit complete" : "gpu: frame submit failed");
 #endif
+    if (submitResult == VK_SUCCESS) WOWEE_GPU_LIFETIME(framesSubmitted()); // 4.1500
     if (submitResult == VK_SUCCESS && frameTimeline_ != VK_NULL_HANDLE) {
         // Only once the submit is in: on failure the timeline is never
         // signalled, and a slot left waiting on an unreachable value would
@@ -4035,7 +4103,12 @@ void VkContext::finishUploadBatch(bool synchronous) {
     }
     inFlightUploadBytes_ += pending.stagingBytes;
     ++batchesSubmitted_;
-    if (synchronous && !waitAllUploads())
+    RenderFrameCounterSink::instance().uploadBatch(pending.stagingBytes); // 4.1504 per-frame cost counters
+    // Diagnostic cross-queue uploads have no graphics semaphore dependency.
+    // Complete them before returning to callers that publish cached resources,
+    // including callers reached after beginFrame's upload dependency check.
+    // Keep normal graphics-queue batches asynchronous and submission-ordered.
+    if ((synchronous || separateQueue) && !waitAllUploads())
         throw std::runtime_error("GPU upload completion failed");
 }
 

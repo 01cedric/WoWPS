@@ -1,7 +1,20 @@
+#include "game/client_request_packets.hpp"
+#include "game/trajectory_cast.hpp"
+#include "game/notice_packets.hpp"
+#include "game/movement_packets.hpp"
+#include "game/session_packets.hpp"
+#include "rendering/animation_controller.hpp"
+#include "game/wotlk_misc_packets.hpp"
 #include "game/local_realm.hpp"
+#include "game/local_social.hpp"
+#include "game/local_pet_talents.hpp"
+#include "game/local_hunter_pet.hpp"
+#include "game/local_salvage.hpp"
 #include "game/local_combat_state.hpp"
 #include "game/local_aura_presentation.hpp"
 #include "game/game_handler.hpp"
+#include "game/account_data_cache.hpp"
+#include "core/config_paths.hpp"
 #include "game/gather_spells.hpp"
 #include "game/packed_time.hpp"
 #include "game/inventory_slots.hpp"
@@ -22,6 +35,7 @@
 #include "game/opcodes.hpp"
 #include "game/update_field_table.hpp"
 #include "game/expansion_profile.hpp"
+#include "game/local_barber.hpp"
 #include "ui/framexml_takeover.hpp"
 #include "rendering/renderer.hpp"
 #include "rendering/camera_controller.hpp"
@@ -53,6 +67,7 @@
 #include <zlib.h>
 #include <chrono>
 #include <filesystem>
+#include <iterator>
 #include <fstream>
 #include <sstream>
 #include <unordered_map>
@@ -267,12 +282,14 @@ void GameHandler::sendAuthSession() {
 
     LOG_DEBUG("CMSG_AUTH_SESSION packet size: ", packet.getSize(), " bytes");
 
-    // AzerothCore encrypts AUTH_RESPONSE. Prevent the receive thread from
-    // observing it between the last plaintext send and cipher initialization.
-    if (!socket->sendAuthSession(packet, sessionKey, build)) {
-        fail("Failed to send world authentication session");
-        return;
-    }
+    // Send packet (unencrypted - this is the last unencrypted packet)
+    socket->send(packet);
+
+    // Enable encryption IMMEDIATELY after sending AUTH_SESSION
+    // AzerothCore enables encryption before sending AUTH_RESPONSE,
+    // so we need to be ready to decrypt the response
+    LOG_INFO("Enabling encryption immediately after AUTH_SESSION");
+    socket->initEncryption(sessionKey, build);
 
     setState(WorldState::AUTH_SENT);
     LOG_INFO("CMSG_AUTH_SESSION sent, encryption enabled, waiting for AUTH_RESPONSE...");
@@ -284,6 +301,16 @@ void GameHandler::handleAuthResponse(network::Packet& packet) {
     AuthResponseData response;
     if (!AuthResponseParser::parse(packet, response)) {
         fail("Failed to parse SMSG_AUTH_RESPONSE");
+        return;
+    }
+
+    // AC 4e80596 WorldSession::SendAuthWaitQueue: a full realm answers AUTH_WAIT_QUEUE with uint32 position and
+    // uint8 0, keeps the session and sends a short AUTH_OK once the player is admitted (WorldSocket queue). Failing here
+    // closed the connection, so a queued login never got in; the session now stays in AUTH_SENT and waits.
+    if (response.result == AuthResult::WAIT_QUEUE) {
+        const uint32_t position = packet.hasRemaining(4) ? packet.readUInt32() : 0;
+        packet.skipAll();
+        LOG_INFO("SMSG_AUTH_RESPONSE: realm full, position in queue ", position);
         return;
     }
 
@@ -332,6 +359,15 @@ void GameHandler::requestCharacterList() {
     // Prevent the UI from showing/selecting stale characters while we wait for the new SMSG_CHAR_ENUM.
     // This matters after character create/delete where the old list can linger for a few frames.
     characters.clear();
+
+    // the 3.3.5a client asks for the account-wide data times at the character screen:
+    // CMSG_READY_FOR_ACCOUNT_DATA_TIMES (no payload; HandleReadyForAccountDataTimes answers SMSG_ACCOUNT_DATA_TIMES
+    // with GLOBAL_CACHE_MASK), which 4.1490's account-data path compares against its cache. Once per connection.
+    if (!accountDataTimesRequested_) {
+        accountDataTimesRequested_ = true;
+        network::Packet ready = request::readyForAccountDataTimes();
+        socket->send(ready);
+    }
 
     // Build CMSG_CHAR_ENUM packet (no body, just opcode)
     auto packet = CharEnumPacket::build();
@@ -416,7 +452,7 @@ void GameHandler::createCharacter(const CharCreateData& data) {
         return;
     }
 
-    auto packet = CharCreatePacket::build(data);
+    auto packet = CharCreatePacket::build(data, isClassicLikeExpansion());   // 4.1878: WotLK sends no trailer
     socket->send(packet);
     LOG_INFO("CMSG_CHAR_CREATE sent for: ", data.name);
 }
@@ -489,13 +525,46 @@ void GameHandler::deleteCharacter(uint64_t characterGuid) {
         return;
     }
 
-    network::Packet packet(wireOpcode(Opcode::CMSG_CHAR_DELETE));
-    packet.writeUInt64(characterGuid);
+    network::Packet packet = request::charDelete(characterGuid);
     socket->send(packet);
     pendingCharDeleteResponse_ = true;
     pendingDeleteGuid_ = characterGuid;
     pendingDeleteTimer_ = 0.0f;
     LOG_INFO("CMSG_CHAR_DELETE sent for GUID: 0x", std::hex, characterGuid, std::dec);
+}
+
+// AzerothCore CharacterHandler.cpp HandleCharRenameOpcode (Guid >> Name), for a character whose enum flags
+// carry CHARACTER_FLAG_RENAME. The answer is SMSG_CHAR_RENAME (uint8 result; guid and name on success).
+void GameHandler::renameCharacter(uint64_t characterGuid, const std::string& newName) {
+    if (!socket || state != WorldState::CHAR_LIST_RECEIVED) {
+        if (charRenameCallback_) charRenameCallback_(false, "Rename failed: not connected to server.");
+        return;
+    }
+    socket->send(CharRenamePacket::build(characterGuid, newName));
+    LOG_INFO("CMSG_CHAR_RENAME sent for GUID: 0x", std::hex, characterGuid, std::dec, " name=", newName);
+}
+
+// AzerothCore CharacterHandler.cpp HandleCharCustomize, for a character whose enum customize flags carry
+// CHAR_CUSTOMIZE_FLAG_CUSTOMIZE. The answer is SMSG_CHAR_CUSTOMIZE (uint8 result, then the new look on success).
+void GameHandler::customizeCharacter(uint64_t characterGuid, const CharCustomizeData& data) {
+    if (!socket || state != WorldState::CHAR_LIST_RECEIVED) {
+        if (charRenameCallback_) charRenameCallback_(false, "Customization failed: not connected to server.");
+        return;
+    }
+    socket->send(CharCustomizePacket::build(characterGuid, data));
+    LOG_INFO("CMSG_CHAR_CUSTOMIZE sent for GUID: 0x", std::hex, characterGuid, std::dec, " name=", data.name);
+}
+
+// AzerothCore CharacterHandler.cpp HandleCharFactionOrRaceChange, for a character whose enum customize flags carry
+// CHAR_CUSTOMIZE_FLAG_FACTION / _RACE. The answer is SMSG_CHAR_FACTION_CHANGE.
+void GameHandler::changeCharacterFactionOrRace(uint64_t characterGuid, const CharCustomizeData& data, uint8_t race, bool factionChange) {
+    if (!socket || state != WorldState::CHAR_LIST_RECEIVED) {
+        if (charRenameCallback_) charRenameCallback_(false, "Faction change failed: not connected to server.");
+        return;
+    }
+    socket->send(CharFactionChangePacket::build(characterGuid, data, race, factionChange));
+    LOG_INFO(factionChange ? "CMSG_CHAR_FACTION_CHANGE" : "CMSG_CHAR_RACE_CHANGE", " sent for GUID: 0x", std::hex,
+             characterGuid, std::dec, " race=", unsigned(race));
 }
 
 const Character* GameHandler::getActiveCharacter() const {
@@ -512,12 +581,16 @@ void GameHandler::playErrorSpeech(audio::PlayerErrorSpeech type) {
     if (!voice) return;
     const Character* ch = getActiveCharacter();
     if (!ch) return;
+    // a death knight speaks through the SoundFilter of its race and gender.
+    const uint32_t filter = ch->characterClass == Class::DEATH_KNIGHT
+        ? ac->deathKnightVoiceFilter(static_cast<uint8_t>(ch->race), ch->gender == Gender::FEMALE) : 0;
     voice->playError(type, static_cast<uint8_t>(ch->race),
-                     static_cast<uint8_t>(toServerGender(ch->gender)));
+                     static_cast<uint8_t>(toServerGender(ch->gender)), filter);
 }
 
 void GameHandler::handleCharLoginFailed(network::Packet& packet) {
-    uint8_t reason = packet.readUInt8();
+    uint8_t reason = 0;   // 4.1892 parseUInt8Notice (AzerothCore 4e80596 WorldSession::SendCharLoginFailed)
+    parseUInt8Notice(packet, reason);
 
     static const char* reasonNames[] = {
         "Login failed",          // 0
@@ -666,13 +739,16 @@ void GameHandler::handleLoginSetTimeSpeed(network::Packet& packet) {
     //
     // timeScale: time speed multiplier (typically 0.0166 for 1 day = 1 hour)
 
-    if (packet.getSize() < 8) {
+    // parsed by parseLoginSetTimeSpeed (session_packets.cpp), which also takes the uint32 0
+    // AzerothCore writes after the speed ("added in 3.1.2").
+    LoginTimeSpeedData ts;
+    if (!parseLoginSetTimeSpeed(packet, ts)) {
         LOG_WARNING("SMSG_LOGIN_SETTIMESPEED: packet too small (", packet.getSize(), " bytes)");
         return;
     }
 
-    const WowDate now = unpackWowPackedTime(packet.readUInt32());
-    float timeScale = packet.readFloat();
+    const WowDate now = unpackWowPackedTime(ts.packedTime);
+    float timeScale = ts.speed;
 
     // Hours since midnight, which is what GetGameTime already assumed and what
     // the sky wants. One meaning for this field, written down here.
@@ -790,6 +866,7 @@ void GameHandler::handleLoginVerifyWorld(network::Packet& packet) {
     taxiStartGrace_ = 0.0f;
     currentMountDisplayId_ = 0;
     vehicleId_ = 0;
+    playerVehicleIds_.clear(); // 4.1512
     if (mountCallback_) {
         mountCallback_(0);
     }
@@ -816,6 +893,14 @@ void GameHandler::handleLoginVerifyWorld(network::Packet& packet) {
         auto activeMoverPacket = SetActiveMoverPacket::build(playerGuid);
         socket->send(activeMoverPacket);
         LOG_INFO("Sent CMSG_SET_ACTIVE_MOVER for player 0x", std::hex, playerGuid, std::dec);
+    }
+    // AC WorldSession::HandleBattlefieldStatusOpcode ("requested at login and on map change", reads nothing):
+    // the status of the battleground the player stands in and of each queue slot, answered by the
+    // SMSG_BATTLEFIELD_STATUS this client parses - so a queue or a running battleground survives a relog or a
+    // loading screen on the external realm.
+    if (socket && wireOpcode(Opcode::CMSG_BATTLEFIELD_STATUS) != 0xFFFF) {
+        auto statusPacket = request::battlefieldStatus();
+        socket->send(statusPacket);
     }
 
     // Immediately sync our position so the server doesn't keep stale coordinates
@@ -863,6 +948,26 @@ void GameHandler::handleLoginVerifyWorld(network::Packet& packet) {
         // Auto-join default chat channels only on first world entry.
         autoJoinDefaultChannels();
 
+        // the Dungeon Finder's state at login: AC WorldSession::HandleLfgGetStatus (no payload) answers
+        // SMSG_LFG_UPDATE_PLAYER / SMSG_LFG_UPDATE_PARTY with the queue the player (or party) is in. And the pet bar:
+        // HandleRequestPetInfo (RequestPetInfo::Read, empty) resends SMSG_PET_SPELLS for the pet, possessed unit or
+        // vehicle - the bar the interface draws once the pet is known.
+        if (socket && wireOpcode(Opcode::CMSG_LFG_GET_STATUS) != 0xFFFF) {
+            auto lfgPacket = request::lfgGetStatus();
+            socket->send(lfgPacket);
+        }
+        if (socket && wireOpcode(Opcode::CMSG_REQUEST_PET_INFO) != 0xFFFF) {
+            auto petPacket = request::requestPetInfo();
+            socket->send(petPacket);
+        }
+
+        // whether mail is waiting: AzerothCore answers MSG_QUERY_NEXT_MAIL_TIME (MailHandler.cpp
+        // HandleQueryNextMailTime, no payload read) with the unread count and senders the mailbox icon shows.
+        if (socket) {
+            const uint32_t wire = wireOpcode(Opcode::MSG_QUERY_NEXT_MAIL_TIME);
+            if (wire != 0xFFFF) socket->send(wotlk_misc::buildEmpty(static_cast<uint16_t>(wire)));
+        }
+
         // Auto-query guild info on login.
         const Character* activeChar = getActiveCharacter();
         if (activeChar && activeChar->hasGuild() && socket) {
@@ -871,6 +976,13 @@ void GameHandler::handleLoginVerifyWorld(network::Packet& packet) {
             auto grPacket = GuildRosterPacket::build();
             socket->send(grPacket);
             LOG_INFO("Auto-queried guild info (guildId=", activeChar->guildId, ")");
+        }
+        // the questgiver marks of everything in view at world entry: CMSG_QUESTGIVER_STATUS_MULTIPLE_QUERY
+        // (no payload; HandleQuestgiverStatusMultipleQuery -> Player::SendQuestGiverStatusMultiple, answered by the
+        // SMSG_QUESTGIVER_STATUS_MULTIPLE this client already reads).
+        if (socket && !localExploration_) {
+            network::Packet marks = request::questgiverStatusMultipleQuery();
+            socket->send(marks);
         }
 
         if (questHandler_) {
@@ -889,7 +1001,7 @@ void GameHandler::handleLoginVerifyWorld(network::Packet& packet) {
         if (socket) {
             const uint16_t queryCompletedWire = wireOpcode(Opcode::CMSG_QUERY_QUESTS_COMPLETED);
             if (queryCompletedWire != 0xFFFF) {
-                network::Packet cqcPkt(queryCompletedWire);
+                network::Packet cqcPkt = request::queryQuestsCompleted();
                 socket->send(cqcPkt);
                 LOG_INFO("Sent CMSG_QUERY_QUESTS_COMPLETED");
             } else {
@@ -992,29 +1104,30 @@ void GameHandler::handleLoginVerifyWorld(network::Packet& packet) {
 }
 
 void GameHandler::handleClientCacheVersion(network::Packet& packet) {
-    if (packet.getSize() < 4) {
+    uint32_t version = 0;   // 4.1892 parseUInt32Notice (AzerothCore 4e80596 WorldSession::SendClientCacheVersion)
+    if (!parseUInt32Notice(packet, version)) {
         LOG_WARNING("SMSG_CLIENTCACHE_VERSION too short: ", packet.getSize(), " bytes");
         return;
     }
 
-    uint32_t version = packet.readUInt32();
     LOG_INFO("SMSG_CLIENTCACHE_VERSION: ", version);
 }
 
 void GameHandler::handleTutorialFlags(network::Packet& packet) {
-    if (packet.getSize() < 32) {
+    // AC WorldSession::SendTutorialsData: eight uint32 words (parseTutorialFlags).
+    std::array<uint32_t, 8> flags{};
+    if (!parseTutorialFlags(packet, flags)) {
         LOG_WARNING("SMSG_TUTORIAL_FLAGS too short: ", packet.getSize(), " bytes");
         return;
-    }
-
-    std::array<uint32_t, 8> flags{};
-    for (uint32_t& v : flags) {
-        v = packet.readUInt32();
     }
 
     LOG_INFO("SMSG_TUTORIAL_FLAGS: [",
              flags[0], ", ", flags[1], ", ", flags[2], ", ", flags[3], ", ",
              flags[4], ", ", flags[5], ", ", flags[6], ", ", flags[7], "]");
+    // applied to the client's tutorial store: IsTutorialFlagged and the browse buttons read these bits on the
+    // external realm (Player::SendTutorialsData's eight words, bit id % 32 of word id / 32).
+    serverTutorialFlags_ = flags;
+    hasServerTutorialFlags_ = true;
 }
 
 void GameHandler::handleAccountDataTimes(network::Packet& packet) {
@@ -1027,6 +1140,289 @@ void GameHandler::handleAccountDataTimes(network::Packet& packet) {
     }
 
     LOG_DEBUG("Account data times received (server time: ", data.serverTime, ")");
+    // the reference client compares each announced slot with its own copy and asks for the newer ones
+    // (CMSG_REQUEST_ACCOUNT_DATA, WorldSession::HandleRequestAccountData answers SMSG_UPDATE_ACCOUNT_DATA).
+    // A slot the server never wrote (time 0) has nothing to send.
+    for (uint32_t slot = 0; slot < kAccountDataSlots; ++slot) {
+        if ((data.mask & (1u << slot)) == 0) continue;
+        loadAccountDataCache(slot); // 4.1497 the WTF cache's copy and time, so only a newer server copy is fetched
+        serverAccountDataTimes_[slot] = data.accountDataTimes[slot];
+        if (!data.accountDataTimes[slot] || data.accountDataTimes[slot] <= accountData_[slot].time) continue;
+        if (!socket) continue;
+        network::Packet request(wireOpcode(Opcode::CMSG_REQUEST_ACCOUNT_DATA));
+        request.writeUInt32(slot);
+        socket->send(request);
+        LOG_DEBUG("CMSG_REQUEST_ACCOUNT_DATA slot ", slot, " (server ", data.accountDataTimes[slot],
+                  ", local ", accountData_[slot].time, ")");
+    }
+}
+
+// uint64 player guid, uint32 type, uint32 unix time, uint32 decompressed size, zlib bytes
+// (WorldSession::HandleRequestAccountData). Size 0 is an empty slot.
+void GameHandler::handleUpdateAccountData(network::Packet& packet) {
+    if (!packet.hasRemaining(8 + 4 + 4 + 4)) { packet.skipAll(); return; }
+    packet.readUInt64();
+    const uint32_t type = packet.readUInt32();
+    const uint32_t time = packet.readUInt32();
+    const uint32_t size = packet.readUInt32();
+    if (type >= kAccountDataSlots || size > 0xFFFF) { packet.skipAll(); return; } // the server's own limits
+    std::string text;
+    if (size) {
+        const auto& bytes = packet.getData();
+        const size_t at = packet.getReadPos();
+        if (at >= bytes.size()) { packet.skipAll(); return; }
+        text.resize(size);
+        uLongf realSize = size;
+        if (uncompress(reinterpret_cast<Bytef*>(text.data()), &realSize, bytes.data() + at,
+                       static_cast<uLong>(bytes.size() - at)) != Z_OK || realSize != size) {
+            LOG_WARNING("SMSG_UPDATE_ACCOUNT_DATA: slot ", type, " did not decompress; keeping the previous copy");
+            packet.skipAll();
+            return;
+        }
+    }
+    packet.skipAll();
+    auto& slot = accountData_[type];
+    slot.time = time; slot.data = std::move(text); slot.loaded = true; slot.uploadPending = false;
+    LOG_INFO("SMSG_UPDATE_ACCOUNT_DATA: slot ", type, " (", size, " bytes, time ", time, ")");
+    // what the reference client does with a newer copy: written to its WTF cache, then applied - macros
+    // here, the bindings and CVar slots by the Lua layer on the revision change (UPDATE_BINDINGS redraws the
+    // keys printed on the buttons, which is also what makes the Lua layer re-read the bindings).
+    // A slot this client queued an upload for keeps the local text: ours is the newer one.
+    if (accountDataQueuedMask_ & (1u << type)) return;
+    writeAccountDataCache(type);
+    ++accountDataRevision_[type];
+    if (type == account_data::GlobalMacros || type == account_data::CharacterMacros) applyAccountMacros(type);
+    else if (type == account_data::GlobalBindings || type == account_data::CharacterBindings) fireAddonEvent("UPDATE_BINDINGS", {});
+    else if (type == account_data::GlobalConfig || type == account_data::CharacterConfig) fireAddonEvent("CVAR_UPDATE", {});
+}
+
+bool GameHandler::uploadAccountData(uint32_t type, const std::string& text, uint32_t unixTime) {
+    if (type >= kAccountDataSlots || text.size() > 0xFFFF || !socket) return false;
+    // WorldSession::HandleUpdateAccountData: uint32 type, uint32 time, uint32 decompressed size, then the zlib
+    // stream; size 0 erases the slot and carries no stream.
+    network::Packet packet(wireOpcode(Opcode::CMSG_UPDATE_ACCOUNT_DATA));
+    packet.writeUInt32(type);
+    packet.writeUInt32(unixTime);
+    packet.writeUInt32(static_cast<uint32_t>(text.size()));
+    if (!text.empty()) {
+        uLongf bound = compressBound(static_cast<uLong>(text.size()));
+        std::vector<uint8_t> out(bound);
+        if (compress(out.data(), &bound, reinterpret_cast<const Bytef*>(text.data()),
+                     static_cast<uLong>(text.size())) != Z_OK) return false;
+        out.resize(bound);
+        packet.writeBytes(out.data(), out.size());
+    }
+    socket->send(packet);
+    auto& slot = accountData_[type];
+    slot.time = unixTime; slot.data = text; slot.loaded = true; slot.uploadPending = true;
+    writeAccountDataCache(type); // 4.1497
+    return true;
+}
+
+// WTF/Account/<ACCOUNT>/<file> for the account-wide slots, WTF/Account/<ACCOUNT>/<character>/<file> for the
+// per-character ones (the reference client puts the realm name between the two; this client keys characters by
+// name alone, as its character config does). The slot's time rides in a ".time" file beside it.
+std::string GameHandler::accountDataCachePath(uint32_t type) const {
+    std::string account = accountName.empty() ? std::string("DEFAULT") : accountName;
+    for (char& c : account) if (c == '/' || c == '\\' || c == '.') c = '_';
+    std::string dir = core::getConfigRoot() + "/WTF/Account/" + account;
+    if (account_data::perCharacter(type)) {
+        const Character* ch = getActiveCharacter();
+        if (!ch || ch->name.empty()) return {};
+        dir += "/" + ch->name;
+    }
+    return dir + "/" + account_data::cacheFileName(type);
+}
+
+void GameHandler::loadAccountDataCache(uint32_t type) {
+    if (type >= kAccountDataSlots || accountData_[type].loaded) return;
+    const std::string path = accountDataCachePath(type);
+    if (path.empty()) return;
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return;
+    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    uint32_t time = 0;
+    if (std::ifstream t(path + ".time"); t) t >> time;
+    accountData_[type].data = std::move(text);
+    accountData_[type].time = time;
+}
+
+void GameHandler::writeAccountDataCache(uint32_t type) const {
+    if (type >= kAccountDataSlots) return;
+    const std::string path = accountDataCachePath(type);
+    if (path.empty()) return;
+    std::error_code ec;
+    std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
+    if (std::ofstream out(path, std::ios::binary | std::ios::trunc); out) out << accountData_[type].data;
+    if (std::ofstream t(path + ".time", std::ios::trunc); t) t << accountData_[type].time << "\n";
+}
+
+// macros-cache.txt into the macro store: the half the slot owns (1-36 account wide, 37-54 per character,
+// GetNumMacros' split) is replaced by the cache's macros in their order.
+void GameHandler::applyAccountMacros(uint32_t type) {
+    const bool perChar = type == account_data::CharacterMacros;
+    const uint32_t first = perChar ? 37u : 1u, last = perChar ? 54u : 36u;
+    const auto parsed = account_data::parseMacros(accountData_[type].data);
+    for (uint32_t id = first; id <= last; ++id) { macros_.erase(id); macroNames_.erase(id); macroIcons_.erase(id); }
+    uint32_t id = first;
+    for (const auto& m : parsed) {
+        if (id > last) break;
+        if (m.body.empty()) continue;
+        macros_[id] = m.body;
+        if (!m.name.empty()) macroNames_[id] = m.name;
+        const std::string icon = account_data::iconPathOf(m.icon);
+        if (!icon.empty()) macroIcons_[id] = icon;
+        ++id;
+    }
+    saveCharacterConfig();
+    fireAddonEvent("UPDATE_MACROS", {});
+}
+
+std::string GameHandler::serializeMacroSlot(uint32_t type) const {
+    const bool perChar = type == account_data::CharacterMacros;
+    const uint32_t first = perChar ? 37u : 1u, last = perChar ? 54u : 36u;
+    std::vector<account_data::Macro> out;
+    for (uint32_t id : getMacroIds()) {
+        if (id < first || id > last) continue;
+        account_data::Macro m;
+        m.id = id; m.name = getMacroName(id); m.body = getMacroText(id);
+        m.icon = account_data::iconFileOf(getMacroIcon(id));
+        if (m.icon.empty()) m.icon = "INV_Misc_QuestionMark";
+        out.push_back(std::move(m));
+    }
+    return account_data::writeMacros(out);
+}
+
+void GameHandler::queueAccountDataUpload(uint32_t type, std::string text) {
+    if (type >= kAccountDataSlots || !externalAccountDataSync()) return;
+    if (accountData_[type].loaded && accountData_[type].data == text && !(accountDataQueuedMask_ & (1u << type))) return;
+    accountDataQueued_[type] = std::move(text);
+    accountDataQueuedAge_[type] = 0.0f;
+    accountDataQueuedMask_ |= 1u << type;
+}
+
+void GameHandler::flushAccountDataUploads(float deltaTime) {
+    if (!accountDataQueuedMask_) return;
+    if (!externalAccountDataSync()) { accountDataQueuedMask_ = 0; return; }
+    for (uint32_t type = 0; type < kAccountDataSlots; ++type) {
+        if (!(accountDataQueuedMask_ & (1u << type))) continue;
+        accountDataQueuedAge_[type] += deltaTime;
+        if (accountDataQueuedAge_[type] < 2.0f) continue;
+        accountDataQueuedMask_ &= ~(1u << type);
+        uploadAccountData(type, accountDataQueued_[type], static_cast<uint32_t>(std::time(nullptr)));
+        accountDataQueued_[type].clear();
+    }
+}
+
+void GameHandler::registerExternalSyncHandlers() {
+    dispatchTable_[Opcode::SMSG_UPDATE_ACCOUNT_DATA] = [this](network::Packet& packet) { handleUpdateAccountData(packet); };
+    // uint32 type, uint32 0 (HandleUpdateAccountData): the upload is stored.
+    dispatchTable_[Opcode::SMSG_UPDATE_ACCOUNT_DATA_COMPLETE] = [this](network::Packet& packet) {
+        if (packet.hasRemaining(4)) {
+            const uint32_t type = packet.readUInt32();
+            if (type < kAccountDataSlots) accountData_[type].uploadPending = false;
+        }
+        packet.skipAll();
+    };
+    // uint32 hasBeenSaved, then one SMSG_UPDATE_LAST_INSTANCE (uint32 map) per permanent bind
+    // (Player::SendSavedInstances). The raid info panel reads them on UPDATE_INSTANCE_INFO.
+    dispatchTable_[Opcode::SMSG_UPDATE_INSTANCE_OWNERSHIP] = [this](network::Packet& packet) {
+        if (packet.hasRemaining(4)) {
+            instanceOwnershipSaved_ = packet.readUInt32() != 0;
+            savedInstanceMaps_.clear();
+            fireAddonEvent("UPDATE_INSTANCE_INFO", {});
+        }
+        packet.skipAll();
+    };
+    dispatchTable_[Opcode::SMSG_UPDATE_LAST_INSTANCE] = [this](network::Packet& packet) {
+        if (packet.hasRemaining(4)) {
+            const uint32_t map = packet.readUInt32();
+            if (std::find(savedInstanceMaps_.begin(), savedInstanceMaps_.end(), map) == savedInstanceMaps_.end())
+                savedInstanceMaps_.push_back(map);
+            fireAddonEvent("UPDATE_INSTANCE_INFO", {});
+        }
+        packet.skipAll();
+    };
+    // packed now, uint32 map, uint32 difficulty, uint32 seconds left before (unused here), uint32 seconds left
+    // (AC WorldSession::SendCalendarRaidLockoutUpdated, read by parseCalendarRaidLockoutUpdated): one lockout of
+    // the calendar changed.
+    dispatchTable_[Opcode::SMSG_CALENDAR_RAID_LOCKOUT_UPDATED] = [this](network::Packet& packet) {
+        CalendarLockoutUpdate u;
+        if (!parseCalendarRaidLockoutUpdated(packet, u)) { packet.skipAll(); return; }
+        const uint32_t map = u.mapId;
+        const uint32_t difficulty = u.difficulty;
+        const uint32_t remaining = u.newSeconds;
+        auto& locks = calendarData_.lockouts;
+        auto it = std::find_if(locks.begin(), locks.end(), [&](const CalendarRaidLockout& l) {
+            return l.mapId == map && l.difficulty == difficulty; });
+        if (it == locks.end()) { CalendarRaidLockout lock; lock.mapId = map; lock.difficulty = difficulty; locks.push_back(lock); it = std::prev(locks.end()); }
+        it->secondsRemaining = remaining;
+        fireAddonEvent("CALENDAR_UPDATE_EVENT_LIST", {});
+        packet.skipAll();
+    };
+    // Group::SendLooter: uint64 corpse, packed master looter (or uint8 0), packed round-robin looter (or uint8 0);
+    // Unit::Kill sends uint64 corpse, uint8 0, uint8 0 when there is no group looter.
+    dispatchTable_[Opcode::SMSG_LOOT_LIST] = [this](network::Packet& packet) {
+        if (!packet.hasRemaining(8 + 1)) { packet.skipAll(); return; }
+        const uint64_t corpse = packet.readUInt64();
+        CorpseLooters looters;
+        if (packet.hasFullPackedGuid()) looters.masterLooter = packet.readPackedGuid();
+        if (packet.hasFullPackedGuid()) looters.roundRobinLooter = packet.readPackedGuid();
+        if (looters.masterLooter || looters.roundRobinLooter) corpseLooters_[corpse] = looters;
+        else corpseLooters_.erase(corpse);
+        if (corpseLooters_.size() > 512) corpseLooters_.clear(); // corpses come and go; never grows without bound
+        packet.skipAll();
+    };
+    // packed vehicle/pet guid, packed target guid, uint8 points (Unit::AddComboPoints for a unit moved by a player).
+    dispatchTable_[Opcode::SMSG_PET_UPDATE_COMBO_POINTS] = [this](network::Packet& packet) {
+        if (!packet.hasFullPackedGuid()) { packet.skipAll(); return; }
+        packet.readPackedGuid();
+        if (!packet.hasFullPackedGuid()) { packet.skipAll(); return; }
+        const uint64_t target = packet.readPackedGuid();
+        if (!packet.hasRemaining(1)) { packet.skipAll(); return; }
+        vehicleComboPoints_ = packet.readUInt8();
+        vehicleComboTarget_ = target;
+        fireAddonEvent("UNIT_COMBO_POINTS", {"vehicle"});
+        packet.skipAll();
+    };
+    // uint8 2 (complaint system), uint8 voice chat enabled (CharacterHandler on login).
+    dispatchTable_[Opcode::SMSG_FEATURE_SYSTEM_STATUS] = [this](network::Packet& packet) {
+        if (packet.hasRemaining(2)) {
+            complaintSystemStatus_ = packet.readUInt8();
+            voiceChatEnabledByServer_ = packet.readUInt8() != 0;
+        }
+        packet.skipAll();
+        // the client's answer to the feature status: its voice and microphone state
+        // (AC HandleVoiceSessionEnableOpcode reads two uint8). This client has no voice chat, so both are off.
+        if (socket) {
+            network::Packet voice = request::voiceSessionEnable(false, false);
+            socket->send(voice);
+        }
+    };
+    // four floats (QueryHandler HandleCorpseMapPositionQuery: AC always answers zeros).
+    dispatchTable_[Opcode::SMSG_CORPSE_MAP_POSITION_QUERY_RESPONSE] = [this](network::Packet& packet) {
+        if (packet.hasRemaining(16)) {
+            for (float& v : corpseMapPosition_) v = packet.readFloat();
+            corpseMapPositionKnown_ = corpseMapPosition_[0] != 0.f || corpseMapPosition_[1] != 0.f || corpseMapPosition_[2] != 0.f;
+        }
+        packet.skipAll();
+    };
+    // uint32 count (AuctionHouseHandler HandleAuctionListPendingSales; AC sends no rows).
+    dispatchTable_[Opcode::SMSG_AUCTION_LIST_PENDING_SALES] = [this](network::Packet& packet) {
+        if (packet.hasRemaining(4)) auctionPendingSales_ = packet.readUInt32();
+        packet.skipAll();
+    };
+    // uint64 guid (Object::DestroyForPlayer for an arena opponent). The external path has no arena opponent
+    // frames yet (no arenaN unit tokens), so this is read and logged only; SMSG_DESTROY_OBJECT that follows it
+    // removes the unit itself.
+    dispatchTable_[Opcode::SMSG_ARENA_UNIT_DESTROYED] = [this](network::Packet& packet) {
+        if (packet.hasRemaining(8)) {
+            const uint64_t guid = packet.readUInt64();
+            LOG_DEBUG("SMSG_ARENA_UNIT_DESTROYED: 0x", std::hex, guid, std::dec);
+            arenaUnitDestroyed(guid);   // 4.1895 ARENA_OPPONENT_UPDATE(arenaN, "destroyed")
+        }
+        packet.skipAll();
+    };
 }
 
 void GameHandler::handleMotd(network::Packet& packet) {
@@ -1034,11 +1430,17 @@ void GameHandler::handleMotd(network::Packet& packet) {
 }
 
 void GameHandler::handleNotification(network::Packet& packet) {
-    // SMSG_NOTIFICATION: single null-terminated string
-    std::string message = packet.readString();
+    // SMSG_NOTIFICATION: one cstring (AC AutobroadcastMgr / cs_message: data << message), parseStringNotice.
+    std::string message;
+    (void)parseStringNotice(packet, message);
     if (!message.empty()) {
         LOG_INFO("Server notification: ", message);
         addSystemChatMessage(message);
+        // AzerothCore sends it as an "on-screen notification" (cs_message.cpp:99/115, ChatHandler::SendNotification
+        // one packet a line, the autobroadcasts). On screen is UIErrorsFrame, and of its three events SYSMSG is the one
+        // that carries the text with its colour and no other client source: UIErrorsFrame.lua:10
+        // AddMessage(arg1, arg2, arg3, arg4). Yellow, the colour of the frame's UI_INFO_MESSAGE line.
+        fireAddonEvent("SYSMSG", {message, "1.0", "1.0", "0.0"});
     }
 }
 
@@ -1067,6 +1469,16 @@ void GameHandler::sendRequestVehicleExit() {
         return;
     }
     if (state != WorldState::IN_WORLD || vehicleId_ == 0) return;
+    // a vehicle the player controls (the server handed it control: SMSG_CLIENT_CONTROL_UPDATE for the
+    // vehicle) is left with CMSG_DISMISS_CONTROLLED_VEHICLE - PackedGuid of the vehicle mover + its movement info;
+    // AzerothCore's HandleDismissControlledVehicle processes that movement and calls ExitVehicle. A passenger seat
+    // keeps CMSG_REQUEST_VEHICLE_EXIT. Deviation: the vehicle's movement info is the player's own movement state.
+    if (movementHandler_ && movementHandler_->activeMoverGuid() != 0 &&
+        wireOpcode(Opcode::CMSG_DISMISS_CONTROLLED_VEHICLE) != 0xFFFF) {
+        movementHandler_->sendMovementFor(Opcode::CMSG_DISMISS_CONTROLLED_VEHICLE, movementHandler_->activeMoverGuid());
+        vehicleId_ = 0;
+        return;
+    }
     // CMSG_REQUEST_VEHICLE_EXIT has no payload - opcode only
     network::Packet pkt(wireOpcode(Opcode::CMSG_REQUEST_VEHICLE_EXIT));
     socket->send(pkt);
@@ -1212,6 +1624,9 @@ bool GameHandler::isLootWindowOpen() const {
 const LootResponseData& GameHandler::getCurrentLoot() const {
     if (inventoryHandler_) return inventoryHandler_->getCurrentLoot();
     return currentLoot;
+}
+const LootResponseData& GameHandler::getLootLayout() const {
+    return inventoryHandler_ ? inventoryHandler_->getLootLayout() : currentLoot;
 }
 void GameHandler::setAutoLoot(bool enabled) {
     if (inventoryHandler_) inventoryHandler_->setAutoLoot(enabled);
@@ -1382,6 +1797,9 @@ const GuildBankData& GameHandler::getGuildBankData() const {
     if (inventoryHandler_) return inventoryHandler_->getGuildBankData();
     return guildBankData_;
 }
+int32_t GameHandler::getGuildBankRemainingMoney() const {
+    return inventoryHandler_ ? inventoryHandler_->getGuildBankRemainingMoney() : INT32_MIN;
+}
 uint8_t GameHandler::getGuildBankActiveTab() const {
     return inventoryHandler_ ? inventoryHandler_->getGuildBankActiveTab() : guildBankActiveTab_;
 }
@@ -1494,6 +1912,10 @@ void GameHandler::sendMovement(Opcode opcode) {
     if (movementHandler_) movementHandler_->sendMovement(opcode);
 }
 
+void GameHandler::syncPlayerFlying(bool airborne) {
+    if (movementHandler_ && !localExploration_) movementHandler_->syncPlayerFlying(airborne);
+}
+
 void GameHandler::sanitizeMovementForTaxi() {
     if (movementHandler_) movementHandler_->sanitizeMovementForTaxi();
 }
@@ -1523,6 +1945,7 @@ void GameHandler::sendChatMessage(ChatType type, const std::string& message, con
     if(localExploration_) {
         auto* realm=localAuctionRealm_?localAuctionRealm_():nullptr;
         if(!realm || !realm->ready()){addSystemChatMessage("The local chat session is not connected");return;}
+        if(message==".bot"||message.rfind(".bot ",0)==0)realm->setChatSelection(targetGuid); // `.bot invite / attack / role` act on it
         realm->sendChat(static_cast<LocalChatChannel>(type),message,target);
         return;
     }
@@ -1540,7 +1963,18 @@ void GameHandler::sendTextEmote(uint32_t textEmoteId, uint64_t targetGuid) {
         // 2.40: the emote reaches the local authority for the targeted
         // creature's SmartAI (RECEIVE_EMOTE); the chat line is the client's own.
         auto* realm=localAuctionRealm_?localAuctionRealm_():nullptr;
-        if(realm && realm->ready() && targetGuid) realm->textEmote(textEmoteId,targetGuid);
+        if(realm && realm->ready()) {
+            // P20 LAN267 every text emote reaches the authority (CMSG_TEXT_EMOTE): the animation the characters around see
+            // (PlayerEmotes) as well as the targeted creature's RECEIVE_EMOTE.
+            realm->textEmote(textEmoteId,targetGuid);
+            // 2.41: the narrated line reaches the LAN peers within say range
+            // (WorldSession::HandleTextEmoteOpcode's SendMessageToSetInRange).
+            const std::string& ownName=lookupName(playerGuid);
+            const std::string& targetName=targetGuid?lookupName(targetGuid):std::string();
+            const std::string* targetPtr=targetName.empty()?nullptr:&targetName;
+            const std::string line=ownName.empty()?std::string():rendering::AnimationController::getEmoteTextByDbcId(textEmoteId,ownName,targetPtr);
+            if(!line.empty()) realm->sendChat(LocalChatChannel::TextEmote,line,"");
+        }
         return;
     }
     if (chatHandler_) chatHandler_->sendTextEmote(textEmoteId, targetGuid);
@@ -1636,10 +2070,41 @@ void GameHandler::inspectTarget() {
 }
 
 void GameHandler::inspectUnit(uint64_t guid) {
+    // a local player's worn items from the realm's player state (CMSG_INSPECT, within 28 yd as InspectPacket's reach).
+    if(localExploration_){if(auto* realm=localAuctionRealm_?localAuctionRealm_():nullptr;realm&&realm->ready()&&socialHandler_) {
+        if(!guid){raiseUiError("You must target a player to inspect.");return;}
+        const auto* self=realm->localPlayer();const LocalRealmPlayer* who=nullptr;
+        if(self&&self->guid==guid)who=self;
+        for(const auto& p:realm->players())if(p.guid==guid)who=&p;
+        if(!who){addSystemChatMessage("You can only inspect players.");return;}
+        if(self&&who!=self){const float dx=who->x-self->x,dy=who->y-self->y,dz=who->z-self->z;
+            if(who->mapId!=self->mapId||who->instanceId!=self->instanceId||dx*dx+dy*dy+dz*dz>28.f*28.f){addSystemChatMessage("Out of range.");return;}}
+        std::array<uint32_t,19> items{};for(size_t i=0;i<items.size()&&i<who->equipment.size();++i)items[i]=who->equipment[i];
+        // P20 LAN267 CMSG_INSPECT to the realm for SMSG_INSPECT_TALENT's talents: the host answers at once, a guest's answer
+        // arrives later (updateLocalInspect); the worn items show meanwhile from the public roster.
+        const bool asked=realm->requestInspect(guid);const auto view=realm->inspectView(guid);
+        localInspectPending_=asked&&!view?guid:0;localInspectRevisionSeen_=realm->inspectRevision();
+        // CMSG_QUERY_INSPECT_ACHIEVEMENTS beside the inspect, as the Wrath client sends it (updateLocalInspect stores the answer).
+        if(who!=self){localInspectAchievementsPending_=guid;realm->requestInspectAchievements(guid);}
+        socialHandler_->applyLocalInspect(guid,who->name,who->classId,items,view?&*view:nullptr);}return;}
     if (socialHandler_) socialHandler_->inspectUnit(guid);
 }
 
 void GameHandler::requestInspectHonorData(uint64_t guid) {
+    // P20 LAN267 MSG_INSPECT_HONOR_STATS / MSG_INSPECT_ARENA_TEAMS of a local character: the realm's inspect answer carries
+    // both, so the honour tab's request asks the realm afresh (the reference answers each request with current figures).
+    if (localExploration_) {
+        auto* realm = localAuctionRealm_ ? localAuctionRealm_() : nullptr;
+        if (!realm || !realm->ready() || !guid || !socialHandler_) return;
+        const bool asked = realm->requestInspect(guid); const auto view = realm->inspectView(guid);
+        if (asked && !view) { localInspectPending_ = guid; localInspectRevisionSeen_ = realm->inspectRevision(); return; }
+        const LocalRealmPlayer* who = realm->localPlayer() && realm->localPlayer()->guid == guid ? realm->localPlayer() : nullptr;
+        for (const auto& p : realm->players()) if (p.guid == guid) who = &p;
+        if (!who || !view) return;
+        std::array<uint32_t,19> items{}; for (size_t i = 0; i < items.size() && i < who->equipment.size(); ++i) items[i] = who->equipment[i];
+        socialHandler_->applyLocalInspect(guid, who->name, who->classId, items, &*view);
+        return;
+    }
     if (socialHandler_) socialHandler_->requestInspectHonorData(guid);
 }
 
@@ -1648,6 +2113,14 @@ const GameHandler::InspectResult* GameHandler::getInspectResult() const {
 }
 
 void GameHandler::queryServerTime(bool announce) {
+    // the local realm's clock is this machine's: SMSG_QUERY_TIME_RESPONSE's answer as /time prints it.
+    if(localExploration_){if(announce){const std::time_t t=std::time(nullptr);std::tm tm{};
+#ifdef _WIN32
+        localtime_s(&tm,&t);
+#else
+        localtime_r(&t,&tm);
+#endif
+        char text[64];std::strftime(text,sizeof(text),"Server time: %H:%M",&tm);addSystemChatMessage(text);}return;}
     if (socialHandler_) socialHandler_->queryServerTime(announce);
 }
 
@@ -1660,26 +2133,47 @@ uint32_t GameHandler::getSecondsUntilDailyReset() const {
 }
 
 void GameHandler::requestPlayedTime() {
+    // CMSG_PLAYED_TIME in the local realm: Player::m_Played_time from this character's record.
+    if(localExploration_){if(auto* realm=localAuctionRealm_?localAuctionRealm_():nullptr;realm&&socialHandler_&&realm->localPlayer()){
+        const auto& self=*realm->localPlayer();PlayedTimeData data;data.totalTimePlayed=self.playedTotal;data.levelTimePlayed=self.playedLevel;data.triggerMessage=true;
+        socialHandler_->applyPlayedTime(data);}return;}
     if (socialHandler_) socialHandler_->requestPlayedTime();
 }
 
 void GameHandler::queryWho(const std::string& playerName) {
+    // WorldSession::HandleWhoOpcode over the local realm's connected players: the asker's own team (both
+    // in a GM-free realm), a name part, at most 50 rows.
+    if(localExploration_){if(auto* realm=localAuctionRealm_?localAuctionRealm_():nullptr;realm&&realm->ready()&&realm->localPlayer()&&socialHandler_){
+        const auto& self=*realm->localPlayer();std::string wanted=playerName;for(auto& ch:wanted)ch=char(std::tolower(uint8_t(ch)));
+        std::vector<WhoEntry> rows;
+        auto consider=[&](const LocalRealmPlayer& p){
+            if(rows.size()>=50||localChatTeam(p.race)!=localChatTeam(self.race))return;
+            std::string lower=p.name;for(auto& ch:lower)ch=char(std::tolower(uint8_t(ch)));
+            if(!wanted.empty()&&lower.find(wanted)==std::string::npos)return;
+            WhoEntry e;e.name=p.name;e.level=p.level;e.classId=p.classId;e.raceId=p.race;e.zoneId=p.zoneId;rows.push_back(std::move(e));
+        };
+        consider(self);for(const auto& p:realm->players())if(p.guid!=self.guid)consider(p);
+        socialHandler_->setLocalWhoResults(std::move(rows));}return;}
     if (socialHandler_) socialHandler_->queryWho(playerName);
 }
 
 void GameHandler::addFriend(const std::string& playerName, const std::string& note) {
+    if(localExploration_){if(auto* realm=localAuctionRealm_?localAuctionRealm_():nullptr){if(realm->changeFriend(playerName,true,note))addSystemChatMessage(playerName+" added to friends.");else addSystemChatMessage(realm->actionStatus());}return;} // 4.851
     if (socialHandler_) socialHandler_->addFriend(playerName, note);
 }
 
 void GameHandler::removeFriend(const std::string& playerName) {
+    if(localExploration_){if(auto* realm=localAuctionRealm_?localAuctionRealm_():nullptr){if(realm->changeFriend(playerName,false))addSystemChatMessage(playerName+" removed from friends.");else addSystemChatMessage(realm->actionStatus());}return;}
     if (socialHandler_) socialHandler_->removeFriend(playerName);
 }
 
 void GameHandler::setFriendNote(const std::string& playerName, const std::string& note) {
+    if(localExploration_){if(auto* realm=localAuctionRealm_?localAuctionRealm_():nullptr)realm->setFriendNote(playerName,note);return;}
     if (socialHandler_) socialHandler_->setFriendNote(playerName, note);
 }
 
 void GameHandler::randomRoll(uint32_t minRoll, uint32_t maxRoll) {
+    if(localExploration_){if(auto* realm=localAuctionRealm_?localAuctionRealm_():nullptr)realm->randomRoll(minRoll,maxRoll);return;} // 4.854
     if (socialHandler_) socialHandler_->randomRoll(minRoll, maxRoll);
 }
 
@@ -1736,6 +2230,8 @@ void GameHandler::sendSetDifficulty(uint32_t difficulty, bool raid) {
 }
 
 void GameHandler::setStandState(uint8_t standState) {
+    // CMSG_STANDSTATECHANGE to the local realm's authority.
+    if(auto* realm=localServiceRealm()){realm->setStandState(standState);return;}
     if (socialHandler_) socialHandler_->setStandState(standState);
 }
 
@@ -1760,6 +2256,13 @@ void GameHandler::assistTarget() {
 }
 
 void GameHandler::togglePvp() {
+    // the local realm: CMSG_TOGGLE_PVP without a byte toggles PLAYER_FLAGS_IN_PVP at the authority.
+    if (auto* realm = localServiceRealm()) {
+        const auto* self = realm->localPlayer();
+        const bool wanted = self && self->pvpDesired;
+        if (realm->togglePvp(0)) addSystemChatMessage(wanted ? "PvP flag disabled." : "PvP flag enabled.");
+        return;
+    }
     if (combatHandler_) combatHandler_->togglePvp();
 }
 
@@ -1772,22 +2275,27 @@ void GameHandler::requestGuildRoster() {
 }
 
 void GameHandler::setGuildMotd(const std::string& motd) {
+    if(localExploration_){if(auto* realm=localAuctionRealm_?localAuctionRealm_():nullptr)realm->guildCommand(LocalAction::GuildMotd,motd);return;} // 4.852
     if (socialHandler_) socialHandler_->setGuildMotd(motd);
 }
 
 void GameHandler::promoteGuildMember(const std::string& playerName) {
+    if(localExploration_){if(auto* realm=localAuctionRealm_?localAuctionRealm_():nullptr)realm->guildCommand(LocalAction::GuildPromote,playerName);return;} // 4.852
     if (socialHandler_) socialHandler_->promoteGuildMember(playerName);
 }
 
 void GameHandler::demoteGuildMember(const std::string& playerName) {
+    if(localExploration_){if(auto* realm=localAuctionRealm_?localAuctionRealm_():nullptr)realm->guildCommand(LocalAction::GuildDemote,playerName);return;} // 4.852
     if (socialHandler_) socialHandler_->demoteGuildMember(playerName);
 }
 
 void GameHandler::leaveGuild() {
+    if(localExploration_){if(auto* realm=localAuctionRealm_?localAuctionRealm_():nullptr)realm->guildCommand(LocalAction::GuildLeave);return;} // 4.852
     if (socialHandler_) socialHandler_->leaveGuild();
 }
 
 void GameHandler::inviteToGuild(const std::string& playerName) {
+    if(localExploration_){if(auto* realm=localAuctionRealm_?localAuctionRealm_():nullptr)realm->guildCommand(LocalAction::GuildInvite,playerName);return;} // 4.852
     if (socialHandler_) socialHandler_->inviteToGuild(playerName);
 }
 
@@ -1802,10 +2310,15 @@ void GameHandler::respondToReadyCheck(bool ready) {
 }
 
 void GameHandler::acceptDuel() {
+    // the local realm's duel: CMSG_DUEL_ACCEPTED / CMSG_DUEL_CANCELLED as authority commands.
+    if(localExploration_){if(auto* realm=localAuctionRealm_?localAuctionRealm_():nullptr){const auto& d=realm->duelView();
+        if(d.state==1&&realm->localPlayer()&&d.side(realm->localPlayer()->guid)==1){realm->duelAction(LocalAction::DuelAccept,d.id);if(socialHandler_)socialHandler_->clearLocalDuelRequest();}}return;}
     if (socialHandler_) socialHandler_->acceptDuel();
 }
 
 void GameHandler::forfeitDuel() {
+    if(localExploration_){if(auto* realm=localAuctionRealm_?localAuctionRealm_():nullptr){const auto& d=realm->duelView();
+        if(d.live())realm->duelAction(LocalAction::DuelCancel,d.id);if(socialHandler_)socialHandler_->clearLocalDuelRequest();}return;}
     if (socialHandler_) socialHandler_->forfeitDuel();
 }
 
@@ -1822,6 +2335,8 @@ void GameHandler::replyToLastWhisper(const std::string& message) {
 }
 
 void GameHandler::setGuildBankTabText(uint8_t tab, const std::string& text) {
+    if(localExploration_){if(auto* realm=localAuctionRealm_?localAuctionRealm_():nullptr)if(tab<kLocalGuildBankMaxTabs)
+        realm->guildCommand(LocalAction::GuildBankTabText,std::to_string(tab)+"\n"+text.substr(0,kLocalGuildTextBytes-2));return;} // 4.999
     if (socialHandler_) socialHandler_->setGuildBankTabText(tab, text);
 }
 
@@ -1854,22 +2369,31 @@ void GameHandler::leaveParty() {
 }
 
 void GameHandler::setMainTank(uint64_t targetGuid) {
+    if(localExploration_)if(auto* realm=localAuctionRealm_?localAuctionRealm_():nullptr){realm->partyCommand(LocalPartyAction::Assistant,targetGuid,2u);return;} // 4.987
     if (socialHandler_) socialHandler_->setMainTank(targetGuid);
 }
 
 void GameHandler::setMainAssist(uint64_t targetGuid) {
+    if(localExploration_)if(auto* realm=localAuctionRealm_?localAuctionRealm_():nullptr){realm->partyCommand(LocalPartyAction::Assistant,targetGuid,4u);return;} // 4.987
     if (socialHandler_) socialHandler_->setMainAssist(targetGuid);
 }
 
 void GameHandler::clearMainTank() {
+    if(localExploration_)if(auto* realm=localAuctionRealm_?localAuctionRealm_():nullptr){for(const auto& m:realm->partyView().members)if(m.flags&(3u==3u?2u:4u))realm->partyCommand(LocalPartyAction::Assistant,m.guid,3u);return;} // 4.987
     if (socialHandler_) socialHandler_->clearMainTank();
 }
 
 void GameHandler::clearMainAssist() {
+    if(localExploration_)if(auto* realm=localAuctionRealm_?localAuctionRealm_():nullptr){for(const auto& m:realm->partyView().members)if(m.flags&(5u==3u?2u:4u))realm->partyCommand(LocalPartyAction::Assistant,m.guid,5u);return;} // 4.987
     if (socialHandler_) socialHandler_->clearMainAssist();
 }
 
 void GameHandler::setRaidMark(uint64_t guid, uint8_t icon) {
+    // the local group's marks at the host; alone, the marks are this client's own (a solo player's MSG_RAID_TARGET_UPDATE).
+    if(localExploration_){if(auto* realm=localAuctionRealm_?localAuctionRealm_():nullptr;realm&&realm->ready()) {
+        if(!realm->partyView().members.empty()){realm->raidMark(guid,icon>=8?8:icon);return;}
+        if(socialHandler_){for(uint8_t i=0;i<8;++i)if(socialHandler_->getRaidMarkGuid(i)==guid)socialHandler_->setRaidTargetGuid(i,0);
+            if(icon<8)socialHandler_->setRaidTargetGuid(icon,guid);fireAddonEvent("RAID_TARGET_UPDATE",{});}}return;}
     if (socialHandler_) socialHandler_->setRaidMark(guid, icon);
 }
 
@@ -1894,6 +2418,9 @@ void GameHandler::setSavedInstanceExtend(uint32_t mapId, uint32_t difficulty, bo
 }
 
 void GameHandler::proposeDuel(uint64_t targetGuid) {
+    if(localExploration_){if(auto* realm=localAuctionRealm_?localAuctionRealm_():nullptr){
+        if(!targetGuid){raiseUiError("You must target a player to challenge to a duel.");return;}
+        realm->duelAction(LocalAction::DuelRequest,0,targetGuid);}return;}
     if (socialHandler_) socialHandler_->proposeDuel(targetGuid);
 }
 
@@ -1919,26 +2446,48 @@ void GameHandler::clearUnitCaches() {
 }
 
 void GameHandler::releaseSpirit() {
+    if (auto* realm = localServiceRealm()) { if (isInWorld()) realm->respawn(); return; }
     if (combatHandler_) combatHandler_->releaseSpirit();
 }
 
+// WorldSession::HandleHearthAndResurrect takes an empty packet.
+void GameHandler::hearthAndResurrect() {
+    if (auto* realm = localServiceRealm()) { if (isInWorld()) realm->hearthAndResurrect(); return; }
+    if (!socket) return;
+    network::Packet pkt = request::hearthAndResurrect();
+    socket->send(pkt);
+}
+
 bool GameHandler::canReclaimCorpse() const {
+    if (const auto* realm = localServiceRealm()) return realm->canReclaimCorpse();
     return combatHandler_ ? combatHandler_->canReclaimCorpse() : false;
 }
 
 float GameHandler::getCorpseReclaimDelaySec() const {
+    if (const auto* realm = localServiceRealm()) {
+        const auto* p = realm->localPlayer();
+        if (!p || !p->ghost || !p->ghostTime) return 0.f;
+        const uint32_t now = uint32_t(std::time(nullptr));
+        const uint32_t step = p->deathExpireTime > now + 1
+            ? std::min(2u, (p->deathExpireTime - 1 - now) / 300u) : 0u;
+        const uint64_t end = uint64_t(p->ghostTime) + (30u << step);
+        return end > now ? float(end - now) : 0.f;
+    }
     return combatHandler_ ? combatHandler_->getCorpseReclaimDelaySec() : 0.0f;
 }
 
 void GameHandler::reclaimCorpse() {
+    if (auto* realm = localServiceRealm()) { if (isInWorld()) realm->reclaimCorpse(); return; }
     if (combatHandler_) combatHandler_->reclaimCorpse();
 }
 
 void GameHandler::useSelfRes() {
+    if (auto* realm = localServiceRealm()) { if (isInWorld()) realm->selfRes(); return; }
     if (combatHandler_) combatHandler_->useSelfRes();
 }
 
 void GameHandler::activateSpiritHealer(uint64_t npcGuid) {
+    if (auto* realm = localServiceRealm()) { if (isInWorld()) realm->spiritResurrect(npcGuid); return; } // 4.872
     if (combatHandler_) combatHandler_->activateSpiritHealer(npcGuid);
 }
 
@@ -2183,7 +2732,7 @@ bool GameHandler::hasAutoAttackIntent() const {
 }
 
 bool GameHandler::isInCombat() const {
-    if(const auto* realm=localServiceRealm()){const auto* p=realm->localPlayer();return p&&localCombatActive(*p,realm->npcs());}
+    if(const auto* realm=localServiceRealm()){const auto* p=realm->localPlayer();return p&&realm->combatActive(*p);}
     return combatHandler_ ? combatHandler_->isInCombat() : false;
 }
 
@@ -2259,10 +2808,25 @@ void GameHandler::dismount() {
 // ============================================================
 
 void GameHandler::declineBattlefield(uint32_t queueSlot) {
+    if (auto* realm = localServiceRealm()) {
+        getBgQueues();
+        const auto& view = realm->battlegroundView();
+        for (const auto& q : view.slots) if ((queueSlot == UINT32_MAX && q.phase == 2) ||
+            (queueSlot < 3 && localBgUiTickets_[queueSlot] == q.ticket)) {
+            if (q.phase == 2) realm->answerBattleground(q.match, false);
+            else if (q.phase == 1) realm->leaveBattlegroundQueue(q.ticket);
+            return;
+        }
+        return;
+    }
     if (socialHandler_) socialHandler_->declineBattlefield(queueSlot);
 }
 
 bool GameHandler::hasPendingBgInvite() const {
+    if (const auto* realm = localServiceRealm()) {
+        for (const auto& q : realm->battlegroundView().slots) if (q.phase == 2 && q.remainingMs) return true;
+        return false;
+    }
     return socialHandler_ && socialHandler_->hasPendingBgInvite();
 }
 
@@ -2281,9 +2845,15 @@ void GameHandler::setSelectedGuildRank(int index) {
 }
 
 void GameHandler::saveGuildRank(const std::string& rankName) {
-    if (!socialHandler_) return;
     if (selectedGuildRank_ < 1) return;
     const auto& p = pendingGuildRank_;
+    // the local realm's CMSG_GUILD_RANK; the panel's gold a day in copper.
+    if(localExploration_){if(auto* realm=localAuctionRealm_?localAuctionRealm_():nullptr){
+        const uint32_t gold=p.goldLimit>=0xFFFFFFFFu/10000u?0xFFFFFFFFu:p.goldLimit*10000u;
+        std::string text=std::to_string(selectedGuildRank_-1)+"\n"+rankName+"\n"+std::to_string(p.rights)+"\n"+std::to_string(gold)+"\n";
+        for(size_t t=0;t<6;++t)text+=(t?" ":"")+std::to_string(p.tabRights[t]&0xFFu)+" "+std::to_string(p.tabSlots[t]);
+        realm->guildCommand(LocalAction::GuildSetRank,text);}return;}
+    if (!socialHandler_) return;
     // Ranks are zero-based on the wire and one-based in the panel.
     socialHandler_->saveGuildRank(static_cast<uint32_t>(selectedGuildRank_ - 1),
                                   p.rights, rankName, p.goldLimit,
@@ -2291,6 +2861,7 @@ void GameHandler::saveGuildRank(const std::string& rankName) {
 }
 
 void GameHandler::setGuildInfoText(const std::string& text) {
+    if(localExploration_){if(auto* realm=localAuctionRealm_?localAuctionRealm_():nullptr)realm->guildCommand(LocalAction::GuildInfoText,text.substr(0,kLocalGuildTextBytes));return;} // 4.999
     if (socialHandler_) socialHandler_->setGuildInfoText(text);
 }
 
@@ -2303,10 +2874,12 @@ uint32_t GameHandler::getPlayerGuildRankRights() const {
 }
 
 void GameHandler::delGuildRank() {
+    if(localExploration_){if(auto* realm=localAuctionRealm_?localAuctionRealm_():nullptr)realm->guildCommand(LocalAction::GuildDelRank);return;} // 4.996
     if (socialHandler_) socialHandler_->delGuildRank();
 }
 
 void GameHandler::setLootMethod(uint8_t method, uint64_t masterGuid, uint8_t threshold) {
+    if(localExploration_){if(auto* realm=localAuctionRealm_?localAuctionRealm_():nullptr)realm->setLootMethod(method,threshold,method==2?masterGuid:0);return;} // 4.862, 4.1492 the master looter
     if (socialHandler_) socialHandler_->setLootMethod(method, masterGuid, threshold);
 }
 
@@ -2315,31 +2888,69 @@ void GameHandler::setPartyAssignment(uint8_t assignment, uint64_t guid, bool app
 }
 
 void GameHandler::setRaidSubgroup(const std::string& playerName, uint8_t group) {
+    if(auto* realm=localAuctionRealm_?localAuctionRealm_():nullptr;realm && realm->ready()) { // 4.866 the UI counts groups from one
+        if(group>=1&&group<=8)realm->partyCommand(LocalPartyAction::ChangeSubGroup,realm->partyPlayerByName(playerName),group-1);return;
+    }
     if (socialHandler_) socialHandler_->setRaidSubgroup(playerName, group);
 }
 
 void GameHandler::swapRaidSubgroup(const std::string& a, const std::string& b) {
+    if(auto* realm=localAuctionRealm_?localAuctionRealm_():nullptr;realm && realm->ready()) { // 4.866
+        realm->partyCommand(LocalPartyAction::SwapSubGroup,realm->partyPlayerByName(a),0,realm->partyPlayerByName(b));return;
+    }
     if (socialHandler_) socialHandler_->swapRaidSubgroup(a, b);
 }
 
 void GameHandler::joinBattlefield(uint64_t battlemasterGuid, uint32_t bgTypeId,
-                                  uint32_t instanceId, bool asGroup) {
+                                  uint32_t instanceId, bool asGroup, uint8_t arenaSize, bool rated) {
+    if (auto* realm = localServiceRealm()) {
+        // Specific-instance admission is implemented with the reserved-world
+        // instance layer, not silently redirected to an unrelated new match.
+        if (instanceId) { LOG_WARNING("[LOCAL_BG] specific-instance join not yet integrated"); return; }
+        const auto service=battlemasterGuid ? battlemasterGuid : getLocalBattlemasterGuid();
+        const auto offered=realm->battlegroundProfilesForNpc(service);
+        const auto& profiles=realm->battlegroundProfiles();
+        const auto profile=std::find_if(profiles.begin(),profiles.end(),[&](const auto& p){return p.id==bgTypeId;});
+        if(!service || std::find(offered.begin(),offered.end(),bgTypeId)==offered.end() || profile==profiles.end() ||
+           (profile->arena ? (arenaSize!=2 && arenaSize!=3 && arenaSize!=5) : (arenaSize || rated))) {
+            LOG_WARNING("[LOCAL_BG] invalid offer/size or unavailable rated authority");return;
+        }
+        localBgRequestedProfile_ = bgTypeId; getBattlemasterInfo(bgTypeId);
+        realm->joinBattleground(service, bgTypeId, asGroup, arenaSize, rated); return;
+    }
+    if(arenaSize || rated) { LOG_WARNING("[BG] arena join transport is not implemented for external realms");return; }
     if (socialHandler_) socialHandler_->joinBattlefield(battlemasterGuid, bgTypeId, instanceId, asGroup);
 }
 
 void GameHandler::leaveBattlefield() {
+    if(auto* realm=localServiceRealm()) {
+        const auto& view=realm->battlegroundView();
+        if(std::any_of(view.slots.begin(),view.slots.end(),[](const auto& q){return q.match&&q.phase>=3;}))
+            realm->leaveInstance(); // Host routes current PvP through checked departure, not dungeon return.
+        return;
+    }
     if (socialHandler_) socialHandler_->leaveBattlefield();
 }
 
 void GameHandler::requestBattlefieldList(uint32_t bgTypeId) {
+    if (localServiceRealm()) { localBgRequestedProfile_ = bgTypeId; getBattlemasterInfo(bgTypeId); getAvailableBgs(); return; }
     if (socialHandler_) socialHandler_->requestBattlefieldList(bgTypeId);
 }
 
 void GameHandler::reportPvpAfk(uint64_t playerGuid) {
+    if (auto* realm = localServiceRealm()) { if (playerGuid) realm->reportPvpAfk(playerGuid); return; } // 4.1028
     if (socialHandler_) socialHandler_->reportPvpAfk(playerGuid);
 }
 
 void GameHandler::acceptBattlefield(uint32_t queueSlot) {
+    if (auto* realm = localServiceRealm()) {
+        getBgQueues();
+        for (const auto& q : realm->battlegroundView().slots) if (q.phase == 2 &&
+            (queueSlot == UINT32_MAX || (queueSlot < 3 && localBgUiTickets_[queueSlot] == q.ticket))) {
+            realm->answerBattleground(q.match, true); return;
+        }
+        return;
+    }
     if (socialHandler_) socialHandler_->acceptBattlefield(queueSlot);
 }
 
@@ -2352,40 +2963,66 @@ void GameHandler::acceptBattlefield(uint32_t queueSlot) {
 // ---------------------------------------------------------------------------
 
 void GameHandler::lfgJoin(const std::vector<uint32_t>& dungeonIds, uint8_t roles) {
+    // the local realm's Dungeon Finder: CMSG_LFG_JOIN as an authority command.
+    if(localExploration_){if(auto* realm=localAuctionRealm_?localAuctionRealm_():nullptr){std::string list;
+        for(const auto id:dungeonIds){if(list.size()>140)break;if(!list.empty())list+=',';list+=std::to_string(id&0x00FFFFFFu);}
+        const bool accepted=realm->lfgAction(LocalAction::LfgJoin,0,roles&0xF,list);
+        LOG_INFO("[LOCAL_LFG] dungeons=",list," roles=",unsigned(roles)," accepted=",accepted," result=",realm->actionStatus());
+        if (!accepted) addUIError(realm->actionStatus());
+    }return;}
     if (socialHandler_) socialHandler_->lfgJoin(dungeonIds, roles);
 }
 
 void GameHandler::lfgLeave() {
+    if(localExploration_){if(auto* realm=localAuctionRealm_?localAuctionRealm_():nullptr)realm->lfgAction(LocalAction::LfgLeave,0,0);return;}
     if (socialHandler_) socialHandler_->lfgLeave();
 }
 
 void GameHandler::requestLfgPlayerLockInfo() {
+    if(localExploration_){if(auto* realm=localAuctionRealm_?localAuctionRealm_():nullptr)realm->lfgAction(LocalAction::LfgLockInfo,0,0);return;}
     if (state != WorldState::IN_WORLD || !socket) return;
     // Payload-free requests. The dungeon finder's ready popup asks for both in
     // its OnShow, so the rewards it is about to draw are the current ones.
-    network::Packet pkt(wireOpcode(Opcode::CMSG_LFD_PLAYER_LOCK_INFO_REQUEST));
+    network::Packet pkt = request::lfdPlayerLockInfoRequest();
     socket->send(pkt);
 }
 
 void GameHandler::requestLfgPartyLockInfo() {
+    // P20 LAN268 CMSG_LFD_PARTY_LOCK_INFO_REQUEST: the realm answers SMSG_LFG_PARTY_INFO.
+    if(localExploration_){if(auto* realm=localAuctionRealm_?localAuctionRealm_():nullptr)realm->lfgAction(LocalAction::LfgPartyLockInfo,0,0);return;}
     if (state != WorldState::IN_WORLD || !socket) return;
-    network::Packet pkt(wireOpcode(Opcode::CMSG_LFD_PARTY_LOCK_INFO_REQUEST));
+    network::Packet pkt = request::lfdPartyLockInfoRequest();
     socket->send(pkt);
 }
 
 void GameHandler::lfgSetRoles(uint8_t roles) {
+    // Role checkboxes are client state even before the player queues.
     if (socialHandler_) socialHandler_->lfgSetRoles(roles);
+    if (localExploration_ && getLfgState()==LfgState::RoleCheck)
+        if (auto* realm=localServiceRealm()) realm->lfgAction(LocalAction::LfgSetRoles,0,roles&0xF);
 }
 
 void GameHandler::lfgAcceptProposal(uint32_t proposalId, bool accept) {
+    if (localExploration_) {
+        if (auto* realm=localServiceRealm()) {
+            if (!realm->lfgAction(LocalAction::LfgProposalResult,proposalId,accept?1u:0u)) {
+                addUIError(realm->actionStatus());
+                LOG_WARNING("[LOCAL_LFG] answer rejected id=",proposalId," reason=",realm->actionStatus());
+                if (addonEventCallback_) addonEventCallback_("LFG_PROPOSAL_UPDATE",{});
+            }
+        }
+        return;
+    }
     if (socialHandler_) socialHandler_->lfgAcceptProposal(proposalId, accept);
 }
 
 void GameHandler::lfgTeleport(bool toLfgDungeon) {
+    if(localExploration_){if(auto* realm=localAuctionRealm_?localAuctionRealm_():nullptr)realm->lfgAction(LocalAction::LfgTeleport,0,toLfgDungeon?0u:1u);return;}
     if (socialHandler_) socialHandler_->lfgTeleport(toLfgDungeon);
 }
 
 void GameHandler::lfgSetBootVote(bool vote) {
+    if(localExploration_){if(auto* realm=localAuctionRealm_?localAuctionRealm_():nullptr)realm->lfgAction(LocalAction::LfgBootVote,0,vote?1u:0u);return;}
     if (socialHandler_) socialHandler_->lfgSetBootVote(vote);
 }
 
@@ -2398,10 +3035,25 @@ void GameHandler::checkAreaTriggers() {
 }
 
 void GameHandler::requestArenaTeamRoster(uint32_t teamId) {
+    if(auto* realm=localServiceRealm();realm&&realm->ready()) {
+        if(!realm->requestArenaTeamRoster(teamId))raiseUiError(realm->actionStatus());
+        return;
+    }
     if (socialHandler_) socialHandler_->requestArenaTeamRoster(teamId);
 }
 
+void GameHandler::closeArenaTeamRoster() {
+    if(auto* realm=localServiceRealm();realm&&realm->ready()) {
+        if(!realm->requestArenaTeamRoster(0))raiseUiError(realm->actionStatus());
+    }
+}
+
 void GameHandler::requestPvpLog() {
+    if(localExploration_) {
+        (void)getBgScoreboard();
+        if(addonEventCallback_)addonEventCallback_("UPDATE_BATTLEFIELD_SCORE",{});
+        return; // Native authority pushes bounded snapshots; no external request.
+    }
     if (socialHandler_) socialHandler_->requestPvpLog();
 }
 
@@ -2415,6 +3067,24 @@ void GameHandler::castSpell(uint32_t spellId, uint64_t targetGuid) {
         if(!targetGuid)targetGuid=getTargetGuid();
         if(spellId==SPELL_ID_ATTACK){realm->attack(targetGuid);return;}
         if(spellId==SPELL_ID_HEARTHSTONE){realm->returnHome();return;}
+        if(spellId==7266){realm->duelAction(LocalAction::DuelRequest,0,targetGuid);return;} // 4.850 Duel: Spell::EffectDuel
+        if(localFishingSpell(spellId)){localFishingRequest_=spellId;return;} // 4.869 TARGET_DEST_CASTER_FISHING: the application finds the water
+        // Disenchant, Prospecting, Milling: TARGET_FLAG_ITEM - the item cursor picks what the realm takes apart.
+        if(spellId==kLocalDisenchantSpell||spellId==kLocalProspectingSpell||spellId==kLocalMillingSpell){
+            if(!isAwaitingItemTarget())beginSpellItemTargeting(spellId,spellId==kLocalDisenchantSpell?"Disenchant":spellId==kLocalProspectingSpell?"Prospecting":"Milling");
+            return;
+        }
+        pushMultiCastSpells(); // 4.366 the totem bar a SPELL_EFFECT_CAST_BUTTON cast reads
+#ifndef WOWEE_PS4
+        // a destination spell waits for the ground point the cursor picks
+        // (SpellIsTargeting); the next left click on the terrain casts it.
+        if(const auto* spell=realm->content().spell(spellId);spell&&
+           (spell->groundAtTarget||spell->areaAtTarget||spell->channelProfile==4||spell->channelProfile==19||spell->groundAura)) {
+            pendingGroundSpell_=spellId;pendingGroundVehicleSlot_=0;pendingGroundPetSpell_=false;
+            fireAddonEvent("CURRENT_SPELL_CAST_CHANGED",{});
+            return;
+        }
+#endif
         if(const auto* spell=realm->content().spell(spellId))realm->castSpell(spellId,localSpellCommandTarget(*spell,*player,targetGuid,realm->players()));
         return;
     }
@@ -2496,6 +3166,11 @@ void GameHandler::requestStabledPetList() {
 }
 
 void GameHandler::stablePet(uint8_t slot) {
+    if (auto* realm = localServiceRealm()) { // 4.1037 the authority picks the first free slot
+        (void)slot;
+        if (stableMasterGuid_) realm->stablePet(stableMasterGuid_);
+        return;
+    }
     if (spellHandler_) spellHandler_->stablePet(slot);
 }
 
@@ -2504,6 +3179,10 @@ void GameHandler::buyStableSlot() {
 }
 
 void GameHandler::abandonPet() {
+    if (auto* realm = localServiceRealm()) { // 4.1037
+        if (hasPet()) realm->abandonPet(getPetGuid());
+        return;
+    }
     if (spellHandler_) spellHandler_->abandonPet();
 }
 
@@ -2513,8 +3192,7 @@ void GameHandler::abandonPet() {
 // there because forgetting one is expensive to undo.
 void GameHandler::unlearnSkill(uint32_t skillId) {
     if (skillId == 0 || getState() != WorldState::IN_WORLD || !getSocket()) return;
-    network::Packet pkt(wireOpcode(Opcode::CMSG_UNLEARN_SKILL));
-    pkt.writeUInt32(skillId);
+    network::Packet pkt = request::unlearnSkill(skillId);
     getSocket()->send(pkt);
     LOG_INFO("Sent CMSG_UNLEARN_SKILL: skill=", skillId);
 }
@@ -2522,13 +3200,20 @@ void GameHandler::unlearnSkill(uint32_t skillId) {
 // An empty message. The server resets everything the player is saved to, or
 // everything the group is if they lead one, and reads no body at all.
 void GameHandler::resetInstances() {
+    if(auto* realm=localAuctionRealm_?localAuctionRealm_():nullptr;realm && realm->ready()) {
+        realm->resetInstances();return; // 2.96 the local realm's Player::ResetInstances
+    }
     if (getState() != WorldState::IN_WORLD || !getSocket()) return;
-    network::Packet pkt(wireOpcode(Opcode::CMSG_RESET_INSTANCES));
+    network::Packet pkt = request::resetInstances();
     getSocket()->send(pkt);
     LOG_INFO("Sent CMSG_RESET_INSTANCES");
 }
 
 void GameHandler::unstablePet(uint32_t petNumber) {
+    if (auto* realm = localServiceRealm()) { // 4.1037
+        if (stableMasterGuid_ && petNumber) realm->unstablePet(stableMasterGuid_, petNumber);
+        return;
+    }
     if (spellHandler_) spellHandler_->unstablePet(petNumber);
 }
 
@@ -2540,6 +3225,7 @@ void GameHandler::setActionBarSlot(int slot, ActionBarSlot::Type type, uint32_t 
     if (slot < 0 || slot >= ACTION_BAR_SLOTS) return;
     actionBar[slot].type = type;
     actionBar[slot].id = id;
+    if (slot >= 132) pushMultiCastSpells(); // 4.366 the totem bar
     // Pre-query item information so action bar displays item name instead of "Item" placeholder
     if (type == ActionBarSlot::ITEM && id != 0) {
         queryItemInfo(id, 0);
@@ -2561,10 +3247,29 @@ void GameHandler::setActionBarSlot(int slot, ActionBarSlot::Type type, uint32_t 
 }
 
 void GameHandler::setGroupAssistant(uint64_t guid, bool apply) {
+    if(auto* realm=localAuctionRealm_?localAuctionRealm_():nullptr;realm && realm->ready()) { // 4.866
+        realm->partyCommand(LocalPartyAction::Assistant,guid,apply?1u:0u);return;
+    }
     if (socialHandler_) socialHandler_->setGroupAssistant(guid, apply);
 }
 
 void GameHandler::requestBattlefieldPositions() {
+    // HandleBattlegroundPlayerPositionsOpcode on the local realm: no player positions, then the flag
+    // carriers (the Alliance flag's, then the Horde flag's) at their x/y.
+    if (auto* realm = localServiceRealm()) {
+        if (!socialHandler_) return;
+        std::vector<BgPlayerPosition> rows;
+        const auto view = realm->battlegroundObjectiveView();
+        for (const auto carrier : view.carriers) {
+            if (!carrier) continue;
+            for (const auto& other : realm->players()) if (other.guid == carrier) {
+                BgPlayerPosition pos; pos.guid = carrier; pos.wowX = other.x; pos.wowY = other.y; pos.group = 1;
+                rows.push_back(pos); break;
+            }
+        }
+        socialHandler_->setBgPlayerPositions(std::move(rows));
+        return;
+    }
     if (socialHandler_) socialHandler_->requestBattlefieldPositions();
 }
 
@@ -2594,6 +3299,48 @@ void GameHandler::learnTalent(uint32_t talentId, uint32_t requestedRank) {
     if (spellHandler_) spellHandler_->learnTalent(talentId, requestedRank);
 }
 
+uint8_t GameHandler::localPetTalentTree() const {
+    if (localExploration_ || localPetTalentTree_ < kLocalPetTalentTrees || !petGuid_) return localPetTalentTree_;
+    if (auto pet = std::dynamic_pointer_cast<Unit>(entityController_->getEntityManager().getEntity(petGuid_))) {
+        if (const auto* family = localCreatureFamily(getCreatureFamily(pet->getEntry())))
+            if (family->talentType < kLocalPetTalentTrees) return static_cast<uint8_t>(family->talentType);
+    }
+    for (uint32_t spell : localPetTalentSpells_)
+        for (uint8_t tree = 0; tree < kLocalPetTalentTrees; ++tree)
+            if (localPetTalentBySpell(spell, tree)) return tree;
+    return localPetTalentTree_;
+}
+
+void GameHandler::applyOnlinePetTalents(uint32_t unspent, const std::vector<std::pair<uint32_t, uint8_t>>& talents) {
+    // Held as the local realm holds it: the rank spell of each learned talent (what Pet::HasSpell answers for), and the
+    // pet's whole allowance - free plus spent, one point a rank - so the readers' "max - spent" is the free count.
+    std::vector<uint32_t> spells;
+    uint32_t spent = 0;
+    for (const auto& [talentId, rank0] : talents) {
+        const auto* row = localPetTalent(talentId);
+        if (!row || rank0 >= row->rankCount) continue;
+        spells.push_back(row->ranks[rank0]);
+        spent += rank0 + 1u;
+    }
+    std::sort(spells.begin(), spells.end());
+    localPetTalentSpells_ = std::move(spells);
+    localPetTalentPointsMax_ = static_cast<uint8_t>(std::min<uint32_t>(unspent + spent, 255));
+    localPetTalentTree_ = kLocalNoPetTalentTree;   // resolved from the pet's family when asked (localPetTalentTree)
+    fireAddonEvent("PET_TALENT_UPDATE", {});        // as the local realm's projection does
+}
+
+void GameHandler::learnPetTalent(uint32_t talentId, uint32_t rank0) {
+    auto* realm = localServiceRealm();
+    if (!realm && petGuid_ && !localExploration_ && isInWorld()) {
+        // HandlePetLearnTalent: uint64 pet + uint32 talent + uint32 requested rank (0-based).
+        network::Packet pkt = request::petLearnTalent(petGuid_, talentId, rank0);
+        socket->send(pkt);
+        return;
+    }
+    if (!realm || !petGuid_) return;
+    if (!realm->learnPetTalent(petGuid_, talentId, rank0)) raiseUiError(realm->actionStatus());
+}
+
 void GameHandler::switchTalentSpec(uint8_t newSpec) {
     if (spellHandler_) spellHandler_->switchTalentSpec(newSpec);
 }
@@ -2608,6 +3355,15 @@ void GameHandler::confirmTalentWipe() {
 
 void GameHandler::sendAlterAppearance(uint32_t hairStyleEntry, uint32_t hairColor,
                                       uint32_t facialHairEntry, uint32_t skinColorEntry) {
+    // the local realm's HandleAlterAppearance; its refusal is the realm's action status.
+    if (auto* realm = localServiceRealm()) {
+        if (realm->alterAppearance(hairStyleEntry, hairColor, facialHairEntry, skinColorEntry)) {
+            addSystemChatMessage("Hairstyle changed.");
+            barberShopOpen_ = false;
+            fireAddonEvent("BARBER_SHOP_CLOSE", {});
+        }
+        return;
+    }
     if (socialHandler_) {
         socialHandler_->sendAlterAppearance(hairStyleEntry, hairColor,
                                             facialHairEntry, skinColorEntry);
@@ -2647,6 +3403,9 @@ void GameHandler::leaveGroup() {
 }
 
 void GameHandler::convertToRaid() {
+    if(auto* realm=localAuctionRealm_?localAuctionRealm_():nullptr;realm && realm->ready()) { // 4.866
+        realm->partyCommand(LocalPartyAction::ConvertToRaid);return;
+    }
     if (socialHandler_) socialHandler_->convertToRaid();
 }
 
@@ -2659,35 +3418,46 @@ void GameHandler::sendSetLootMethod(uint32_t method, uint32_t threshold, uint64_
 // ============================================================
 
 void GameHandler::kickGuildMember(const std::string& playerName) {
+    if(localExploration_){if(auto* realm=localAuctionRealm_?localAuctionRealm_():nullptr)realm->guildCommand(LocalAction::GuildRemove,playerName);return;} // 4.852
     if (socialHandler_) socialHandler_->kickGuildMember(playerName);
 }
 
 void GameHandler::disbandGuild() {
+    if(localExploration_){if(auto* realm=localAuctionRealm_?localAuctionRealm_():nullptr)realm->guildCommand(LocalAction::GuildDisband);return;} // 4.852
     if (socialHandler_) socialHandler_->disbandGuild();
 }
 
 void GameHandler::setGuildLeader(const std::string& name) {
+    if(localExploration_){if(auto* realm=localAuctionRealm_?localAuctionRealm_():nullptr)realm->guildCommand(LocalAction::GuildLeader,name);return;} // 4.852
     if (socialHandler_) socialHandler_->setGuildLeader(name);
 }
 
 void GameHandler::setGuildPublicNote(const std::string& name, const std::string& note) {
+    if(localExploration_){if(auto* realm=localAuctionRealm_?localAuctionRealm_():nullptr)realm->guildCommand(LocalAction::GuildPublicNote,name+"\n"+note);return;} // 4.858
     if (socialHandler_) socialHandler_->setGuildPublicNote(name, note);
 }
 
 void GameHandler::setGuildOfficerNote(const std::string& name, const std::string& note) {
+    if(localExploration_){if(auto* realm=localAuctionRealm_?localAuctionRealm_():nullptr)realm->guildCommand(LocalAction::GuildOfficerNote,name+"\n"+note);return;} // 4.858
     if (socialHandler_) socialHandler_->setGuildOfficerNote(name, note);
 }
 
 void GameHandler::acceptGuildInvite() {
+    if(localExploration_){if(auto* realm=localAuctionRealm_?localAuctionRealm_():nullptr)realm->guildCommand(LocalAction::GuildAccept);return;} // 4.852
     if (socialHandler_) socialHandler_->acceptGuildInvite();
 }
 
 void GameHandler::declineGuildInvite() {
+    if(localExploration_){if(auto* realm=localAuctionRealm_?localAuctionRealm_():nullptr)realm->guildCommand(LocalAction::GuildDecline);return;} // 4.852
     if (socialHandler_) socialHandler_->declineGuildInvite();
 }
 
 void GameHandler::submitGmTicket(const std::string& text) {
     if (chatHandler_) chatHandler_->submitGmTicket(text);
+}
+
+void GameHandler::reportGmLag(uint32_t lagType) {
+    if (chatHandler_) chatHandler_->reportGmLag(lagType);
 }
 
 void GameHandler::updateGmTicket(const std::string& text) {
@@ -2697,6 +3467,11 @@ void GameHandler::updateGmTicket(const std::string& text) {
 void GameHandler::destroyTotem(int slot) {
     // CMSG_TOTEM_DESTROYED carries the slot and nothing else on these
     // expansions; the guid form arrived a expansion later than any of them.
+    // the local realm's own CMSG_TOTEM_DESTROYED: the summon slot 1-4.
+    if (auto* realm = localServiceRealm()) {
+        if (slot >= 0 && slot <= 3) realm->destroyTotem(static_cast<uint8_t>(slot + 1));
+        return;
+    }
     if (slot < 0 || slot > 3 || !isInWorld() || !getSocket()) return;
     network::Packet pkt(wireOpcode(Opcode::CMSG_TOTEM_DESTROYED));
     pkt.writeUInt8(static_cast<uint8_t>(slot));
@@ -2740,10 +3515,12 @@ uint32_t GameHandler::getEntityGuildId(uint64_t guid) const {
 }
 
 void GameHandler::createGuild(const std::string& guildName) {
+    if(localExploration_){if(auto* realm=localAuctionRealm_?localAuctionRealm_():nullptr)realm->guildCommand(LocalAction::GuildCreate,guildName);return;} // 4.852
     if (socialHandler_) socialHandler_->createGuild(guildName);
 }
 
 void GameHandler::addGuildRank(const std::string& rankName) {
+    if(localExploration_){if(auto* realm=localAuctionRealm_?localAuctionRealm_():nullptr)realm->guildCommand(LocalAction::GuildAddRank,rankName);return;} // 4.996
     if (socialHandler_) socialHandler_->addGuildRank(rankName);
 }
 
@@ -2751,24 +3528,120 @@ void GameHandler::deleteGuildRank() {
     if (socialHandler_) socialHandler_->deleteGuildRank();
 }
 
+// GOSSIP_OPTION_TABARDDESIGNER: SendTabardVendorActivate - the client's OPEN_TABARD_FRAME, the design starting from
+// the guild's emblem (TabardModel::InitializeTabardColors).
+void GameHandler::openTabardDesigner(uint64_t npcGuid) {
+    tabardDesigner_ = npcGuid;
+    std::array<uint8_t,5> emblem{};
+    tabardDesign_ = localGuildEmblem(emblem) ? emblem : std::array<uint8_t,5>{};
+    fireAddonEvent("OPEN_TABARD_FRAME", {});
+}
+bool GameHandler::localGuildEmblem(std::array<uint8_t,5>& emblem) const {
+    const auto* realm = localServiceRealm();
+    if (!realm || !realm->guildView().id) return false;
+    emblem = realm->guildView().emblem;
+    return true;
+}
+bool GameHandler::guildEmblemOf(uint64_t guid, std::array<uint8_t,5>& emblem) const {
+    const auto* realm = localServiceRealm();
+    if (!realm || !realm->guildView().id) return false;
+    const auto& members = realm->guildView().members;
+    if (std::none_of(members.begin(), members.end(), [&](const auto& m) { return m.guid == guid; })) return false;
+    emblem = realm->guildView().emblem;
+    return true;
+}
+bool GameHandler::saveTabardDesign() {
+    auto* realm = localServiceRealm();
+    if (!realm && tabardDesigner_ && getState() == WorldState::IN_WORLD && getSocket()) {
+        // an external realm: MSG_SAVE_GUILD_EMBLEM, AzerothCore GuildPackets.cpp SaveGuildEmblem::Read -
+        // Vendor guid, EStyle, EColor, BStyle, BColor, Bg - the order tabardDesign_ keeps. The answer is
+        // PlayerSaveGuildEmblem's int32 Error, read by the MSG_SAVE_GUILD_EMBLEM handler.
+        const uint32_t wire = wireOpcode(Opcode::MSG_SAVE_GUILD_EMBLEM);
+        if (wire == 0xFFFF) return false;
+        getSocket()->send(wotlk_misc::buildSaveGuildEmblem(static_cast<uint16_t>(wire), tabardDesigner_,
+            tabardDesign_[0], tabardDesign_[1], tabardDesign_[2], tabardDesign_[3], tabardDesign_[4]));
+        tabardSavePending_ = true;                   // 4.1940 until MSG_SAVE_GUILD_EMBLEM answers
+        fireAddonEvent("TABARD_SAVE_PENDING", {});
+        return true;
+    }
+    if (!realm || !tabardDesigner_) return false;
+    const bool ok = realm->saveGuildEmblem(tabardDesigner_, tabardDesign_);
+    if (!ok) raiseUiError(realm->actionStatus());
+    return ok;
+}
+
+bool GameHandler::canSaveTabardNow() const {
+    if (!tabardDesigner_ || tabardSavePending_) return false;
+    if (const auto* realm = localServiceRealm()) {
+        const auto* self = realm->localPlayer();
+        return self && realm->guildView().id && realm->guildView().rank == 0 && self->money >= kLocalGuildEmblemPrice;
+    }
+    return isInGuild() && getPlayerGuildRankIndex() == 0 && getMoneyCopper() >= kLocalGuildEmblemPrice;
+}
+
 void GameHandler::requestPetitionShowlist(uint64_t npcGuid) {
+    // WorldSession::SendPetitionShowList at a petitioner of the local realm: a tabard designer lists the guild
+    // charter, every other petitioner the three arena charters (index, item, display 16161, cost, signatures).
+    if (auto* realm = localServiceRealm()) {
+        if (!socialHandler_) return;
+        bool tabard = false, petitioner = false;
+        for (const auto& n : realm->npcs()) if (n.guid == npcGuid) { tabard = n.tabardDesigner; petitioner = n.petitioner; }
+        if (!petitioner) return;
+        PetitionShowlistData data; data.npcGuid = npcGuid;
+        const auto add = [&](uint32_t index, uint8_t type) {
+            PetitionShowlistData::Charter c; c.index = index; c.itemId = localCharterItem(type); c.displayId = 16161;
+            c.cost = localCharterCost(type); c.unknown = type == kLocalGuildCharterType ? 0 : type; c.requiredSigs = localPetitionRequiredSigns(type);
+            data.charters.push_back(c);
+        };
+        if (tabard) add(1, kLocalGuildCharterType); else { add(1, 2); add(2, 3); add(3, 5); }
+        const auto& first = data.charters.front();
+        data.itemId = first.itemId; data.displayId = first.displayId; data.cost = first.cost; data.charterType = first.unknown; data.requiredSigs = first.requiredSigs;
+        socialHandler_->applyPetitionShowlist(data);
+        return;
+    }
     if (socialHandler_) socialHandler_->requestPetitionShowlist(npcGuid);
 }
 
 void GameHandler::buyPetition(uint64_t npcGuid, const std::string& guildName,
                               uint32_t clientIndex) {
+    if (auto* realm = localServiceRealm()) { // 4.962
+        if (!realm->petitionCommand(LocalAction::PetitionBuy, npcGuid, clientIndex, guildName)) raiseUiError(realm->actionStatus());
+        return;
+    }
     if (socialHandler_) socialHandler_->buyPetition(npcGuid, guildName, clientIndex);
 }
 
+// the charter a signer was shown closes once signed (AzerothCore's "close at signer side", PetitionsHandler.cpp:532)
+// or declined - the local realm already cleared it - and the
+// stock PetitionFrame hides on PETITION_CLOSED (PetitionFrame.xml:380); its own close button only calls ClosePetition.
+void GameHandler::closeShownPetition() {
+    if (socialHandler_) socialHandler_->clearPetitionSignaturesUI();
+    fireAddonEvent("PETITION_CLOSED", {});
+}
+
 void GameHandler::signPetition(uint64_t petitionGuid) {
-    if (socialHandler_) socialHandler_->signPetition(petitionGuid);
+    if (auto* realm = localServiceRealm()) { realm->petitionCommand(LocalAction::PetitionSign, 0, uint32_t(petitionGuid)); closeShownPetition(); return; } // 4.962
+    if (socialHandler_) socialHandler_->signPetition(petitionGuid);   // closed on its SMSG_PETITION_SIGN_RESULTS
+}
+
+void GameHandler::declinePetition(uint64_t petitionGuid) {
+    if (auto* realm = localServiceRealm()) { realm->petitionCommand(LocalAction::PetitionDecline, 0, uint32_t(petitionGuid)); closeShownPetition(); return; } // 4.962
+    // an external realm hears the refusal: MSG_PETITION_DECLINE with the petition guid
+    // (AzerothCore PetitionsHandler.cpp HandlePetitionDeclineOpcode: `recvData >> petitionguid`).
+    if (petitionGuid != 0 && getState() == WorldState::IN_WORLD && getSocket()) {
+        const uint32_t wire = wireOpcode(Opcode::MSG_PETITION_DECLINE);
+        if (wire != 0xFFFF) getSocket()->send(wotlk_misc::buildGuid(static_cast<uint16_t>(wire), petitionGuid));
+    }
+    closeShownPetition();
 }
 
 void GameHandler::turnInPetition(uint64_t petitionGuid) {
+    if (auto* realm = localServiceRealm()) { realm->petitionCommand(LocalAction::PetitionTurnIn, 0, uint32_t(petitionGuid)); return; } // 4.962
     if (socialHandler_) socialHandler_->turnInPetition(petitionGuid);
 }
 
 void GameHandler::offerPetition(uint64_t petitionGuid, uint64_t targetGuid) {
+    if (auto* realm = localServiceRealm()) { realm->petitionCommand(LocalAction::PetitionOffer, targetGuid, uint32_t(petitionGuid)); return; } // 4.962
     if (socialHandler_) socialHandler_->offerPetition(petitionGuid, targetGuid);
 }
 
@@ -2890,23 +3763,25 @@ void GameHandler::lootMasterGive(uint8_t lootSlot, uint64_t targetGuid) {
     if (inventoryHandler_) inventoryHandler_->lootMasterGive(lootSlot, targetGuid);
 }
 
+bool GameHandler::interactWithAreaSpiritHealer(uint64_t guid) {
+    if(!isInWorld()||(!isPlayerDead()&&!isPlayerGhost()))return false;
+    const auto entity=getEntityManager().getEntity(guid);
+    const auto* unit=dynamic_cast<Unit*>(entity.get());
+    if(!unit||!(unit->getNpcFlags()&(NPC_FLAG_SPIRIT_GUIDE|NPC_FLAG_SPIRIT_HEALER)))return false;
+    if(localServiceRealm()&&!(unit->getNpcFlags()&NPC_FLAG_SPIRIT_GUIDE))return false;
+    queryAreaSpiritHealer(guid);
+    return localServiceRealm()!=nullptr; // External path retains existing gossip continuation.
+}
 void GameHandler::interactWithNpc(uint64_t guid) {
     if (!isInWorld()) return;
+    if (localServiceRealm() && openLocalBattlemaster(guid)) return;
     // A dead player at an area spirit healer is a different conversation. The
     // battleground ones do not answer a gossip hello at all - they answer
     // CMSG_AREA_SPIRIT_HEALER_QUERY with the seconds to the next mass
     // resurrection, and the client has to ask. Nothing here ever asked, so the
     // reply never came, the countdown never appeared, and the queue that
     // actually resurrects anyone was never joined.
-    if (isPlayerDead() || isPlayerGhost()) {
-        auto entity = getEntityManager().getEntity(guid);
-        if (auto* unit = dynamic_cast<Unit*>(entity.get())) {
-            constexpr uint32_t kSpiritFlags = NPC_FLAG_SPIRIT_GUIDE | NPC_FLAG_SPIRIT_HEALER;
-            if (unit->getNpcFlags() & kSpiritFlags) {
-                queryAreaSpiritHealer(guid);
-            }
-        }
-    }
+    if(interactWithAreaSpiritHealer(guid))return;
     // Only to a unit the server says has something to say. UNIT_NPC_FLAGS is
     // zero for a creature that is not a questgiver, vendor, trainer, healer or
     // any of the rest, and a hello sent to one of those is answered with the
@@ -2927,11 +3802,85 @@ void GameHandler::interactWithNpc(uint64_t guid) {
         }
     }
 
+    if (auto* realm = localServiceRealm()) {
+        // a ghost at a spirit healer: SMSG_SPIRIT_HEALER_CONFIRM's prompt (CONFIRM_XP_LOSS), as the reference's
+        // GOSSIP_OPTION_SPIRITHEALER sends it; AcceptXPLoss answers with activateSpiritHealer.
+        if (isPlayerGhost()) if (const auto entity = getEntityManager().getEntity(guid))
+            if (const auto* unit = dynamic_cast<Unit*>(entity.get()); unit && (unit->getNpcFlags() & NPC_FLAG_SPIRIT_HEALER)) {
+                resurrectCasterGuid_ = guid; resurrectCasterName_.clear(); resurrectIsSpiritHealer_ = true; resurrectRequestPending_ = true;
+                fireAddonEvent("CONFIRM_XP_LOSS", {});
+                return;
+            }
+        if (realm->interact(guid) && localNpcDialogueCallback_) localNpcDialogueCallback_(guid);
+        return;
+    }
+    if (!socket) return;
+    // a unit with UNIT_NPC_FLAG_SPELLCLICK (0x01000000) is clicked, not greeted: the 3.3.5a client sends
+    // CMSG_SPELLCLICK (uint64; WorldSession::HandleSpellClick -> Unit::HandleSpellClick, npc_spellclick_spells - the
+    // vehicles and quest mounts), and a gossip hello only for a unit that also offers gossip.
+    constexpr uint32_t kNpcFlagSpellClick = 0x01000000u, kNpcFlagGossip = 0x00000001u;
+    // a raid or party member who is a vehicle (a multi-passenger mount, SMSG_PLAYER_VEHICLE_DATA) is entered
+    // with CMSG_PLAYER_VEHICLE_ENTER, as the 3.3.5a client does on a right click (HandleEnterPlayerVehicle checks the
+    // group, the free seat and the interaction distance itself).
+    if (playerVehicleIds_.count(guid) && vehicleId_ == 0) {
+        for (const auto& member : getPartyData().members)
+            if (member.guid == guid) { sendEnterPlayerVehicle(guid); return; }
+    }
+    if (auto entity = getEntityManager().getEntity(guid)) {
+        if (auto* unit = dynamic_cast<Unit*>(entity.get());
+            unit && (unit->getNpcFlags() & kNpcFlagSpellClick) && !(unit->getNpcFlags() & kNpcFlagGossip)) {
+            network::Packet click(wireOpcode(Opcode::CMSG_SPELLCLICK));
+            click.writeUInt64(guid);
+            socket->send(click);
+            return;
+        }
+        // a battlemaster without gossip (UNIT_NPC_FLAG_BATTLEMASTER 0x00100000) is greeted with
+        // CMSG_BATTLEMASTER_HELLO, which the server answers with the battleground list; one with gossip keeps the
+        // gossip hello (its GOSSIP_OPTION_BATTLEFIELD sends the same list).
+        constexpr uint32_t kNpcFlagBattlemaster = 0x00100000u;
+        if (auto* unit = dynamic_cast<Unit*>(entity.get());
+            unit && (unit->getNpcFlags() & kNpcFlagBattlemaster) && !(unit->getNpcFlags() & kNpcFlagGossip)) {
+            sendBattlemasterHello(guid);
+            return;
+        }
+        // a flight master without gossip is asked for its routes directly: CMSG_TAXIQUERYAVAILABLENODES
+        // (AzerothCore TaxiHandler.cpp HandleTaxiQueryAvailableNodes: guid), answered with SMSG_SHOWTAXINODES, or
+        // with SMSG_NEW_TAXI_PATH when this is the first visit. One with gossip keeps the hello (its
+        // GOSSIP_OPTION_TAXIVENDOR sends the same map).
+        if (auto* unit = dynamic_cast<Unit*>(entity.get());
+            unit && (unit->getNpcFlags() & NPC_FLAG_FLIGHT_MASTER) &&
+            !(unit->getNpcFlags() & (kNpcFlagGossip | NPC_FLAG_QUESTGIVER))) {
+            // P20 a node SMSG_TAXINODE_STATUS called unknown (TaxiHandler.cpp SendTaxiStatus: uint8 0 when
+            // !m_taxi.IsTaximaskNodeKnown) is asked with CMSG_ENABLETAXI, which Opcodes.cpp routes to the same
+            // HandleTaxiQueryAvailableNodes (guid): SendLearnNewTaxiNode learns it, else SendTaxiMenu.
+            if (auto st = taxiNpcHasRoutes_.find(guid); st != taxiNpcHasRoutes_.end() && !st->second) {
+                socket->send(request::enableTaxi(guid));
+                return;
+            }
+            socket->send(TaxiQueryAvailableNodesPacket::build(guid));
+            return;
+        }
+        // the same for a trainer (CMSG_TRAINER_LIST, AzerothCore HandleTrainerListOpcode -> SMSG_TRAINER_LIST)
+        // and a tabard designer (MSG_TABARDVENDOR_ACTIVATE, HandleTabardVendorActivateOpcode answers with the
+        // designer's guid) that offer neither gossip nor quests.
+        constexpr uint32_t kNpcFlagTabardDesigner = 0x00040000u;
+        if (auto* unit = dynamic_cast<Unit*>(entity.get());
+            unit && !(unit->getNpcFlags() & (kNpcFlagGossip | NPC_FLAG_QUESTGIVER))) {
+            if (unit->getNpcFlags() & NPC_FLAG_TRAINER) { socket->send(TrainerListPacket::build(guid)); return; }
+            if (unit->getNpcFlags() & kNpcFlagTabardDesigner) { socket->send(TabardVendorActivatePacket::build(guid)); return; }
+        }
+    }
     auto packet = GossipHelloPacket::build(guid);
     socket->send(packet);
 }
 
 void GameHandler::queryAreaSpiritHealer(uint64_t guid) {
+    if(auto* realm=localServiceRealm()) {
+        if(!isInWorld()||!realm->queryBattlegroundSpiritHealer(guid))return;
+        areaSpiritHealerGuid_=0;areaSpiritHealerSeconds_=0;
+        localBgSpiritEventGuid_=0;localBgSpiritEventPosition_=0;
+        updateLocalBattlegroundClientEvents();return;
+    }
     if (!isInWorld() || !socket) return;
     areaSpiritHealerGuid_ = guid;
     network::Packet packet(wireOpcode(Opcode::CMSG_AREA_SPIRIT_HEALER_QUERY));
@@ -2941,6 +3890,10 @@ void GameHandler::queryAreaSpiritHealer(uint64_t guid) {
 }
 
 void GameHandler::queueAreaSpiritHeal() {
+    if(auto* realm=localServiceRealm()) {
+        if(isInWorld()&&areaSpiritHealerGuid_)realm->queueBattlegroundSpiritHeal(areaSpiritHealerGuid_);
+        return;
+    }
     // Joining the queue is what resurrects; the query only asks when the next
     // one is. AzerothCore has no way to be told to leave it again, which is
     // why CancelAreaSpiritHeal answers with nothing.
@@ -2955,6 +3908,11 @@ void GameHandler::interactWithGameObject(uint64_t guid) {
     LOG_DEBUG("[GO-DIAG] interactWithGameObject called: guid=0x", std::hex, guid, std::dec);
     if (guid == 0) { LOG_DEBUG("[GO-DIAG] BLOCKED: guid==0"); return; }
     if (!isInWorld()) { LOG_DEBUG("[GO-DIAG] BLOCKED: not in world"); return; }
+    // a barber chair of the local realm: seated on it, the shop opens (SMSG_ENABLE_BARBER_SHOP).
+    if ((guid & 0xFFFF000000000000ULL) == kLocalBarberChairGuidBase) {
+        if (auto* realm = localServiceRealm(); realm && realm->barberChair(guid)) { barberShopOpen_ = true; fireAddonEvent("BARBER_SHOP_OPEN", {}); }
+        return;
+    }
     // Do not overlap an actual spell cast. Reeling an owned fishing bobber is
     // the deliberate exception: the fishing spell remains channelled while the
     // bobber is in the water, and using the hooked bobber is what ends it.
@@ -3230,8 +4188,7 @@ void GameHandler::performGameObjectInteractionNow(uint64_t guid) {
     if (!isMailbox && !isGuildBank) {
         const auto* table = getActiveOpcodeTable();
         if (table && table->hasOpcode(Opcode::CMSG_GAMEOBJ_REPORT_USE)) {
-            network::Packet reportUse(wireOpcode(Opcode::CMSG_GAMEOBJ_REPORT_USE));
-            reportUse.writeUInt64(guid);
+            network::Packet reportUse = request::gameobjReportUse(guid);
             socket->send(reportUse);
         }
     }
@@ -3302,12 +4259,29 @@ void GameHandler::triggerQuestAcceptResync(uint32_t questId, uint64_t npcGuid, c
     if (questHandler_) questHandler_->triggerQuestAcceptResync(questId, npcGuid, reason);
 }
 
+// a quest offered by a party member (QuestDetailsData's giver is a player guid: high part 0) is answered to
+// the sharer as well: MSG_QUEST_PUSH_RESULT with QUEST_PARTY_MSG_ACCEPT_QUEST (2) or _DECLINE_QUEST (3), which
+// HandleQuestPushResult relays to the sharer's chat. External realm only.
+namespace {
+uint64_t sharedQuestSender(GameHandler& gh) {
+    if (gh.isLocalExploration() || !gh.isQuestDetailsOpen()) return 0;
+    const uint64_t giver = gh.getQuestDetails().npcGuid;
+    return (giver != 0 && (giver >> 48) == 0 && giver != gh.getPlayerGuid()) ? giver : 0;
+}
+}
+
 void GameHandler::acceptQuest() {
+    const uint64_t sharer = sharedQuestSender(*this);
+    const uint32_t questId = sharer ? getQuestDetails().questId : 0;
     if (questHandler_) questHandler_->acceptQuest();
+    if (sharer) sendQuestPushResult(sharer, questId, 2);
 }
 
 void GameHandler::declineQuest(bool announce) {
+    const uint64_t sharer = sharedQuestSender(*this);
+    const uint32_t questId = sharer ? getQuestDetails().questId : 0;
     if (questHandler_) questHandler_->declineQuest(announce);
+    if (sharer) sendQuestPushResult(sharer, questId, 3);
 }
 
 void GameHandler::abandonQuest(uint32_t questId) {
@@ -3416,6 +4390,10 @@ void GameHandler::cancelPendingEquip() {
     if (inventoryHandler_) inventoryHandler_->cancelPendingEquip();
 }
 
+void GameHandler::setPendingEquipSwap(uint8_t srcBag, uint8_t srcSlot, uint8_t dstSlot) {
+    if (inventoryHandler_) inventoryHandler_->setPendingEquipSwap(srcBag, srcSlot, dstSlot);
+}
+
 void GameHandler::autoEquipItemInBag(int bagIndex, int slotIndex, bool confirmed) {
     if (inventoryHandler_) inventoryHandler_->autoEquipItemInBag(bagIndex, slotIndex, confirmed);
 }
@@ -3501,6 +4479,10 @@ uint32_t GameHandler::getPendingItemTargetSourceItemId() const {
     return inventoryHandler_ ? inventoryHandler_->getPendingItemTargetSourceItemId() : 0;
 }
 
+void GameHandler::beginWrapItemTargeting(uint32_t paperId, const std::string& paperName) {
+    if (inventoryHandler_) inventoryHandler_->beginWrapItemTargeting(paperId, paperName);
+}
+
 void GameHandler::cancelItemTargeting() {
     if (inventoryHandler_) inventoryHandler_->cancelItemTargeting();
 }
@@ -3520,6 +4502,19 @@ void GameHandler::replaceEnchant() {
     if (inventoryHandler_) inventoryHandler_->replaceEnchant();
 }
 
+bool GameHandler::castOnTradeTargetItem() {   // 4.1945
+    return inventoryHandler_ && inventoryHandler_->castOnTradeTargetItem();
+}
+void GameHandler::replaceTradeEnchant() {
+    if (inventoryHandler_) inventoryHandler_->replaceTradeEnchant();
+}
+uint32_t GameHandler::getTradeSpellOnPeerItem() const {
+    return inventoryHandler_ ? inventoryHandler_->getTradeSpellOnPeerItem() : 0;
+}
+uint32_t GameHandler::getTradeSpellOnMyItem() const {
+    return inventoryHandler_ ? inventoryHandler_->getTradeSpellOnMyItem() : 0;
+}
+
 void GameHandler::openItemBySlot(int backpackIndex) {
     if (inventoryHandler_) inventoryHandler_->openItemBySlot(backpackIndex);
 }
@@ -3532,12 +4527,32 @@ void GameHandler::readItemBySlot(int backpackIndex) {
     if (inventoryHandler_) inventoryHandler_->readItemBySlot(backpackIndex);
 }
 
+bool GameHandler::readLocalItem(uint32_t itemId) { return inventoryHandler_ && inventoryHandler_->readLocalItem(itemId); } // 4.1027
 void GameHandler::readItemInBag(int bagIndex, int slotIndex) {
     if (inventoryHandler_) inventoryHandler_->readItemInBag(bagIndex, slotIndex);
 }
 
 void GameHandler::useItemById(uint32_t itemId, uint64_t unitTarget) {
-    if(auto* realm=localServiceRealm()){if(itemId==6948)realm->returnHome();else realm->useItem(itemId);return;}
+    if(auto* realm=localServiceRealm()){
+        // 2.89: using a glyph arms it (USE_GLYPH opens the glyph frame); the
+        // socket the player then picks is where it is inscribed.
+        if(const auto* glyph=realm->content().glyphItem(itemId)) {
+            if(!glyph->unsupportedReason.empty()){raiseUiError("Glyph unavailable: "+glyph->unsupportedReason);return;}
+            pendingGlyphItem_=itemId;fireAddonEvent("USE_GLYPH",{std::to_string(glyph->spellId)});return;
+        }
+        // a rogue poison goes on a worn weapon, not at the target: the main
+        // hand, or the off hand once the main hand carries it.
+        // an item enchant: the first worn item it fits.
+        if(realm->itemEnchantsGear(itemId)){const auto slots=realm->itemEnchantSlots(itemId);uint8_t slot=0;while(slot<31&&slots&&!(slots&(1u<<slot)))++slot;
+            if(!realm->useItemOnEquipment(itemId,slots?slot:uint8_t(255)))raiseUiError(realm->actionStatus());return;}
+        // a skeleton key: the first locked bag item it opens.
+        // P13 a wrapping paper (ITEM_FLAG_IS_WRAPPER): the cursor waits for the item it wraps; the click sends the realm's wrap
+        // (CMSG_WRAP_ITEM, WorldSession::HandleWrapItemOpcode) - its Wrapping Paper - Dummy Spell does nothing on its own.
+        if(const auto* paper=realm->content().item(itemId);paper&&(paper->sourceItemFlags&0x200u)){beginWrapItemTargeting(itemId,paper->name);return;}
+        if(realm->itemOpensLocks(itemId)){if(!realm->useItemOnItem(itemId,realm->itemKeyTarget(itemId)))raiseUiError(realm->actionStatus());return;}
+        if(realm->itemTargetsWeapon(itemId)){if(!realm->useItemOnWeapon(itemId,realm->itemPrefersOffHand(itemId)))raiseUiError(realm->actionStatus());return;}
+        if(itemId==6948)realm->returnHome();else realm->useItem(itemId,unitTarget?unitTarget:targetGuid);return;
+    }
     if (inventoryHandler_) inventoryHandler_->useItemById(itemId, unitTarget);
 }
 
@@ -3890,5 +4905,529 @@ const std::string& GameHandler::getSkillLineName(uint32_t skillLineId) const {
 }
 
 
+// the pending destination spell at the ground point the cursor picked.
+void GameHandler::castPendingGroundSpell(float x, float y, float z) {
+    const uint32_t spell = pendingGroundSpell_;
+    const uint8_t vehicleSlot = pendingGroundVehicleSlot_;
+    const bool petSpell = pendingGroundPetSpell_;
+    pendingGroundSpell_ = 0;
+    pendingGroundVehicleSlot_ = 0;
+    pendingGroundPetSpell_ = false;
+    // a pet destination spell on an external realm: CMSG_PET_CAST_SPELL with TARGET_FLAG_DEST_LOCATION
+    // (AzerothCore PetHandler.cpp HandlePetCastSpellOpcode -> SpellCastTargets::Read).
+    if (petSpell && !localServiceRealm()) {
+        if (spell && socket && state == WorldState::IN_WORLD && petGuid_ != 0)
+            socket->send(PetCastSpellPacket::buildAtLocation(petGuid_, spell, x, y, z));
+        return;
+    }
+    auto* realm = localServiceRealm();
+    if (!realm || !spell) return;
+    if (vehicleSlot) realm->useVehicleAbilityAt(uint8_t(vehicleSlot - 1), x, y, z); // 4.1543
+    else realm->castSpellAt(spell, x, y, z);
+}
+void GameHandler::cancelGroundTargeting() { pendingGroundSpell_ = 0; pendingGroundVehicleSlot_ = 0; pendingGroundPetSpell_ = false; }
+void GameHandler::beginPetGroundTargeting(uint32_t spellId) {
+    if (!spellId || localServiceRealm() || petGuid_ == 0) return;
+    pendingGroundSpell_ = spellId;
+    pendingGroundVehicleSlot_ = 0;
+    pendingGroundPetSpell_ = true;
+    fireAddonEvent("CURRENT_SPELL_CAST_CHANGED", {});
+}
+// AzerothCore PetHandler.cpp HandlePetSetAction with count 2 (a 24-byte packet): each position takes the
+// other's packed button (UNIT_ACTION_BUTTON_ACTION | type << 24), the same move the server then applies.
+bool GameHandler::swapPetActionSlots(int slotA, int slotB) {
+    if (slotA == slotB || slotA < 0 || slotB < 0 || slotA >= PET_ACTION_BAR_SLOTS || slotB >= PET_ACTION_BAR_SLOTS)
+        return false;
+    if (localServiceRealm() || !socket || state != WorldState::IN_WORLD || petGuid_ == 0) return false;
+    const uint32_t a = petActionSlots_[slotA], b = petActionSlots_[slotB];
+    socket->send(PetSetActionPacket::buildSwap(petGuid_, uint32_t(slotA), b, uint32_t(slotB), a));
+    petActionSlots_[slotA] = b;
+    petActionSlots_[slotB] = a;
+    fireAddonEvent("PET_BAR_UPDATE", {});
+    return true;
+}
+// the vehicle destination ability's targeting circle (SpellIsTargeting while the vehicle spell waits).
+void GameHandler::beginVehicleGroundTargeting(uint8_t slot, uint32_t spellId) {
+    if (!spellId) return;
+    pendingGroundSpell_ = spellId;
+    pendingGroundPetSpell_ = false;
+    pendingGroundVehicleSlot_ = uint8_t(slot + 1);
+    fireAddonEvent("CURRENT_SPELL_CAST_CHANGED", {});
+}
+
+// the totem bar (action buttons 132-143) the local realm sends with a
+// Call of the Elements cast.
+void GameHandler::pushMultiCastSpells() {
+    auto* realm = localServiceRealm();
+    if (!realm) return;
+    std::array<uint32_t, 12> spells{};
+    for (int k = 0; k < 12 && 132 + k < ACTION_BAR_SLOTS; ++k)
+        if (actionBar[132 + k].type == ActionBarSlot::SPELL) spells[k] = actionBar[132 + k].id;
+    realm->setMultiCastSpells(spells);
+}
+
 } // namespace game
 } // namespace wowee
+
+namespace wowee::game {
+bool GameHandler::placePendingGlyph(uint32_t socket) {
+    auto* realm=localServiceRealm();
+    const uint32_t itemId=pendingGlyphItem_;pendingGlyphItem_=0;
+    if(!realm||!itemId||socket>=MAX_GLYPH_SLOTS)return false;
+    if(!realm->applyGlyph(itemId,static_cast<uint8_t>(socket))){raiseUiError(realm->actionStatus());return false;}
+    return true;
+}
+
+// ---------------------------------------------------------------- 4.1502 external client requests
+// The requests a 3.3.5a client sends that this client never built. Each is the external realm's only (the local realm
+// answers through its own authority or has nothing to answer); layouts follow AzerothCore 4e80596's WorldSession
+// handlers named at each one. The guard is the usual one: in world, connected, not local.
+namespace {
+bool externalRequestReady(const GameHandler& gh, bool local) { return !local && gh.isInWorld(); }
+}
+
+void GameHandler::sendVehicleCycleSeat(bool next) {
+    // AC WorldSession::HandleChangeSeatsOnControlledVehicle: CMSG_REQUEST_VEHICLE_NEXT_SEAT / _PREV_SEAT carry no payload
+    // (Player::ChangeSeat(-1, next)).
+    if (!externalRequestReady(*this, localExploration_) || vehicleId_ == 0) return;
+    // from a controlled vehicle the 3.3.5a client sends CMSG_CHANGE_SEATS_ON_CONTROLLED_VEHICLE: PackedGuid
+    // vehicle + its movement info + PackedGuid accessory (0: the same vehicle) + int8 seat (> 0 next, else previous);
+    // HandleChangeSeatsOnControlledVehicle calls ChangeSeat(-1, seat > 0). Deviation: the vehicle's movement info is
+    // the player's own movement state.
+    if (const uint64_t mover = movementHandler_ ? movementHandler_->activeMoverGuid() : 0;
+        mover != 0 && wireOpcode(Opcode::CMSG_CHANGE_SEATS_ON_CONTROLLED_VEHICLE) != 0xFFFF) {
+        movementHandler_->sendMovementFor(Opcode::CMSG_CHANGE_SEATS_ON_CONTROLLED_VEHICLE, mover,
+            [next](network::Packet& p) { writeChangeSeatsTrailer(p, 0, static_cast<int8_t>(next ? 1 : -1)); });
+        return;
+    }
+    network::Packet pkt(wireOpcode(next ? Opcode::CMSG_REQUEST_VEHICLE_NEXT_SEAT : Opcode::CMSG_REQUEST_VEHICLE_PREV_SEAT));
+    socket->send(pkt);
+}
+
+void GameHandler::sendVehicleSwitchSeat(int8_t seat) {
+    // CMSG_REQUEST_VEHICLE_SWITCH_SEAT: PackedGuid vehicle + int8 seat. The vehicle is the base the player rides,
+    // which the server names as the player's transport (MOVEMENTFLAG_ONTRANSPORT with the vehicle's guid).
+    if (!externalRequestReady(*this, localExploration_) || vehicleId_ == 0) return;
+    const uint64_t vehicle = movementInfo.transportGuid;
+    // from a controlled vehicle: CMSG_CHANGE_SEATS_ON_CONTROLLED_VEHICLE with the vehicle as the accessory,
+    // which the handler seats through HandleSpellClick(player, seat) when that seat is empty.
+    if (const uint64_t mover = movementHandler_ ? movementHandler_->activeMoverGuid() : 0;
+        mover != 0 && wireOpcode(Opcode::CMSG_CHANGE_SEATS_ON_CONTROLLED_VEHICLE) != 0xFFFF) {
+        movementHandler_->sendMovementFor(Opcode::CMSG_CHANGE_SEATS_ON_CONTROLLED_VEHICLE, mover,
+            [mover, seat](network::Packet& p) { writeChangeSeatsTrailer(p, mover, seat); });
+        return;
+    }
+    if (vehicle == 0) return;
+    auto pkt = buildRequestVehicleSwitchSeat(vehicle, seat);  // 4.1890 AC HandleChangeSeatsOnControlledVehicle
+    socket->send(pkt);
+}
+
+void GameHandler::sendEjectPassenger(uint64_t passengerGuid) {
+    // HandleEjectPassenger: uint64 passenger (the player's own vehicle kit).
+    if (!externalRequestReady(*this, localExploration_) || passengerGuid == 0) return;
+    auto pkt = buildControllerEjectPassenger(passengerGuid);  // 4.1890 AC WorldSession::HandleEjectPassenger
+    socket->send(pkt);
+}
+
+void GameHandler::sendEnterPlayerVehicle(uint64_t playerGuid) {
+    // HandleEnterPlayerVehicle: uint64 of a raid member who is a vehicle, within interaction distance.
+    if (!externalRequestReady(*this, localExploration_) || playerGuid == 0) return;
+    network::Packet pkt(wireOpcode(Opcode::CMSG_PLAYER_VEHICLE_ENTER));
+    pkt.writeUInt64(playerGuid);
+    socket->send(pkt);
+}
+
+void GameHandler::sendPetStopAttack() {
+    // HandlePetStopAttack (WorldPackets::Pet::PetStopAttack): uint64 pet.
+    if (!externalRequestReady(*this, localExploration_) || petGuid_ == 0) return;
+    network::Packet pkt = request::petStopAttack(petGuid_);
+    socket->send(pkt);
+}
+
+void GameHandler::sendPetCancelAura(uint32_t spellId) {
+    // HandlePetCancelAuraOpcode: uint64 pet + uint32 spell.
+    if (!externalRequestReady(*this, localExploration_) || petGuid_ == 0 || spellId == 0) return;
+    network::Packet pkt(wireOpcode(Opcode::CMSG_PET_CANCEL_AURA));
+    pkt.writeUInt64(petGuid_);
+    pkt.writeUInt32(spellId);
+    socket->send(pkt);
+}
+
+bool GameHandler::sendLearnPreviewTalents(const std::vector<std::pair<uint32_t,uint32_t>>& talentRanks) {
+    if (!externalRequestReady(*this, localExploration_) || talentRanks.empty()) return false;
+    network::Packet pkt = request::learnPreviewTalents(talentRanks);
+    socket->send(pkt);
+    return true;
+}
+
+void GameHandler::requestMirrorImageData(uint64_t imageGuid) {
+    if (imageGuid == 0 || !externalRequestReady(*this, localExploration_)) return;
+    if (!mirrorImageRequested_.insert(imageGuid).second) return;
+    network::Packet pkt = request::getMirrorImageData(imageGuid);
+    socket->send(pkt);
+}
+
+void GameHandler::sendLearnPreviewPetTalents(const std::vector<std::pair<uint32_t,uint32_t>>& talentRanks) {
+    // HandleLearnPreviewTalentsPet: uint64 pet + uint32 count + (uint32 talent, uint32 rank0) per row.
+    if (!externalRequestReady(*this, localExploration_) || petGuid_ == 0 || talentRanks.empty()) return;
+    network::Packet pkt = request::learnPreviewTalentsPet(petGuid_, talentRanks);
+    socket->send(pkt);
+}
+
+void GameHandler::toggleSheath() {
+    // ToggleSheath: SHEATH_STATE_UNARMED (0) <-> SHEATH_STATE_MELEE (1); HandleSetSheathedOpcode (uint32 state).
+    // Deviation: the client does not read UNIT_FIELD_BYTES_2's sheath byte back, so the toggle follows the state it
+    // last asked for (unarmed at login); a sheath change the server makes on its own (an attack) is not seen.
+    if (!externalRequestReady(*this, localExploration_)) return;
+    sheathState_ = sheathState_ == 0 ? 1u : 0u;
+    network::Packet pkt = request::setSheathed(sheathState_);
+    socket->send(pkt);
+}
+
+void GameHandler::sendTutorialFlag(uint32_t flag) {
+    // HandleTutorialFlag: uint32 flag index (Player::SetTutorialInt over the eight words).
+    if (!externalRequestReady(*this, localExploration_) || flag >= 256) return;
+    if (hasServerTutorialFlags_) serverTutorialFlags_[flag / 32] |= 1u << (flag % 32); // 4.1508 the server's own update
+    network::Packet pkt = request::tutorialFlag(flag);
+    socket->send(pkt);
+}
+
+void GameHandler::sendChannelNameRequest(Opcode op, const std::string& channelName) {
+    // HandleChannelModerateOpcode / Announcements / Owner / DisplayListQuery / GetChannelMemberCount /
+    // Set/ClearChannelWatch / ChannelDeclineInvite: the channel name string alone.
+    // the local realm's channels answer Channel::Announce and SendWhoOwner through its chat queue.
+    if (localExploration_ && !channelName.empty() &&
+        (op == Opcode::CMSG_CHANNEL_ANNOUNCEMENTS || op == Opcode::CMSG_CHANNEL_OWNER)) {
+        const bool announce = op == Opcode::CMSG_CHANNEL_ANNOUNCEMENTS;
+        sendChatMessage(ChatType(uint8_t(announce ? LocalChatChannel::ChannelAnnounce : LocalChatChannel::ChannelOwnerQuery)),
+                        announce ? "announce" : "owner", channelName);
+        return;
+    }
+    if (!externalRequestReady(*this, localExploration_)) return;
+    if (op == Opcode::CMSG_DECLINE_CHANNEL_INVITE) {   // 4.1894 AC reads no body for the decline
+        network::Packet pkt = request::declineChannelInvite();
+        socket->send(pkt);
+        return;
+    }
+    if (channelName.empty()) return;
+    network::Packet pkt = request::channelNameRequest(op, channelName);
+    socket->send(pkt);
+}
+
+void GameHandler::sendActionBarToggles(uint8_t mask) {
+    // HandleSetActionBarToggles: uint8 (PLAYER_FIELD_BYTES byte 2; the server keeps it for the next login).
+    if (!externalRequestReady(*this, localExploration_)) return;
+    network::Packet pkt = request::setActionBarToggles(mask);
+    socket->send(pkt);
+}
+
+void GameHandler::sendLfgComment(const std::string& comment) {
+    // HandleLfgSetCommentOpcode: the comment string (LFGMgr::SetComment).
+    if (!externalRequestReady(*this, localExploration_)) return;
+    network::Packet pkt = request::setLfgComment(comment);
+    socket->send(pkt);
+}
+
+void GameHandler::sendGrantLevel(uint64_t targetGuid) {
+    // HandleGrantLevel (Recruit-A-Friend): PackedGuid of the recruit.
+    if (!externalRequestReady(*this, localExploration_) || targetGuid == 0) return;
+    network::Packet pkt = request::grantLevel(targetGuid);
+    socket->send(pkt);
+}
+
+void GameHandler::acceptLevelGrant() {
+    // HandleAcceptGrantLevel: PackedGuid of the mentor that proposed it (SMSG_PROPOSE_LEVEL_GRANT).
+    const uint64_t mentor = levelGrantMentorGuid_;
+    levelGrantMentorGuid_ = 0;
+    if (!externalRequestReady(*this, localExploration_) || mentor == 0) return;
+    network::Packet pkt = request::acceptLevelGrant(mentor);
+    socket->send(pkt);
+}
+
+void GameHandler::sendUninviteGuid(uint64_t memberGuid, const std::string& reason) {
+    // HandleGroupUninviteGuidOpcode: uint64 member + reason string.
+    if (!externalRequestReady(*this, localExploration_) || memberGuid == 0) return;
+    network::Packet pkt = request::groupUninviteGuid(memberGuid, reason);
+    socket->send(pkt);
+}
+
+void GameHandler::sendQuestLogSwap(uint8_t slot1, uint8_t slot2) {
+    // HandleQuestLogSwapQuest: uint8 slot1 + uint8 slot2 (both below MAX_QUEST_LOG_SIZE).
+    if (!externalRequestReady(*this, localExploration_) || slot1 == slot2 || slot1 >= 25 || slot2 >= 25) return;
+    network::Packet pkt = request::questLogSwapQuest(slot1, slot2);
+    socket->send(pkt);
+}
+
+void GameHandler::sendQuestPushResult(uint64_t senderGuid, uint32_t questId, uint8_t message) {
+    // HandleQuestPushResult (QuestPushResultClient): uint64 sharer + uint32 quest + uint8 QuestShareMessages.
+    if (!externalRequestReady(*this, localExploration_) || senderGuid == 0) return;
+    network::Packet pkt(wireOpcode(Opcode::MSG_QUEST_PUSH_RESULT));
+    pkt.writeUInt64(senderGuid);
+    pkt.writeUInt32(questId);
+    pkt.writeUInt8(message);
+    socket->send(pkt);
+}
+
+void GameHandler::sendStableSwapPet(uint64_t npcGuid, uint32_t petNumber) {
+    // HandleStableSwapPet: uint64 stable master + uint32 the stabled pet's number.
+    if (!externalRequestReady(*this, localExploration_) || npcGuid == 0 || petNumber == 0) return;
+    network::Packet pkt = request::stableSwapPet(npcGuid, petNumber);
+    socket->send(pkt);
+}
+
+void GameHandler::sendCalendarEventSignup(uint64_t eventId, bool tentative) {
+    // HandleCalendarEventSignup: uint64 event + bool tentative (a guild event's sign-up, CALENDAR_STATUS_SIGNED_UP).
+    if (!externalRequestReady(*this, localExploration_) || eventId == 0) return;
+    // reviewed: AC WorldSession::HandleCalendarEventSignup (uint64 eventId, bool tentative).
+    network::Packet pkt(wireOpcode(Opcode::CMSG_CALENDAR_EVENT_SIGNUP));
+    pkt.writeUInt64(eventId);
+    pkt.writeUInt8(tentative ? 1 : 0);
+    socket->send(pkt);
+}
+
+void GameHandler::sendCalendarRemoveInvite(uint64_t invitee, uint64_t inviteId, uint64_t ownerInviteId, uint64_t eventId) {
+    // HandleCalendarEventRemoveInvite: PackedGuid invitee + uint64 invite + uint64 owner's invite + uint64 event.
+    if (!externalRequestReady(*this, localExploration_) || eventId == 0) return;
+    // reviewed: AC WorldSession::HandleCalendarEventRemoveInvite read order.
+    network::Packet pkt(wireOpcode(Opcode::CMSG_CALENDAR_EVENT_REMOVE_INVITE));
+    pkt.writePackedGuid(invitee);
+    pkt.writeUInt64(inviteId);
+    pkt.writeUInt64(ownerInviteId);
+    pkt.writeUInt64(eventId);
+    socket->send(pkt);
+}
+
+void GameHandler::sendCalendarCopyEvent(uint64_t eventId, uint64_t inviteId, uint32_t packedTime) {
+    // HandleCalendarCopyEvent: uint64 event + uint64 invite + packed time (ByteBuffer::ReadPackedTime).
+    if (!externalRequestReady(*this, localExploration_) || eventId == 0) return;
+    // reviewed: AC WorldSession::HandleCalendarCopyEvent read order.
+    network::Packet pkt(wireOpcode(Opcode::CMSG_CALENDAR_COPY_EVENT));
+    pkt.writeUInt64(eventId);
+    pkt.writeUInt64(inviteId);
+    pkt.writeUInt32(packedTime);
+    socket->send(pkt);
+}
+
+void GameHandler::sendMountSpecialAnim() {
+    // AC WorldSession::HandleMountSpecialAnimOpcode: no payload; the server broadcasts SMSG_MOUNTSPECIAL_ANIM with the player's guid.
+    if (!externalRequestReady(*this, localExploration_)) return;
+    network::Packet pkt(wireOpcode(Opcode::CMSG_MOUNTSPECIAL_ANIM));
+    socket->send(pkt);
+}
+
+void GameHandler::sendRequestPartyMemberStats(uint64_t memberGuid) {
+    // HandleRequestPartyMemberStatsOpcode: uint64 member (answered by SMSG_PARTY_MEMBER_STATS_FULL).
+    if (!externalRequestReady(*this, localExploration_) || memberGuid == 0) return;
+    network::Packet pkt(wireOpcode(Opcode::CMSG_REQUEST_PARTY_MEMBER_STATS));
+    pkt.writeUInt64(memberGuid);
+    socket->send(pkt);
+}
+
+void GameHandler::sendSetAmmo(uint32_t itemId) {
+    // HandleSetAmmoOpcode: uint32 item (0 clears the ammo slot).
+    if (!externalRequestReady(*this, localExploration_)) return;
+    network::Packet pkt(wireOpcode(Opcode::CMSG_SET_AMMO));
+    pkt.writeUInt32(itemId);
+    socket->send(pkt);
+}
+
+void GameHandler::sendAutoStoreBagItem(uint8_t srcBag, uint8_t srcSlot, uint8_t dstBag) {
+    // HandleAutoStoreBagItemOpcode (AutoStoreBagItem): uint8 source bag + uint8 source slot + uint8 destination bag.
+    if (!externalRequestReady(*this, localExploration_)) return;
+    network::Packet pkt(wireOpcode(Opcode::CMSG_AUTOSTORE_BAG_ITEM));
+    pkt.writeUInt8(srcBag);
+    pkt.writeUInt8(srcSlot);
+    pkt.writeUInt8(dstBag);
+    socket->send(pkt);
+}
+
+void GameHandler::sendWrapItem(uint8_t giftBag, uint8_t giftSlot, uint8_t itemBag, uint8_t itemSlot) {
+    // HandleWrapItemOpcode (WrapItem): uint8 gift bag/slot + uint8 item bag/slot.
+    if (!externalRequestReady(*this, localExploration_)) return;
+    network::Packet pkt = request::wrapItem(giftBag, giftSlot, itemBag, itemSlot);
+    socket->send(pkt);
+}
+
+void GameHandler::sendFarSight(bool apply) {
+    // HandleFarSightOpcode: uint8 apply (0 sets the view back to the player).
+    if (!externalRequestReady(*this, localExploration_)) return;
+    network::Packet pkt = request::farSight(apply);
+    socket->send(pkt);
+}
+
+void GameHandler::sendWorldStateUiTimerRequest() {
+    // HandleWorldStateUITimerUpdate: no payload; answered by SMSG_WORLD_STATE_UI_TIMER_UPDATE (the server time).
+    if (!externalRequestReady(*this, localExploration_)) return;
+    network::Packet pkt = request::worldStateUiTimerUpdate();
+    socket->send(pkt);
+}
+
+void GameHandler::sendZoneUpdate(uint32_t zoneId) {
+    // HandleZoneUpdateOpcode: uint32 zone. The server takes the zone from its own map data (GetZoneAndAreaId) and
+    // calls Player::UpdateZone at once instead of on its next zone-update timer; once per change.
+    if (!externalRequestReady(*this, localExploration_) || zoneId == 0 || zoneId == lastSentZoneId_) return;
+    lastSentZoneId_ = zoneId;
+    network::Packet pkt = request::zoneUpdate(zoneId);
+    socket->send(pkt);
+}
+
+// ---------------------------------------------------------------- 4.1508 the remaining external client requests
+
+void GameHandler::sendBattlemasterHello(uint64_t npcGuid) {
+    // HandleBattlemasterHelloOpcode: uint64 battlemaster; answered by SMSG_BATTLEFIELD_LIST (SendBattleGroundList).
+    if (!externalRequestReady(*this, localExploration_) || npcGuid == 0) return;
+    network::Packet pkt(wireOpcode(Opcode::CMSG_BATTLEMASTER_HELLO));
+    pkt.writeUInt64(npcGuid);
+    socket->send(pkt);
+}
+
+void GameHandler::sendBattlemasterJoinArena(uint64_t npcGuid, uint8_t arenaSlot, bool asGroup, bool rated) {
+    // HandleBattlemasterJoinArena: uint64 battlemaster + uint8 slot (0 2v2, 1 3v3, 2 5v5) + uint8 asGroup + uint8 rated
+    // (rated needs asGroup: the handler refuses rated alone).
+    if (!externalRequestReady(*this, localExploration_) || npcGuid == 0 || arenaSlot > 2 || (rated && !asGroup)) return;
+    network::Packet pkt = request::battlemasterJoinArena(npcGuid, arenaSlot, asGroup, rated);
+    socket->send(pkt);
+}
+
+void GameHandler::sendBusyTrade() {
+    // HandleBusyTradeOpcode: no payload; the server cancels the proposed trade with TRADE_STATUS_BUSY for the proposer.
+    if (!externalRequestReady(*this, localExploration_)) return;
+    network::Packet pkt(wireOpcode(Opcode::CMSG_BUSY_TRADE));
+    socket->send(pkt);
+}
+
+void GameHandler::sendIgnoreTrade() {
+    // HandleIgnoreTradeOpcode: no payload; TRADE_STATUS_IGNORE_YOU for the proposer.
+    if (!externalRequestReady(*this, localExploration_)) return;
+    network::Packet pkt(wireOpcode(Opcode::CMSG_IGNORE_TRADE));
+    socket->send(pkt);
+}
+
+void GameHandler::sendChatIgnored(uint64_t senderGuid) {
+    // HandleChatIgnoredOpcode: uint64 the ignored sender + uint8 (unused); the server tells the sender with
+    // CHAT_MSG_IGNORED that the whisper was not read.
+    if (!externalRequestReady(*this, localExploration_) || senderGuid == 0) return;
+    network::Packet pkt = request::chatIgnored(senderGuid, 1);
+    socket->send(pkt);
+}
+
+void GameHandler::sendBuyItemInSlot(uint64_t vendorGuid, uint32_t itemId, uint32_t vendorSlot, uint64_t bagGuid,
+                                    uint8_t bagSlot, uint32_t count) {
+    // HandleBuyItemInSlotOpcode (BuyItemInSlot): uint64 vendor + uint32 item + uint32 vendor slot (1-based) + uint64 bag
+    // (the player's guid for the backpack) + uint8 slot in that bag + uint32 count.
+    if (!externalRequestReady(*this, localExploration_) || vendorGuid == 0 || vendorSlot == 0 || bagGuid == 0) return;
+    network::Packet pkt = request::buyItemInSlot(vendorGuid, itemId, vendorSlot, bagGuid, bagSlot, count);
+    socket->send(pkt);
+}
+
+void GameHandler::sendCalendarComplain(uint64_t eventId, uint64_t complainGuid) {
+    // HandleCalendarComplain (CalendarComplain): uint64 event + uint64 the reported player (logged as a spam report).
+    if (!externalRequestReady(*this, localExploration_) || eventId == 0 || complainGuid == 0) return;
+    // reviewed: AC WorldPackets::Calendar::CalendarComplain::Read (uint64 EventId, ObjectGuid).
+    network::Packet pkt(wireOpcode(Opcode::CMSG_CALENDAR_COMPLAIN));
+    pkt.writeUInt64(eventId);
+    pkt.writeUInt64(complainGuid);
+    socket->send(pkt);
+}
+
+void GameHandler::sendCalendarArenaTeam(uint32_t arenaTeamId) {
+    // HandleCalendarArenaTeam (Calendar::ArenaTeam): uint32 team; ArenaTeam::MassInviteToEvent answers with
+    // SMSG_CALENDAR_ARENA_TEAM (the members for the event being edited).
+    if (!externalRequestReady(*this, localExploration_) || arenaTeamId == 0) return;
+    // reviewed: AC WorldPackets::Calendar::ArenaTeam::Read (uint32 ArenaTeamId).
+    network::Packet pkt(wireOpcode(Opcode::CMSG_CALENDAR_ARENA_TEAM));
+    pkt.writeUInt32(arenaTeamId);
+    socket->send(pkt);
+}
+
+GameHandler::ExternalVehicleAim GameHandler::externalVehicleAim() const {
+    ExternalVehicleAim aim;
+    if (localExploration_ || vehicleId_ == 0 || !movementHandler_ || movementHandler_->activeMoverGuid() == 0) return aim;
+    const auto limits = vehicleAimLimits(services().assetManager, vehicleId_);
+    if (!limits.available) return aim;
+    aim.available = true;
+    aim.pitchMin = limits.pitchMin;
+    aim.pitchMax = limits.pitchMax;
+    aim.pitch = std::clamp(externalVehiclePitch_, limits.pitchMin, limits.pitchMax);
+    return aim;
+}
+
+void GameHandler::requestExternalVehiclePitch(float pitch) {
+    const auto aim = externalVehicleAim();
+    if (!aim.available || !std::isfinite(pitch) || !socket) return;
+    const float next = std::clamp(pitch, aim.pitchMin, aim.pitchMax);
+    if (std::abs(next - externalVehiclePitch_) < 1e-4f) return;
+    externalVehiclePitch_ = next;
+    // Vehicle::InitMovementInfoForBase gives a pitching vehicle MOVEMENTFLAG2_ALWAYS_ALLOW_PITCHING, so its movement
+    // info carries the pitch; the controlled base reports it on MSG_MOVE_SET_PITCH (HandleMovementOpcodes).
+    movementInfo.flags2 |= 0x0020;
+    movementInfo.pitch = next;
+    if (wireOpcode(Opcode::MSG_MOVE_SET_PITCH) != 0xFFFF)
+        movementHandler_->sendMovementFor(Opcode::MSG_MOVE_SET_PITCH, movementHandler_->activeMoverGuid());
+    if (spellHandler_) spellHandler_->onTrajectoryAimChanged();
+}
+
+void GameHandler::setExternalVehicleAimDirection(int direction) {
+    const int next = externalVehicleAim().available ? std::clamp(direction, -1, 1) : 0;
+    if (next == 0 && externalAimDirection_ != 0) {
+        externalAimDirection_ = 0;
+        requestExternalVehiclePitch(externalAimPending_);
+        return;
+    }
+    if (next != 0 && externalAimDirection_ == 0) { externalAimPending_ = externalVehiclePitch_; externalAimSendTimer_ = 0.0f; }
+    externalAimDirection_ = next;
+}
+
+void GameHandler::tickExternalVehicleAim(float deltaTime) {
+    if (externalAimDirection_ == 0) return;
+    const auto aim = externalVehicleAim();
+    if (!aim.available) { externalAimDirection_ = 0; return; }
+    const auto limits = vehicleAimLimits(services().assetManager, vehicleId_);
+    const float speed = limits.pitchSpeed > 0.0f ? limits.pitchSpeed : 1.0f;
+    externalAimPending_ = std::clamp(externalAimPending_ + externalAimDirection_ * speed * deltaTime, aim.pitchMin, aim.pitchMax);
+    externalAimSendTimer_ += deltaTime;
+    if (externalAimSendTimer_ >= 0.25f) { externalAimSendTimer_ = 0.0f; requestExternalVehiclePitch(externalAimPending_); }
+}
+
+std::string GameHandler::itemSetPieceName(uint32_t itemId) {
+    if (itemId == 0) return {};
+    if (const auto* info = getItemInfo(itemId); info && !info->name.empty()) return info->name;
+    if (localExploration_) {
+        cacheLocalAuctionItem(itemId);
+        const auto* info = getItemInfo(itemId);
+        return info ? info->name : std::string();
+    }
+    // The 3.3.5a client names the pieces of a set from item_set_names: AC HandleItemNameQueryOpcode answers
+    // SMSG_ITEM_NAME_QUERY_RESPONSE, whose handler files the name in the item cache this reads.
+    if (socket && isInWorld() && itemNameQueried_.insert(itemId).second) {
+        network::Packet pkt = request::itemNameQuery(itemId, 0);
+        socket->send(pkt);
+    }
+    return {};
+}
+
+void GameHandler::sendTutorialClear() {
+    // HandleTutorialClear: no payload; every tutorial word set to 0xFFFFFFFF (all seen). The 3.3.5a client sends
+    // it when the Help panel's "Show Tutorials" (CVar showTutorials) is turned off.
+    if (!externalRequestReady(*this, localExploration_)) return;
+    if (hasServerTutorialFlags_) serverTutorialFlags_.fill(0xFFFFFFFFu);
+    network::Packet pkt = request::tutorialClear();
+    socket->send(pkt);
+}
+
+void GameHandler::sendTaxiBenchmarkMode(bool on) {
+    // the "/timetest" command: HandleSetTaxiBenchmarkOpcode reads a uint8 and sets or clears
+    // PLAYER_FLAGS_TAXI_BENCHMARK (the taxi flight timer the client reports).
+    if (!externalRequestReady(*this, localExploration_)) return;
+    network::Packet pkt = request::setTaxiBenchmarkMode(on);
+    socket->send(pkt);
+}
+
+void GameHandler::sendTutorialReset() {
+    // HandleTutorialReset: no payload; every tutorial word set back to 0 (shown again).
+    if (!externalRequestReady(*this, localExploration_)) return;
+    if (hasServerTutorialFlags_) serverTutorialFlags_.fill(0);
+    network::Packet pkt = request::tutorialReset();
+    socket->send(pkt);
+}
+}

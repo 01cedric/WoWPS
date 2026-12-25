@@ -183,7 +183,7 @@ void OverlaySystem::renderSelectionCircle(const glm::mat4& view, const glm::mat4
     glm::mat4 mvp = projection * view * model;
     glm::vec4 color4(selCircleColor_, 1.0f);
 
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, selCirclePipeline_);
+    countedCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, selCirclePipeline_);
     VkDeviceSize offset = 0;
     vkCmdBindVertexBuffers(cmd, 0, 1, &selCircleVertBuf_, &offset);
     vkCmdBindIndexBuffer(cmd, selCircleIdxBuf_, 0, VK_INDEX_TYPE_UINT16);
@@ -193,7 +193,7 @@ void OverlaySystem::renderSelectionCircle(const glm::mat4& view, const glm::mat4
     vkCmdPushConstants(cmd, selCirclePipelineLayout_,
         VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
         64, 16, &color4[0]);
-    vkCmdDrawIndexed(cmd, static_cast<uint32_t>(selCircleVertCount_), 1, 0, 0, 0);
+    countedCmdDrawIndexed(cmd, static_cast<uint32_t>(selCircleVertCount_), 1, 0, 0, 0);
 }
 
 void OverlaySystem::initOverlayPipeline() {
@@ -276,10 +276,10 @@ void OverlaySystem::renderWaterline(const glm::vec4& color, const glm::mat4& inv
     if (!overlayPipeline_ || cmd == VK_NULL_HANDLE) return;
     OverlayPush push = makeOverlayPush(color, invViewProj, waterZ, softness, rippleAmp,
                                        time, hasSeam);
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, overlayPipeline_);
+    countedCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, overlayPipeline_);
     vkCmdPushConstants(cmd, overlayPipelineLayout_,
                        VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), &push);
-    vkCmdDraw(cmd, 3, 1, 0, 0);
+    countedCmdDraw(cmd, 3, 1, 0, 0);
 }
 
 void OverlaySystem::initBrightnessPipeline() {
@@ -345,10 +345,10 @@ void OverlaySystem::renderBrightnessScale(float scale, VkCommandBuffer cmd) {
     // by the frame.
     const glm::vec4 tint(scale - 1.0f, scale - 1.0f, scale - 1.0f, 1.0f);
     OverlayPush push = makeOverlayPush(tint, glm::mat4(1.0f), 0.0f, 0.0f, 0.0f, 0.0f, false);
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, brightnessPipeline_);
+    countedCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, brightnessPipeline_);
     vkCmdPushConstants(cmd, overlayPipelineLayout_,
                        VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), &push);
-    vkCmdDraw(cmd, 3, 1, 0, 0);
+    countedCmdDraw(cmd, 3, 1, 0, 0);
 }
 
 } // namespace rendering

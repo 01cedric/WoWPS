@@ -16,6 +16,7 @@ constexpr uint32_t MOMT = 0x4D4F4D54;  // Materials
 constexpr uint32_t MOGN = 0x4D4F474E;  // Group names
 constexpr uint32_t MOGI = 0x4D4F4749;  // Group info
 constexpr uint32_t MOLT = 0x4D4F4C54;  // Lights
+constexpr uint32_t MFOG = 0x4D464F47;  // Fog
 constexpr uint32_t MODN = 0x4D4F444E;  // Doodad names
 constexpr uint32_t MODD = 0x4D4F4444;  // Doodad definitions
 constexpr uint32_t MODS = 0x4D4F4453;  // Doodad sets
@@ -120,7 +121,7 @@ WMOModel WMOLoader::load(const std::vector<uint8_t>& wmoData) {
                 model.ambientColor.r = ((ambColor >> 16) & 0xFF) / 255.0f;
                 model.ambientColor.g = ((ambColor >>  8) & 0xFF) / 255.0f;
                 model.ambientColor.b = ((ambColor >>  0) & 0xFF) / 255.0f;
-                [[maybe_unused]] uint32_t wmoID = read<uint32_t>(wmoData, offset);
+                model.wmoId = read<uint32_t>(wmoData, offset); // 4.1507 WMOAreaTable.WMOID
 
                 model.boundingBoxMin.x = read<float>(wmoData, offset);
                 model.boundingBoxMin.y = read<float>(wmoData, offset);
@@ -268,6 +269,34 @@ WMOModel WMOLoader::load(const std::vector<uint8_t>& wmoData) {
                     model.lights.push_back(light);
                 }
                 core::Logger::getInstance().debug("WMO lights: ", model.lights.size());
+                break;
+            }
+
+            case MFOG: {
+                // Fog volumes, 48 bytes each (wowdev WMO/v17 MFOG): flags, position,
+                // smaller and larger radius, then the normal and the underwater
+                // fog as end distance, start factor and a BGRA colour.
+                const auto bgra = [](uint32_t c) {
+                    return glm::vec4(float((c >> 16) & 0xFF), float((c >> 8) & 0xFF), float(c & 0xFF),
+                                     float((c >> 24) & 0xFF)) / 255.0f;
+                };
+                const uint32_t nFogs = chunkSize / 48;
+                for (uint32_t i = 0; i < nFogs && offset + 48 <= chunkEnd; i++) {
+                    WMOFog fog;
+                    fog.flags = read<uint32_t>(wmoData, offset);
+                    fog.position.x = read<float>(wmoData, offset);
+                    fog.position.y = read<float>(wmoData, offset);
+                    fog.position.z = read<float>(wmoData, offset);
+                    fog.smallRadius = read<float>(wmoData, offset);
+                    fog.largeRadius = read<float>(wmoData, offset);
+                    fog.endDist = read<float>(wmoData, offset);
+                    fog.startFactor = read<float>(wmoData, offset);
+                    fog.color1 = bgra(read<uint32_t>(wmoData, offset));
+                    fog.endDist2 = read<float>(wmoData, offset);
+                    fog.startFactor2 = read<float>(wmoData, offset);
+                    fog.color2 = bgra(read<uint32_t>(wmoData, offset));
+                    model.fogs.push_back(fog);
+                }
                 break;
             }
 
@@ -479,6 +508,8 @@ bool WMOLoader::loadGroup(const std::vector<uint8_t>& groupData,
             group.fogIndices[2] = read<uint8_t>(groupData, mogpOffset);
             group.fogIndices[3] = read<uint8_t>(groupData, mogpOffset);
             group.liquidType = read<uint32_t>(groupData, mogpOffset);
+            // the MOGP groupID after the liquid type: WMOAreaTable.WMOGroupID.
+            group.wmoAreaGroupId = static_cast<int32_t>(read<uint32_t>(groupData, mogpOffset));
             // Skip to end of 68-byte header
             mogpOffset = offset + 68;
 

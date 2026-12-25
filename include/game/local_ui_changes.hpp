@@ -15,6 +15,8 @@ struct LocalUiChanges {
     size_t rewarded=0;
     std::vector<LocalItemStack> bags;
     std::array<LocalItemStack,kLocalBankSlots> bank{};
+    std::array<LocalItemStack,4> containers{}; // 4.1004
+    std::array<LocalItemStack,7> bankBags{};std::array<LocalItemStack,7*36> bankBagItems{};uint8_t bankBagSlots=0; // 4.1006
     std::vector<LocalProfessionSkill> professions;
     std::vector<uint32_t> recipes;
     uint16_t ridingSkill=0;
@@ -34,10 +36,10 @@ struct LocalUiChanges {
         if(power!=p.mana || maxPower!=p.maxMana || resource!=uint8_t(p.resourceType)) out|=Power;
         if(xp!=p.xp || xpMax!=p.xpToLevel || level!=p.level) out|=Experience;
         if(money!=p.money) out|=Money;
-        bool same=bags.size()==p.inventory.size() && equipment==p.equipment;
+        bool same=bags.size()==p.inventory.size() && equipment==p.equipment && containers==p.bags; // 4.1004 the bag slots
         for(size_t i=0;same && i<bags.size();++i) same=bags[i].itemId==p.inventory[i].itemId && bags[i].count==p.inventory[i].count && bags[i].bagSlot==p.inventory[i].bagSlot;
         if(!same) out|=Bags;
-        if(bank!=p.bank) out|=Bank;
+        if(bank!=p.bank || bankBags!=p.bankBags || bankBagItems!=p.bankBagItems || bankBagSlots!=p.bankBagSlots) out|=Bank; // 4.1006
         same=professions.size()==p.professions.size() && recipes==p.knownRecipes && ridingSkill==p.ridingSkill;
         for(size_t i=0;same && i<professions.size();++i) same=professions[i].skillId==p.professions[i].skillId && professions[i].current==p.professions[i].current && professions[i].max==p.professions[i].max && professions[i].progress==p.professions[i].progress;
         if(!same) out|=Professions;
@@ -59,8 +61,8 @@ struct LocalUiChanges {
         corpseValid=p.corpseValid;reclaimable=canReclaim;
         power=p.mana;maxPower=p.maxMana;resource=uint8_t(p.resourceType);
         xp=p.xp;xpMax=p.xpToLevel;level=p.level;money=p.money;
-        if(out&Bags){bags=p.inventory;equipment=p.equipment;}
-        if(out&Bank)bank=p.bank;
+        if(out&Bags){bags=p.inventory;equipment=p.equipment;containers=p.bags;}
+        if(out&Bank){bank=p.bank;bankBags=p.bankBags;bankBagItems=p.bankBagItems;bankBagSlots=p.bankBagSlots;}
         if(out&Professions){professions=p.professions;recipes=p.knownRecipes;ridingSkill=p.ridingSkill;}
         if(out&Travel){taxiNodes=p.knownTaxiNodes;onTaxi=p.flight.active;}
         if(out&Quests){quests=p.quests;rewarded=p.completedQuestIds.size();}

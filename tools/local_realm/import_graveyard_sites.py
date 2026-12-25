@@ -8,14 +8,20 @@ source=Path(__file__).with_name('game_graveyard_source.sql')
 links=list(sql_rows(Path(__file__).with_name('graveyard_zone_source.sql'),'graveyard_zone'))
 rows=list(sql_rows(source,'game_graveyard'));byid={r['id']:r for r in rows}
 assert len(byid)==len(rows)
-ids=sorted({r['id'] for r in links});assert all(i in byid for i in ids)
+# 4.903 the graveyards a battleground script names without a graveyard_zone row (BattlegroundEY's
+# BG_EY_GRAVEYARD_*: the two mains and the four towers), in the Eye of the Storm zone 3820; 4.909
+# BattlegroundAV's AV_GRAVE_FROSTWOLF (690), in the Alterac Valley zone 2597.
+SCRIPT_GRAVEYARDS={690:2597,1103:3820,1104:3820,1105:3820,1106:3820,1107:3820,1108:3820,
+                   1346:4384,1347:4384,1348:4384,1349:4384,1350:4384,  # 4.942 BattlegroundSA's BG_SA_GYEntries
+                   1480:4710,1481:4710,1482:4710,1483:4710,1484:4710,1485:4710,1486:4710}  # 4.949 BG_IC_GraveyardIds
+ids=sorted({r['id'] for r in links}|set(SCRIPT_GRAVEYARDS));assert all(i in byid for i in ids)
 for i in ids:
  r=byid[i];assert 0<i<2**32 and 0<=r['map']<2**32
  assert all(math.isfinite(r[k]) and abs(r[k])<=100000 for k in ('x','y','z'))
 lines=['#pragma once','#include "game/local_gameplay.hpp"','#include "game/local_graveyard_links.hpp"','#include <algorithm>','',
 'namespace wowee::game {',
 '// Generated from pinned AC '+PINNED_COMMIT+' game_graveyard.sql.',
-'// Only IDs referenced by graveyard_zone are retained. No authored/synthetic positions.',
+'// Only IDs referenced by graveyard_zone (and the battleground scripts\' own) are retained. No authored/synthetic positions.',
 'struct LocalGraveyardPosition { uint32_t id, mapId; float x,y,z; };',
 'inline constexpr std::array<LocalGraveyardPosition, '+str(len(ids))+'> kLocalGraveyardPositions{{']
 for i in ids:
@@ -33,6 +39,13 @@ lines+=['}};',
 '        site.raceMask=link.team==469?alliance:link.team==67?horde:0;',
 '        site.x=it->x;site.y=it->y;site.z=it->z;',
 '        // Neither upstream coordinate table supplies facing; retain default orientation zero.',
+'        sites.push_back(site);',
+'    }',
+'    // Battleground script graveyards (BattlegroundEY): neutral, in their battleground zone.',
+'    for (const auto& [id, zone] : std::array<std::pair<uint32_t,uint32_t>, '+str(len(SCRIPT_GRAVEYARDS))+'>{{'+', '.join('{'+str(k)+'u, '+str(v)+'u}' for k,v in sorted(SCRIPT_GRAVEYARDS.items()))+'}}) {',
+'        auto it=std::lower_bound(kLocalGraveyardPositions.begin(),kLocalGraveyardPositions.end(),id,[](const auto& p,uint32_t v){return p.id<v;});',
+'        if(it==kLocalGraveyardPositions.end()||it->id!=id) continue;',
+'        LocalGraveyardSite site; site.id=id;site.mapId=it->mapId;site.zoneId=zone;site.x=it->x;site.y=it->y;site.z=it->z;',
 '        sites.push_back(site);',
 '    }',
 '    return sites;',

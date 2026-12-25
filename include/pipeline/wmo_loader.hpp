@@ -154,6 +154,8 @@ struct WMOGroup {
     uint32_t fogIndices[4];     // Fog references
     uint32_t liquidType;
     uint32_t groupId;
+    // MOGP groupID: the WMOAreaTable.WMOGroupID key (not the group's index).
+    int32_t wmoAreaGroupId = -1;
 
     // Geometry
     platform::CpuGeometryVector<WMOVertex> vertices;
@@ -192,6 +194,7 @@ struct WMOModel {
     uint32_t nDoodadSets;
 
     glm::vec3 ambientColor;     // MOHD ambient color (used for interior group lighting)
+    uint32_t wmoId = 0;         // 4.1507 MOHD wmoID: the WMOAreaTable.WMOID key
     glm::vec3 boundingBoxMin;
     glm::vec3 boundingBoxMax;
 

@@ -11,7 +11,9 @@ namespace wowee::rendering {
 // Counts loop iterations; discarded GPU frames are reported separately.
 struct FrameTimingWindow {
     uint32_t frames = 0, over40ms = 0;
-    // A 40 FPS target permits 25 ms per complete loop iteration.
+    static constexpr double budgetMs = 1000.0 / 60.0;
+    uint32_t overBudget = 0, updateOverBudget = 0, renderOverBudget = 0;
+    // Keep the legacy 25/40 ms counters comparable with earlier builds.
     uint32_t over25ms = 0, updateOver25ms = 0, renderOver25ms = 0;
     double otherAndPacingMs = 0;
     double elapsed = 0, updateMs = 0, renderMs = 0, maxFrameMs = 0;
@@ -27,6 +29,9 @@ struct FrameTimingWindow {
         updateMs += update;
         renderMs += render;
         const double ms = seconds * 1000.0;
+        if (ms > budgetMs) ++overBudget;
+        if (update > budgetMs) ++updateOverBudget;
+        if (render > budgetMs) ++renderOverBudget;
         if (ms > 25.0) ++over25ms;
         if (update > 25.0) ++updateOver25ms;
         if (render > 25.0) ++renderOver25ms;

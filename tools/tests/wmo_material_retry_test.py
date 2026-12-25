@@ -13,8 +13,9 @@ fixture=r'''
 #include "rendering/wmo_material_class.hpp"
 #include "rendering/wmo_shadow_material.hpp"
 #include "rendering/wmo_lighting.hpp"
-#include "rendering/wmo_draw_bounds.hpp"
 #include "rendering/pom_quality.hpp"
+#include "rendering/wmo_draw_bounds.hpp"
+#include "rendering/stream_load_timing.hpp"
 #include <glm/glm.hpp>
 #include <chrono>
 #include <cassert>
@@ -27,9 +28,6 @@ fixture=r'''
 using namespace wowee::rendering;
 namespace platform = wowee::platform;
 #define LOG_WARNING(...) ((void)0)
-enum class StreamLoadStage { Materials };
-static void* activeStreamLoadTiming=nullptr;
-struct StreamLoadStageScope { StreamLoadStageScope(void*, StreamLoadStage) {} };
 static long failAfter=-1;
 void* operator new(size_t n){if(failAfter==0)throw std::bad_alloc();if(failAfter>0)--failAfter;if(auto*p=std::malloc(n?n:1))return p;throw std::bad_alloc();}
 void operator delete(void*p)noexcept{std::free(p);}void operator delete(void*p,size_t)noexcept{std::free(p);}
@@ -45,6 +43,8 @@ static unsigned char mapped[32][80]{};
 struct AllocatedBuffer{VkBuffer buffer=0;VmaAllocation allocation=0;struct{void*pMappedData=nullptr;}info;};
 AllocatedBuffer createBuffer(VmaAllocator,size_t,unsigned,unsigned){if(++gpuAttempts==failGpuAt)throw std::bad_alloc();++buffers;return{buffers,1000+buffers,{mapped[buffers]}};}
 void vkFreeDescriptorSets(uint64_t,uint64_t,unsigned,const VkDescriptorSet*){assert(false);}
+// 4.1504 production code calls the tracked/counted wrappers (vk_utils.hpp, render_frame_counters.hpp)
+#define trackedVkFreeDescriptorSets vkFreeDescriptorSets
 void vkUpdateDescriptorSets(uint64_t,unsigned,const VkWriteDescriptorSet*,unsigned,void*){++writes;}
 struct FakeCtx{VmaAllocator getAllocator()const{return 1;}uint64_t getDevice()const{return 2;}void endUploadBatch(){}};
 struct WMORenderer{
@@ -58,7 +58,9 @@ std::unique_ptr<VkTexture>whiteTexture_=std::make_unique<VkTexture>(),flatNormal
 bool wmoOnlyMap_=false,normalMappingEnabled_=true,pomEnabled_=true;int pomQuality_=2;float normalMapStrength_=1;
 enum class ModelLoadResult{Complete,InProgress,Failed};
 VkDescriptorSet allocateMaterialSet(){if(++gpuAttempts==failGpuAt)throw std::bad_alloc();return ++sets;}
-ModelLoadResult upload(ModelData& modelData){uint32_t id=1;float budgetMs=0;auto loadStepStart=std::chrono::steady_clock::now();const auto finishUploads=[&]{vkCtx_->endUploadBatch();};
+StreamLoadTiming* activeStreamLoadTiming=nullptr; // 4.1500 the material phase's stage timing (no timing in the fixture)
+ModelLoadResult upload(ModelData& modelData){uint32_t id=1;float budgetMs=0;auto loadStepStart=std::chrono::steady_clock::now();
+const auto finishUploads=[&]{vkCtx_->endUploadBatch();}; // 4.1500 the upload's submit lambda the phase now ends with
 '''
 cases=r'''
 return ModelLoadResult::Complete;}

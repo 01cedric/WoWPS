@@ -1,0 +1,584 @@
+{
+ "at_bring_your_orphan_to": {
+  "verdict": "implemented",
+  "evidence": "port:at_bring_your_orphan_to",
+  "note": "admitted creature / area-trigger port (creature_ports.json)"
+ },
+ "boss_apothecary_hummel": {
+  "verdict": "implemented",
+  "evidence": "port:boss_apothecary_hummel",
+  "note": "admitted creature / area-trigger port (creature_ports.json)"
+ },
+ "boss_headless_horseman": {
+  "verdict": "implemented",
+  "evidence": "port:boss_headless_horseman",
+  "note": "admitted creature / area-trigger port (creature_ports.json)"
+ },
+ "boss_headless_horseman_head": {
+  "verdict": "implemented",
+  "evidence": "port:boss_headless_horseman_head",
+  "note": "admitted creature / area-trigger port (creature_ports.json)"
+ },
+ "boss_headless_horseman_pumpkin": {
+  "verdict": "implemented",
+  "evidence": "port:boss_headless_horseman_pumpkin",
+  "note": "admitted creature / area-trigger port (creature_ports.json)"
+ },
+ "go_pumpkin_shrine": {
+  "verdict": "implemented",
+  "evidence": "include/game/local_creature_ports_events.inc::go_pumpkin_shrine::OnGossipSelect",
+  "note": "4.1562"
+ },
+ "npc_ahune_bunny": {
+  "verdict": "implemented",
+  "evidence": "port:npc_ahune_bunny",
+  "note": "admitted creature / area-trigger port (creature_ports.json)"
+ },
+ "npc_alexstraza_the_lifebinder": {
+  "verdict": "implemented",
+  "evidence": "port:npc_alexstraza_the_lifebinder",
+  "note": "admitted creature / area-trigger port (creature_ports.json)"
+ },
+ "npc_brewfest_bark_trigger": {
+  "verdict": "implemented",
+  "evidence": "port:npc_brewfest_bark_trigger",
+  "note": "admitted creature / area-trigger port (creature_ports.json)"
+ },
+ "npc_brewfest_keg_reciver": {
+  "verdict": "implemented",
+  "evidence": "port:npc_brewfest_keg_reciver",
+  "note": "admitted creature / area-trigger port (creature_ports.json)"
+ },
+ "npc_brewfest_keg_thrower": {
+  "verdict": "implemented",
+  "evidence": "port:npc_brewfest_keg_thrower",
+  "note": "admitted creature / area-trigger port (creature_ports.json)"
+ },
+ "npc_costumed_orphan_matron": {
+  "verdict": "implemented",
+  "evidence": "port:npc_costumed_orphan_matron",
+  "note": "admitted creature / area-trigger port (creature_ports.json)"
+ },
+ "npc_cw_area_trigger": {
+  "verdict": "implemented",
+  "evidence": "port:npc_cw_area_trigger",
+  "note": "admitted creature / area-trigger port (creature_ports.json)"
+ },
+ "npc_elder_kekek": {
+  "verdict": "implemented",
+  "evidence": "port:npc_elder_kekek",
+  "note": "admitted creature / area-trigger port (creature_ports.json)"
+ },
+ "npc_grizzlemaw_cw_trigger": {
+  "verdict": "implemented",
+  "evidence": "port:npc_grizzlemaw_cw_trigger",
+  "note": "admitted creature / area-trigger port (creature_ports.json)"
+ },
+ "npc_hallows_end_soh": {
+  "verdict": "implemented",
+  "evidence": "port:npc_hallows_end_soh",
+  "note": "admitted creature / area-trigger port (creature_ports.json)"
+ },
+ "npc_hallows_end_train_fire": {
+  "verdict": "implemented",
+  "evidence": "port:npc_hallows_end_train_fire",
+  "note": "admitted creature / area-trigger port (creature_ports.json)"
+ },
+ "npc_high_oracle_soo_roo": {
+  "verdict": "implemented",
+  "evidence": "port:npc_high_oracle_soo_roo",
+  "note": "admitted creature / area-trigger port (creature_ports.json)"
+ },
+ "npc_innkeeper": {
+  "verdict": "implemented",
+  "evidence": "include/game/local_innkeeper_script.hpp::npc_innkeeper",
+  "note": "4.1796"
+ },
+ "npc_love_in_air_snivel": {
+  "verdict": "implemented",
+  "evidence": "port:npc_love_in_air_snivel",
+  "note": "admitted creature / area-trigger port (creature_ports.json)"
+ },
+ "npc_love_in_air_snivel_real": {
+  "verdict": "implemented",
+  "evidence": "port:npc_love_in_air_snivel_real",
+  "note": "P15 admitted creature port (creature_ports.json): Hot On The Trail's bunnies now summon Snivel Rustrocket's image at the spell's spell_target_position; it speaks its two to four lines every 7 s, then the Snivel Gun (6 s stun) at its summoner and leaves 1 s later; the bunny spell's 10 s root of the character is not kept"
+ },
+ "npc_love_in_air_supply_sentry": {
+  "verdict": "implemented",
+  "evidence": "port:npc_love_in_air_supply_sentry",
+  "note": "admitted creature / area-trigger port (creature_ports.json)"
+ },
+ "npc_midsummer_bonfire": {
+  "verdict": "implemented",
+  "evidence": "include/game/local_go_smart.inc::npc_midsummer_bonfire::SpellHit",
+  "note": "4.1095 / 4.1241; P15 BonfireStateStore per (map, zone, team) (local_holiday.hpp): Stamp Out (45437) stamps the object's team's bonfire out, Toss Fuel (the Burning Blossom at the nearest 16592 trigger within 40 yd) lights the trigger's bonfire again, UpdateBonfireBlessingBuffs at each change; the key's zone is the bonfire's own from the client's map data at its spot (the character's where unknown). Not kept: the art kits, the spell focus objects, Fire Festival Fury"
+ },
+ "npc_midsummer_ribbon_pole_target": {
+  "verdict": "implemented",
+  "evidence": "port:npc_midsummer_ribbon_pole_target",
+  "note": "P15 admitted creature port (creature_ports.json): with the dancers within 30 yd - flame rings every 5 s (one dancer), fireworks every 15 s (two, three, five), ground flowers every 10 s (three), fire spirals from two dancers every 10 s (six), dancing flames every 15 s (seven); the pole object's casts come from the target, the ground flower is summoned directly"
+ },
+ "npc_pilgrims_bounty_chair": {
+  "verdict": "implemented",
+  "evidence": "include/game/local_vehicle_scenes.inc::npc_pilgrims_bounty_chair",
+  "note": "4.1598"
+ },
+ "npc_snowfall_glade_playmate": {
+  "verdict": "implemented",
+  "evidence": "port:npc_snowfall_glade_playmate",
+  "note": "admitted creature / area-trigger port (creature_ports.json)"
+ },
+ "npc_soh_fire_trigger": {
+  "verdict": "implemented",
+  "evidence": "port:npc_soh_fire_trigger",
+  "note": "admitted creature / area-trigger port (creature_ports.json)"
+ },
+ "npc_suns_reach_reclamation": {
+  "verdict": "implemented",
+  "evidence": "include/game/local_suns_reach.inc::npc_suns_reach_reclamation",
+  "note": ""
+ },
+ "npc_the_biggest_tree": {
+  "verdict": "implemented",
+  "evidence": "port:npc_the_biggest_tree",
+  "note": "admitted creature / area-trigger port (creature_ports.json)"
+ },
+ "npc_the_etymidian": {
+  "verdict": "implemented",
+  "evidence": "port:npc_the_etymidian",
+  "note": "admitted creature / area-trigger port (creature_ports.json)"
+ },
+ "npc_winterfin_playmate": {
+  "verdict": "implemented",
+  "evidence": "port:npc_winterfin_playmate",
+  "note": "admitted creature / area-trigger port (creature_ports.json)"
+ },
+ "spell_braziers_hit": {
+  "verdict": "implemented",
+  "evidence": "src/game/local_gameplay.cpp::braziersHit",
+  "note": "4.1434 RUNTIME_SCRIPTS"
+ },
+ "spell_brewfest_apple_trap": {
+  "verdict": "implemented",
+  "evidence": "include/game/local_creature_ports_quests.inc::spell_brewfest_apple_trap",
+  "note": ""
+ },
+ "spell_brewfest_main_ram_buff": {
+  "verdict": "implemented",
+  "evidence": "include/game/local_creature_ports_quests.inc::spell_brewfest_main_ram_buff",
+  "note": ""
+ },
+ "spell_brewfest_ram_fatigue": {
+  "verdict": "implemented",
+  "evidence": "include/game/local_creature_ports_quests.inc::spell_brewfest_ram_fatigue",
+  "note": ""
+ },
+ "spell_brewfest_reveler_transform": {
+  "verdict": "implemented",
+  "evidence": "include/game/local_holiday.hpp::spell_brewfest_reveler_transform",
+  "note": "4.1325"
+ },
+ "spell_brewfest_toss_mug": {
+  "verdict": "questCatalog",
+  "evidence": "tools/local_realm/patch_quest_catalog.py::42436",
+  "note": "4.1754 item record; not kept: the line check"
+ },
+ "spell_catch_the_wild_wolpertinger": {
+  "verdict": "questCatalog",
+  "evidence": "tools/local_realm/patch_quest_catalog.py::41621",
+  "note": "4.1557"
+ },
+ "spell_fire_festival_fortitude": {
+  "verdict": "implemented",
+  "evidence": "src/game/local_gameplay.cpp::spell_fire_festival_fortitude",
+  "note": "4.1266"
+ },
+ "spell_gen_aura_service_uniform": {
+  "verdict": "implemented",
+  "evidence": "include/game/local_holiday.hpp::spell_gen_aura_service_uniform",
+  "note": "4.1334 goblin models by gender"
+ },
+ "spell_hallows_end_base_fire": {
+  "verdict": "implemented",
+  "evidence": "include/game/local_creature_ports_events.inc::spell_hallows_end_base_fire",
+  "note": ""
+ },
+ "spell_hallows_end_candy": {
+  "verdict": "implemented",
+  "evidence": "include/game/local_item_random_casts.hpp::spell_hallows_end_candy",
+  "note": "4.1111 / P15 the Bag of Treats candy (24930): a random one of 24924-24927; 24924's Hallow's End Fright trigger (25023, a taken-melee proc of 25022) is dropped so it imports"
+ },
+ "spell_hallows_end_ghost_costume": {
+  "verdict": "implemented",
+  "evidence": "include/game/local_item_random_casts.hpp::spell_hallows_end_ghost_costume",
+  "note": "4.244 / 4.1796"
+ },
+ "spell_hallows_end_leper_costume": {
+  "verdict": "implemented",
+  "evidence": "include/game/local_item_random_casts.hpp::spell_hallows_end_leper_costume",
+  "note": "4.244 / 4.1796"
+ },
+ "spell_hallows_end_ninja_costume": {
+  "verdict": "implemented",
+  "evidence": "include/game/local_item_random_casts.hpp::spell_hallows_end_ninja_costume",
+  "note": "4.244 / 4.1796"
+ },
+ "spell_hallows_end_pirate_costume": {
+  "verdict": "implemented",
+  "evidence": "include/game/local_item_random_casts.hpp::spell_hallows_end_pirate_costume",
+  "note": "4.244 / 4.1796"
+ },
+ "spell_hallows_end_trick": {
+  "verdict": "implemented",
+  "evidence": "include/game/local_gameplay.hpp::spell_hallows_end_trick",
+  "note": "4.1796"
+ },
+ "spell_hallows_end_trick_or_treat": {
+  "verdict": "implemented",
+  "evidence": "include/game/local_holiday.hpp::spell_hallows_end_trick_or_treat",
+  "note": ""
+ },
+ "spell_midsummer_ribbon_pole": {
+  "verdict": "implemented",
+  "evidence": "include/game/local_creature_ports_quests.inc::ribbonPoleTick",
+  "note": "4.1800 the Ribbon Dance tick; not kept: the random channel visual of OnEffectApply and the 58934 achievement criterion"
+ },
+ "spell_midsummer_ribbon_pole_firework": {
+  "verdict": "implemented",
+  "evidence": "include/game/local_creature_ports_events.inc::spell_midsummer_ribbon_pole_firework",
+  "note": "P15 the ribbon pole's firework bursts at a random point within 8 yd of the pole bunny raised 20 yd: the decoder admits the script (only the destination moves) and the ribbon pole target's port places the raised point (a 2 s trigger there casts the firework)"
+ },
+ "spell_midsummer_ribbon_pole_visual": {
+  "verdict": "implemented",
+  "evidence": "include/game/local_creature_ports_quests.inc::spell_midsummer_ribbon_pole_visual",
+  "note": "P15 a dancer's ribbon channel (one of 29705 / 29726 / 29727 from the pole's use, spell_midsummer_ribbon_pole's OnApply) aims at the pole-top Debug Target within 30 yd that is no temporary summon, shown as the character's channel (UNIT_CHANNEL_SPELL / CHANNEL_OBJECT, the channel animation); it ends with the dance, a cast the character starts or the target's loss; the renderer draws no channel beam yet"
+ },
+ "spell_midsummer_summon_ahune_lieutenant": {
+  "verdict": "implemented",
+  "evidence": "include/game/local_creature_ai.inc::spell_midsummer_summon_ahune_lieutenant",
+  "note": "4.1393"
+ },
+ "spell_pilgrims_bounty_feast_on_generic": {
+  "verdict": "implemented",
+  "evidence": "include/game/local_vehicle_scenes.inc::spell_pilgrims_bounty_feast_on_generic",
+  "note": "4.1598"
+ },
+ "spell_pilgrims_bounty_pass_generic": {
+  "verdict": "implemented",
+  "evidence": "include/game/local_vehicle_scenes.inc::spell_pilgrims_bounty_pass_generic",
+  "note": "4.1598"
+ },
+ "spell_pilgrims_bounty_turkey_tracker": {
+  "verdict": "implemented",
+  "evidence": "include/game/local_npc_smart.inc::spell_pilgrims_bounty_turkey_tracker",
+  "note": "P15 the Turkey Tracker stacks (30 s, 40 max): the 40th casts Turkinator Credit 62021 (CAST_SPELL criteria) and the aura goes - turkeyTrackerHit; the milestone whispers are texts, not kept"
+ },
+ "spell_item_create_heart_candy": {
+  "verdict": "implemented",
+  "evidence": "include/game/local_item_random_casts.hpp::spell_item_create_heart_candy",
+  "note": "4.1808 the Bag of Heart Candies (21813, Love is in the Air) casts one of the eight server-side Create Heart Candy spells (spell_dbc CREATE_ITEM, local_server_spells.hpp) at random on its user"
+ },
+ "spell_item_noblegarden_chocolate": {
+  "verdict": "implemented",
+  "evidence": "include/game/local_spell_import.hpp::spell_item_noblegarden_chocolate",
+  "note": "4.1806 Well Fed (24870) once at 14 s left of the food's 24 s (itemPeriodicTriggerOnce); the item is usable only while Noblegarden runs (the holiday gate of local_item_use_spells.hpp)"
+ },
+ "spell_summon_noblegarden_bunny_controller": {
+  "verdict": "implemented",
+  "evidence": "include/game/local_gameplay.hpp::spell_summon_noblegarden_bunny_controller",
+  "note": "4.1340"
+ },
+ "spell_torch_target_picker": {
+  "verdict": "implemented",
+  "evidence": "tools/local_realm/npc_spell_scripts.py::_torch_target_picker",
+  "note": "4.1434"
+ },
+ "spell_torch_tossing_training": {
+  "verdict": "inert",
+  "evidence": "tools/local_realm/patch_quest_catalog.py::TORCH_TRAINING_SOURCES",
+  "note": "its only hook casts Remove Torches (46074) at the removal: a DUMMY at the unit no script handles"
+ },
+ "spell_winter_veil_mistletoe": {
+  "verdict": "implemented",
+  "evidence": "tools/local_realm/npc_spell_scripts.py::spell_winter_veil_mistletoe",
+  "note": ""
+ },
+ "go_flames": {
+  "verdict": "implemented",
+  "evidence": "include/game/local_creature_ports_quests.inc::flamesTick",
+  "note": "4.1814 on the world events' fires (Hallow's End Bonfires, Pilgrim's Bounty Cooking Fires): every 3 s a player standing in the fire (0.3 yd) - Flames 7897, 10-15 DAMAGE_FIRE at the players within 2 yd; the first character the tick reaches stands for the random pick"
+ },
+ "go_heat": {
+  "verdict": "implemented",
+  "evidence": "include/game/local_creature_ports_quests.inc::heatScript",
+  "note": "4.1825 Midsummer's Bonfire 180444 (the one spawn, event 1): go_flames' AI with Heat 7902 - every 3 s a player standing in it (0.3 yd), 20-25 DAMAGE_FIRE at the players within 3 yd"
+ },
+ "spell_hallows_end_bucket_lands": {
+  "verdict": "implemented",
+  "evidence": "src/game/local_gameplay.cpp::spell_hallows_end_bucket_lands",
+  "note": "4.1825 the Water Bucket (32971): Throw Bucket 42340 -> Bucket Lands 42339 within 3 yd of the point - a character gets a Water Bucket (42349), any other unit Water Splash 42348 at the living fire bunnies 23686 / 23537 within 3 yd (their SpellHit); the unit nearest the point is the one handled, the selected unit's spot stands for the ground point the client cannot pick for an item"
+ },
+ "spell_winter_wondervolt_trap": {
+  "verdict": "implemented",
+  "evidence": "include/game/local_creature_ports_quests.inc::wondervoltTick",
+  "note": "4.1814 the PX-238 Winter Wondervolt TRAP's 26275: a player without a transform within 4 yd turns into a gnome or goblin by team and gender (26157 / 26272 / 26273 / 26274, 30 min), the trap's 4 s cooldown; the trap stands at the catalog's smallest scale (its template's size 0, invisible)"
+ },
+ "go_midsummer_music": {
+  "verdict": "implemented",
+  "evidence": "include/game/local_creature_ports_quests.inc::kLocalMidsummerMusicAlliance",
+  "note": "4.1810 holidayMusicTick: every 5 s PlayDirectMusic 12319 / 12325 by team to the characters in range; the period runs per character and only the nearest doodad plays"
+ },
+ "go_pirate_day_music": {
+  "verdict": "implemented",
+  "evidence": "include/game/local_creature_ports_quests.inc::kLocalPirateDayMusic",
+  "note": "4.1810 holidayMusicTick: every 5 s PlayDirectMusic 12845 to the characters in range"
+ },
+ "go_darkmoon_faire_music": {
+  "verdict": "inert",
+  "evidence": "tools/local_realm/patch_quest_catalog.py::INERT_EVENT_OBJECT_SCRIPTS",
+  "note": "4.1810 it plays only while the three faires' holidays all run at once (its `!A || !B || !C` break), which never happens: the doodad is a decoration"
+ },
+ "go_bells": {
+  "verdict": "implemented",
+  "evidence": "include/game/local_creature_ports_quests.inc::holidayBellTick",
+  "runtimeMapData": true,
+  "note": "4.1863 the hourly bells (event 73): the hour rung every 4 s from 1 s, the sound by bell and zone / area from the client's map data at runtime (local_map_area.hpp) - unknown there, silent; evaluated at runtime, not verified"
+ },
+ "go_brewfest_music": {
+  "verdict": "implemented",
+  "evidence": "include/game/local_creature_ports_quests.inc::brewfestMusicTrack",
+  "runtimeMapData": true,
+  "note": "4.1863 a random goblin or dwarf track by the object's area from the client's map data at runtime, PlayDirectMusic every 5 s (holidayMusicTick) - unknown area, silent as AzerothCore's other areas; evaluated at runtime, not verified"
+ },
+ "npc_coren_direbrew": {
+  "verdict": "implemented",
+  "evidence": "port:npc_coren_direbrew",
+  "note": "admitted creature / area-trigger port (creature_ports.json)"
+ },
+ "npc_dark_iron_attack_generator": {
+  "verdict": "implemented",
+  "evidence": "port:npc_dark_iron_attack_generator",
+  "note": "4.1823 admitted creature port (creature_ports.json): the Brewfest Dark Iron attack, won -> the Dark Iron Mole Machine Wreckage (189989 / 189990); NOT kept: the Herald's and bartenders' plain-string lines, the Super Brew, the Revelers' leaving"
+ },
+ "npc_dark_iron_attack_mole_machine": {
+  "verdict": "implemented",
+  "evidence": "port:npc_dark_iron_attack_mole_machine",
+  "note": "4.1823 admitted creature port (creature_ports.json)"
+ },
+ "npc_dark_iron_guzzler": {
+  "verdict": "implemented",
+  "evidence": "port:npc_dark_iron_guzzler",
+  "note": "4.1823 admitted creature port (creature_ports.json); Attack Keg carried as its 8 physical within 7 yd; NOT kept: the Knockback Aura"
+ },
+ "npc_coren_direbrew_sisters": {
+  "verdict": "implemented",
+  "evidence": "port:npc_coren_direbrew_sisters",
+  "note": "admitted creature / area-trigger port (creature_ports.json)"
+ },
+ "npc_direbrew_minion": {
+  "verdict": "implemented",
+  "evidence": "port:npc_direbrew_minion",
+  "note": "admitted creature / area-trigger port (creature_ports.json)"
+ },
+ "npc_direbrew_antagonist": {
+  "verdict": "implemented",
+  "evidence": "port:npc_direbrew_antagonist",
+  "note": "admitted creature / area-trigger port (creature_ports.json)"
+ },
+ "spell_direbrew_summon_mole_machine_target_picker": {
+  "verdict": "implemented",
+  "evidence": "include/game/local_creature_ports_events.inc::spell_direbrew_summon_mole_machine_target_picker",
+  "note": "4.1821 PortCorenDirebrew: one random enemy within 60 yd gets the Minion Summoner (the mole machine at it)"
+ },
+ "achievement_pb_pilgrims_peril": {
+  "verdict": "implemented",
+  "evidence": "tools/local_realm/generate_achievements.py::'achievement_pb_pilgrims_peril'",
+  "note": "P15 OnCheck's equipped Pilgrim's Dress / Robe / Attire: EQUIP_CHECKS, the runtime's localAchievementEquipMet (local_achievements.hpp)"
+ },
+ "achievement_pb_terokkar_turkey_time": {
+  "verdict": "implemented",
+  "evidence": "tools/local_realm/generate_achievements.py::'achievement_pb_terokkar_turkey_time'",
+  "note": "P15 OnCheck's equipped Pilgrim's Hat plus a Pilgrim's Dress / Robe / Attire: EQUIP_CHECKS, the runtime's localAchievementEquipMet (local_achievements.hpp)"
+ },
+ "spell_pilgrims_bounty_serve_generic": {
+  "verdict": "implemented",
+  "evidence": "include/game/local_vehicle_scenes.inc::spell_pilgrims_bounty_serve_generic",
+  "note": "P15 A Serving of <dish>'s removal (the last stack or its 300 s expiry) ends the chair's Can Eat <dish>: pilgrimsBountyExpireStores beside the feast's last-stack rule"
+ },
+ "spell_midsummer_fling_torch": {
+  "verdict": "implemented",
+  "evidence": "include/game/local_creature_ai.inc::spell_midsummer_fling_torch",
+  "note": "P15 the torch catching: Fling Torch's throw around the Torch Catching Target Bunny, the catch within 3 yd, the counter to 4 / 10 and the success spells' QUEST_COMPLETE (torchCatchStart / torchCatchTick); visuals and the miss's stun / Flames of Failure not kept"
+ },
+ "spell_brewfest_unfill_keg": {
+  "verdict": "implemented",
+  "evidence": "include/game/local_item_random_casts.hpp::spell_brewfest_unfill_keg",
+  "note": "P15 the drunk Filled Brewfest Stein becomes its empty colour (localBrewfestEmptyStein, after the worn stein's drink)"
+ },
+ "spell_bonfires_blessing": {
+  "verdict": "implemented",
+  "evidence": "src/game/local_gameplay.cpp::updateBonfireBlessings",
+  "note": "P15 Bonfire's Blessing 45444 on the zone's characters of a lit bonfire's team (MidsummerPlayerScript), its 30 % proc of 46366 (fire, 1 + 10 a level at the struck creature) through the item buff proc path - done melee and ranged swings and the hit of a done negative NONE / MAGIC spell; CheckProc's attack target is the proc's victim check; after the Fire Festival a held aura stays until the character is next loaded (OnApply's holiday check)"
+ },
+ "npc_midsummer_bonfire_despawner": {
+  "verdict": "inert",
+  "evidence": "include/game/local_holiday.hpp::npc_midsummer_bonfire_despawner (16606)",
+  "note": "it removes only the temporary Midsummer Bonfire spell focus objects (181371) near it, which the realm never places"
+ },
+ "spell_brewfest_fill_keg": {
+  "verdict": "implemented",
+  "evidence": "include/game/local_item_random_casts.hpp::spell_brewfest_fill_keg",
+  "note": "P15 an empty Brewfest Stein used within 5 yd of a brewer's Festive Keg (186183-186187, standing for Fill Stein 41920's aimed OPEN_LOCK) becomes a random filled stein of its colour, the empty one taken when the filled fits; not kept: the 3 s cast, the keg's Mug Transformation 41931"
+ },
+ "spell_send_mug_control_aura": {
+  "verdict": "implemented",
+  "evidence": "include/game/local_creature_ports_events.inc::spell_send_mug_control_aura",
+  "note": "P15 Ilsa Direbrew's mug relay (PortCorenDirebrewSister): every 12 s a random character without the brew, not the last one picked, is handed Dark Brewmaiden's Brew 36748; holding it 10 s brings Ilsa's Send Second Mug - Dark Brewmaiden's Stun 47340 and the brew taken; drinking it (47371, inebriate 10) ends it; the missiles' flight times are not kept"
+ },
+ "spell_send_mug_target_picker": {
+  "verdict": "implemented",
+  "evidence": "include/game/local_creature_ports_events.inc::spell_send_mug_target_picker",
+  "note": "P15 Ilsa Direbrew's mug relay (PortCorenDirebrewSister): every 12 s a random character without the brew, not the last one picked, is handed Dark Brewmaiden's Brew 36748; holding it 10 s brings Ilsa's Send Second Mug - Dark Brewmaiden's Stun 47340 and the brew taken; drinking it (47371, inebriate 10) ends it; the missiles' flight times are not kept"
+ },
+ "spell_request_second_mug": {
+  "verdict": "implemented",
+  "evidence": "include/game/local_creature_ports_events.inc::spell_request_second_mug",
+  "note": "P15 Ilsa Direbrew's mug relay (PortCorenDirebrewSister): every 12 s a random character without the brew, not the last one picked, is handed Dark Brewmaiden's Brew 36748; holding it 10 s brings Ilsa's Send Second Mug - Dark Brewmaiden's Stun 47340 and the brew taken; drinking it (47371, inebriate 10) ends it; the missiles' flight times are not kept"
+ },
+ "spell_brewfest_add_mug": {
+  "verdict": "implemented",
+  "evidence": "src/game/local_gameplay.cpp::spell_brewfest_add_mug",
+  "note": "P15 after a Toss Mug the nearest brewer within 40 yd throws a mug back: the thrower's Add Mug 42518 (a Complimentary Brewfest Sampler); Weak Alcohol 42523 (inebriate 2) on the thrower; the mug's flight is not kept"
+ },
+ "spell_hallows_end_candy_pirate_costume": {
+  "verdict": "implemented",
+  "evidence": "include/game/local_item_random_casts.hpp::spell_hallows_end_candy_pirate_costume",
+  "note": "P15 the Pirate candy (24926) also casts the gender's costume transform (44743 male / 44742 female), lasting as long (20 min); a cancel of 24926 does not remove it"
+ },
+ "spell_hallows_end_tricky_treat": {
+  "verdict": "implemented",
+  "evidence": "include/game/local_item_random_casts.hpp::spell_hallows_end_tricky_treat",
+  "note": "P15 the Tricky Treat (33226): its speed 42965 and a 20 % Upset Tummy - its 1 s stun 43049; the 15 min DUMMY marker 42966 and the item cooldown are not kept"
+ },
+ "spell_winter_veil_shoot_air_rifle": {
+  "verdict": "implemented",
+  "evidence": "include/game/local_item_random_casts.hpp::spell_winter_veil_shoot_air_rifle",
+  "note": "P15 the Red Rider Air Rifle at a unit 5-25 yd away, a charge of 200 each shot: 15 % Right in the Eye (the shooter's 5 s stun 65578), 20 % Startled (visual), else Pelted - 5 physical damage (67531) to an attackable creature; the visual dummies and the missile flight are not kept"
+ },
+ "npc_riggle_bassbait": {
+  "verdict": "implemented",
+  "evidence": "port:npc_riggle_bassbait",
+  "note": "P15 quest giver only while the turn-in event (90) runs and no one has won, his start / pools-end / winner lines, gossip 7614 / 7714, Master Angler's reward makes the winner; the world states are kept in memory, not saved"
+ },
+ "npc_elder_clearwater": {
+  "verdict": "implemented",
+  "evidence": "port:npc_elder_clearwater",
+  "note": "P15 his 13:55 / 14:00 / 15:00 lines by the realm's local clock, only the derby (24803) turned in until someone wins (his winner line), then only 24806"
+ },
+ "npc_sayge": {
+  "verdict": "implemented",
+  "evidence": "port:npc_sayge",
+  "note": "P15 his story pages (6186 -> 6185 -> 6187 / 6208 / 6209 / 6210 -> 6211), the answer's Dark Fortune at the character (2 h; Damage rolled 1-10 % per application) with its 2 h cooldown, the Darkmoon Faire Fortune card; the cooldowns live with his AI (not saved)"
+ },
+ "spell_winter_veil_racer_rocket_slam": {
+  "verdict": "implemented",
+  "evidence": "include/game/local_possess.inc::spell_winter_veil_racer_rocket_slam",
+  "note": "P15 the Crashin' Thrashin' Racers (the controllers' 5 min puppets, possessed): Racer Rocket Slam charges to the first blue then red racer within 30 yd in line ahead (1 yd wide) and slams it, else 30 yd straight ahead; the charge is instant, the visuals and kill counter not kept"
+ },
+ "spell_winter_veil_racer_slam_hit": {
+  "verdict": "implemented",
+  "evidence": "include/game/local_possess.inc::spell_winter_veil_racer_slam_hit",
+  "note": "P15 the slammed racer explodes - despawned 3 s later; the death visual, flames and the kill counter (an achievement criterion the script leaves out) are not kept"
+ },
+ "go_loosely_turned_soil": {
+  "verdict": "implemented",
+  "evidence": "src/game/local_gameplay.cpp::go_loosely_turned_soil",
+  "note": "P15 rewarding Call the Headless Horseman (11405) at the soil summons the mounted Horseman with his rhyme at the character, unless one is within 100 yd (as the Pumpkin Shrine); its LFG-only visibility is not kept"
+ },
+ "spell_gen_crab_disguise": {
+  "verdict": "implemented",
+  "evidence": "include/game/local_holiday.hpp::spell_gen_crab_disguise",
+  "note": "P15 the Orb of the Crawler's Crab Disguise (46337: friendly with Blackfathom 88, the crab's form, 3 min) and the script's SetFaction(FACTION_BLACKFATHOM) on the character until the aura goes (the realm's new character faction override); the Apply / Fade Disguise visuals are not kept"
+ },
+ "spell_pilgrims_bounty_food": {
+  "verdict": "implemented",
+  "evidence": "tools/local_realm/generate_item_spellcaster_objects.py::spell_pilgrims_bounty_food",
+  "note": "P15 the Bountiful Feast (46887 places the SPELLCASTER 195303, 50 uses, party only): its 66477 at the user - Food 65422, Drink 66041 and Refreshment 66622 (Well Fed 66623 after 10 s); the only SCRIPT_EFFECT the script names"
+ },
+ "spell_love_is_in_the_air_romantic_picnic": {
+  "verdict": "implemented",
+  "evidence": "src/game/local_gameplay.cpp::spell_love_is_in_the_air_romantic_picnic",
+  "note": "P15 the Romantic Picnic Basket's use sits the character down to the picnic; every 5 s a character no longer sitting leaves it, otherwise each other picnicker within 10 yd gives both the Romantic Picnic (45123) BE_SPELL_TARGET2 criterion; the meal visuals, the basket check, the umbrella and the separate basket click are not kept"
+ },
+ "spell_midsummer_juggling_torch": {
+  "verdict": "implemented",
+  "evidence": "include/game/local_holiday.hpp::spell_midsummer_juggling_torch",
+  "note": "P15 the Juggling Torch thrown at the clicked ground within 40 yd lands at once as Torch Catch (the players within 3 yd); the distance tiers only pick missile speeds and shadows (visuals, not kept)"
+ },
+ "spell_midsummer_torch_catch": {
+  "verdict": "implemented",
+  "evidence": "include/game/local_holiday.hpp::spell_midsummer_torch_catch",
+  "note": "P15 a catcher who has completed Torch Catching (11657 / 11923) gets Give Torch: a Juggling Torch back and Torch Juggler's CAST_SPELL2 45280 with its 15 s timed start"
+ },
+ "spell_brewfest_relay_race_force_cast": {
+  "verdict": "implemented",
+  "evidence": "include/game/local_creature_ports_quests.inc::spell_brewfest_relay_race_force_cast",
+  "note": "P15 Glodrak Huntsniper's relay race intro (its SmartAI carried by a hand port): a character within 25 yd in sight holding a Portable Brewfest Keg (the FORCE_CAST's CheckItem) throws it at him - the keg taken, KILL_CREDIT2 24337; the keg's flight is not kept"
+ },
+ "spell_barreled_control_aura": {
+  "verdict": "implemented",
+  "evidence": "include/game/local_creature_ports_events.inc::spell_barreled_control_aura",
+  "note": "P15 Ursula Direbrew (PortCorenDirebrewSister): from her engage every 18 s Barreled 47442 at her victim (confuse and damage; its negative MOD_INCREASE_SPEED is inert in Unit::UpdateSpeed - the decoder now admits it as such)"
+ },
+ "spell_direbrew_disarm": {
+  "verdict": "implemented",
+  "evidence": "include/game/local_creature_ports_events.inc::spell_direbrew_disarm",
+  "note": "P15 Coren Direbrew's precast (PortCorenDirebrew): its OnApply's grow 47409 and Direbrew's Disarm 47310 (the players around him), and the precast's 4 s root as his chase held; the grow's stacking periodic (a size visual) is not kept"
+ },
+ "npc_earthen_ring_flamecaller": {
+  "verdict": "implemented",
+  "evidence": "port:npc_earthen_ring_flamecaller",
+  "note": "P15 admitted creature port (creature_ports.json): at its spot it faces the spot's orientation and channels Find Opening; Shaman's Look for Opening (the Ahune bunny's, now cast) starts the spot-by-spot Find Opening Trigger at the Shaman Bonfire Bunnies (now summoned by the bunny); the bonfire bunnies' beam at the beam bunnies (45964, refused) is not kept"
+ },
+ "go_firework_show": {
+  "verdict": "implemented",
+  "evidence": "include/game/local_firework_show.hpp::go_firework_show",
+  "note": "P15 the Midsummer Fireworks Spectacular on the ten Cheer Speakers (event 72): at minutes 0-11 of the local hour the city's show (generate_firework_shows.py from the AzerothCore show headers) places its firework objects on schedule (a late start fast-forwarded); at its end the city's Revelers cheer (SetData 0 1). Not kept: the despawn animation (objects stay 1 s), the rotation quaternions, the Toasting Goblets' SetData; nothing is placed with no character within 500 yd"
+ },
+ "npc_stable_master": {
+  "verdict": "implemented",
+  "evidence": "include/game/local_stable_master_script.hpp::npc_stable_master",
+  "note": "P15 the 103 stable masters' lost companion menu (9820, its conditions: the companion's quest done, its item and spell missing): the chosen option teaches the companion's summon spell (the Teach spell's LEARN_SPELL) and closes the page, after the SmartAI's own rows"
+ },
+ "spell_love_in_air_perfume_immune": {
+  "verdict": "implemented",
+  "evidence": "include/game/local_holiday.hpp::spell_love_in_air_perfume_immune",
+  "note": "P15 the Perfume / Cologne Neutralizer: Perfume Immune / Cologne Immune for 5 min, and while held Hummel's Alluring Perfume Spray / Baxter's Cologne Spray (their carried hits) pass the character by; the passive damage spells are not cast by the fight's ports, so their immunity has nothing to meet; the item's 15 s cooldown is not kept"
+ },
+ "npc_minigob_manabonk": {
+  "verdict": "implemented",
+  "evidence": "port:npc_minigob_manabonk",
+  "note": "P15 admitted creature port (creature_ports.json): invisible, then at a random unmounted character in Dalaran with the teleport visual, 30 s later Manabonked (its form, 30 s) and the letter with The Mischief Maker, the laugh, a walk off, Improved Blink and gone until its respawn; the silence, the mail's 5-15 min delay and its template text are not kept"
+ },
+ "npc_brewfest_super_brew_trigger": {
+  "verdict": "implemented",
+  "evidence": "port:npc_brewfest_super_brew_trigger",
+  "note": "P15 admitted creature port (creature_ports.json): during the Dark Iron attack every third bartender turn (12 s) summons it 15 yd ahead; it places the Super Brew Stein, and the first character within 2 yd gets Drunken Master (9 s: every 0.5 s the living Dark Iron Guzzlers within 5 yd stunned 15 s), the stein goes and it dies; the bartenders' Say lines, Drunken Master's disarm and mug fling visual are not kept"
+ },
+ "go_direbrew_mole_machine": {
+  "verdict": "implemented",
+  "evidence": "include/game/local_creature_ports_events.inc::go_direbrew_mole_machine",
+  "note": "P15 the Dark Iron Mole Machine of Coren's fight (PortCorenDirebrew places it): 1 s later Mole Machine Emerge - the characters within 3 yd knocked back (12 / 4) and hit for 5363-5637 physical; 4 s later the linked trap's minion; creatures in reach, armour and the door animation are not kept"
+ },
+ "npc_brew_bubble": {
+  "verdict": "implemented",
+  "evidence": "port:npc_brew_bubble",
+  "note": "P15 admitted creature port (creature_ports.json): wanders 15 yd, merges with another bubble within 1 yd (Bubble Build Up stacks, shown as its scale), leaves 25 s after its last merge; as in AzerothCore nothing summons it (no spawn and no caster of 49823 / 50072), so it is never met"
+ },
+ "npc_pilgrims_bounty_plate": {
+  "verdict": "implemented",
+  "evidence": "include/game/local_vehicle_scenes.inc::npc_pilgrims_bounty_plate",
+  "note": "P15 each Bountiful Table chair gets its Sturdy Plate 1 s after it sits, seated on the table's Plate Holder in the chair's seat number; a pass aimed at the plate is its chair's (Store and Can Eat <dish>); the plate rides halfway between the table centre and its chair (the holder's seat offsets are client data) and its dish visual auras are not kept"
+ }
+}

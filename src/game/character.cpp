@@ -1,48 +1,13 @@
+#include "game/edition_characters.hpp"
+#include "core/game_versions.hpp"
 #include "game/character.hpp"
 
 namespace wowee {
 namespace game {
 
 bool isValidRaceClassCombo(Race race, Class cls) {
-    // WoW 3.3.5a valid race/class combinations
-    switch (race) {
-        case Race::HUMAN:
-            return cls == Class::WARRIOR || cls == Class::PALADIN || cls == Class::ROGUE ||
-                   cls == Class::PRIEST || cls == Class::MAGE || cls == Class::WARLOCK ||
-                   cls == Class::DEATH_KNIGHT;
-        case Race::ORC:
-            return cls == Class::WARRIOR || cls == Class::HUNTER || cls == Class::ROGUE ||
-                   cls == Class::SHAMAN || cls == Class::WARLOCK || cls == Class::DEATH_KNIGHT;
-        case Race::DWARF:
-            return cls == Class::WARRIOR || cls == Class::PALADIN || cls == Class::HUNTER ||
-                   cls == Class::ROGUE || cls == Class::PRIEST || cls == Class::DEATH_KNIGHT;
-        case Race::NIGHT_ELF:
-            return cls == Class::WARRIOR || cls == Class::HUNTER || cls == Class::ROGUE ||
-                   cls == Class::PRIEST || cls == Class::DRUID || cls == Class::DEATH_KNIGHT;
-        case Race::UNDEAD:
-            return cls == Class::WARRIOR || cls == Class::ROGUE || cls == Class::PRIEST ||
-                   cls == Class::MAGE || cls == Class::WARLOCK || cls == Class::DEATH_KNIGHT;
-        case Race::TAUREN:
-            return cls == Class::WARRIOR || cls == Class::HUNTER || cls == Class::DRUID ||
-                   cls == Class::SHAMAN || cls == Class::DEATH_KNIGHT;
-        case Race::GNOME:
-            return cls == Class::WARRIOR || cls == Class::ROGUE || cls == Class::MAGE ||
-                   cls == Class::WARLOCK || cls == Class::DEATH_KNIGHT;
-        case Race::TROLL:
-            return cls == Class::WARRIOR || cls == Class::HUNTER || cls == Class::ROGUE ||
-                   cls == Class::PRIEST || cls == Class::SHAMAN || cls == Class::MAGE ||
-                   cls == Class::DEATH_KNIGHT;
-        case Race::BLOOD_ELF:
-            return cls == Class::PALADIN || cls == Class::HUNTER || cls == Class::ROGUE ||
-                   cls == Class::PRIEST || cls == Class::MAGE || cls == Class::WARLOCK ||
-                   cls == Class::DEATH_KNIGHT;
-        case Race::DRAENEI:
-            return cls == Class::WARRIOR || cls == Class::PALADIN || cls == Class::HUNTER ||
-                   cls == Class::PRIEST || cls == Class::SHAMAN || cls == Class::MAGE ||
-                   cls == Class::DEATH_KNIGHT;
-        default:
-            return false;
-    }
+    return acceptsCharacter(rosterFor(core::chosenGameVersion()),
+                            static_cast<unsigned>(race),static_cast<unsigned>(cls));
 }
 
 uint8_t getMaxSkin(Race /*race*/, Gender /*gender*/) { return 9; }

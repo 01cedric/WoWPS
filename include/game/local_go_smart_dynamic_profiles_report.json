@@ -1,0 +1,7811 @@
+{
+  "sourcePin": "4e80596cdaa21fa31830522f6f2d7ed8750bfffd",
+  "scope": "GO template profiles reachable from currently generated GO owners; SQL-only, spell parents excluded",
+  "profileRows": 0,
+  "profileOwners": [],
+  "inertGossipRows": 0,
+  "listRows": 0,
+  "listOwners": [],
+  "summonGroupRows": 0,
+  "summonGroupOwners": [],
+  "conditionRows": 0,
+  "refused": [
+    {
+      "owner": -12173,
+      "entry": 184850,
+      "name": "Sunhawk Portal Controller",
+      "objectType": 10,
+      "stage": "root",
+      "reason": "unsupported action parameters",
+      "parentRow": {
+        "id": 2,
+        "event": 60,
+        "eventName": "UPDATE",
+        "action": 41,
+        "actionName": "FORCE_DESPAWN",
+        "target": 1,
+        "eventParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          3000,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 2,
+        "event": 60,
+        "eventName": "UPDATE",
+        "action": 41,
+        "actionName": "FORCE_DESPAWN",
+        "target": 1,
+        "eventParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          3000,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": -12168,
+      "entry": 184850,
+      "name": "Sunhawk Portal Controller",
+      "objectType": 10,
+      "stage": "root",
+      "reason": "unsupported action parameters",
+      "parentRow": {
+        "id": 2,
+        "event": 60,
+        "eventName": "UPDATE",
+        "action": 41,
+        "actionName": "FORCE_DESPAWN",
+        "target": 1,
+        "eventParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          3000,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 2,
+        "event": 60,
+        "eventName": "UPDATE",
+        "action": 41,
+        "actionName": "FORCE_DESPAWN",
+        "target": 1,
+        "eventParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          3000,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": -12166,
+      "entry": 184850,
+      "name": "Sunhawk Portal Controller",
+      "objectType": 10,
+      "stage": "root",
+      "reason": "unsupported action parameters",
+      "parentRow": {
+        "id": 2,
+        "event": 60,
+        "eventName": "UPDATE",
+        "action": 41,
+        "actionName": "FORCE_DESPAWN",
+        "target": 1,
+        "eventParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          3000,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 2,
+        "event": 60,
+        "eventName": "UPDATE",
+        "action": 41,
+        "actionName": "FORCE_DESPAWN",
+        "target": 1,
+        "eventParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          3000,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": -12164,
+      "entry": 184850,
+      "name": "Sunhawk Portal Controller",
+      "objectType": 10,
+      "stage": "root",
+      "reason": "unsupported action parameters",
+      "parentRow": {
+        "id": 2,
+        "event": 60,
+        "eventName": "UPDATE",
+        "action": 41,
+        "actionName": "FORCE_DESPAWN",
+        "target": 1,
+        "eventParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          3000,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 2,
+        "event": 60,
+        "eventName": "UPDATE",
+        "action": 41,
+        "actionName": "FORCE_DESPAWN",
+        "target": 1,
+        "eventParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          3000,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 1557,
+      "entry": 1557,
+      "name": "Lillith's Dinner Table",
+      "objectType": 2,
+      "stage": "root",
+      "reason": "unsupported summon parameters",
+      "parentRow": {
+        "id": 1,
+        "event": 20,
+        "eventName": "REWARD_QUEST",
+        "action": 241,
+        "actionName": "UNSUPPORTED_GO_ACTION",
+        "target": 1,
+        "eventParams": [
+          410,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 1,
+        "event": 20,
+        "eventName": "REWARD_QUEST",
+        "action": 241,
+        "actionName": "UNSUPPORTED_GO_ACTION",
+        "target": 1,
+        "eventParams": [
+          410,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 2289,
+      "entry": 2289,
+      "name": "Ruined Lifeboat",
+      "objectType": 2,
+      "stage": "root",
+      "reason": "unsupported summon parameters",
+      "parentRow": {
+        "id": 1,
+        "event": 20,
+        "eventName": "REWARD_QUEST",
+        "action": 241,
+        "actionName": "UNSUPPORTED_GO_ACTION",
+        "target": 1,
+        "eventParams": [
+          619,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 1,
+        "event": 20,
+        "eventName": "REWARD_QUEST",
+        "action": 241,
+        "actionName": "UNSUPPORTED_GO_ACTION",
+        "target": 1,
+        "eventParams": [
+          619,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 3737,
+      "entry": 3737,
+      "name": "Bubbling Fissure",
+      "objectType": 10,
+      "stage": "root",
+      "reason": "unsupported action parameters",
+      "parentRow": {
+        "id": 0,
+        "event": 60,
+        "eventName": "UPDATE",
+        "action": 75,
+        "actionName": "UNSUPPORTED_GO_ACTION",
+        "target": 18,
+        "eventParams": [
+          500,
+          500,
+          3500,
+          3500,
+          0,
+          0
+        ],
+        "actionParams": [
+          17775,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          10,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 60,
+        "eventName": "UPDATE",
+        "action": 75,
+        "actionName": "UNSUPPORTED_GO_ACTION",
+        "target": 18,
+        "eventParams": [
+          500,
+          500,
+          3500,
+          3500,
+          0,
+          0
+        ],
+        "actionParams": [
+          17775,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          10,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 3740,
+      "entry": 3740,
+      "name": "Bubbling Fissure",
+      "objectType": 2,
+      "stage": "root",
+      "reason": "unsupported action parameters",
+      "parentRow": {
+        "id": 0,
+        "event": 60,
+        "eventName": "UPDATE",
+        "action": 75,
+        "actionName": "UNSUPPORTED_GO_ACTION",
+        "target": 18,
+        "eventParams": [
+          500,
+          500,
+          3500,
+          3500,
+          0,
+          0
+        ],
+        "actionParams": [
+          17775,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          10,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 60,
+        "eventName": "UPDATE",
+        "action": 75,
+        "actionName": "UNSUPPORTED_GO_ACTION",
+        "target": 18,
+        "eventParams": [
+          500,
+          500,
+          3500,
+          3500,
+          0,
+          0
+        ],
+        "actionParams": [
+          17775,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          10,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 16398,
+      "entry": 16398,
+      "name": "Defias Cannon",
+      "objectType": 10,
+      "stage": "root",
+      "reason": "unsupported event",
+      "parentRow": {
+        "id": 0,
+        "event": 8,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 80,
+        "actionName": "TIMED_ACTION_LIST",
+        "target": 1,
+        "eventParams": [
+          6250,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          1639800,
+          2,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 8,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 80,
+        "actionName": "TIMED_ACTION_LIST",
+        "target": 1,
+        "eventParams": [
+          6250,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          1639800,
+          2,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 20920,
+      "entry": 20920,
+      "name": "Blueleaf Tuber",
+      "objectType": 3,
+      "stage": "root",
+      "reason": "unsupported event",
+      "parentRow": {
+        "id": 3,
+        "event": 1,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 22,
+        "actionName": "SET_PHASE",
+        "target": 1,
+        "eventParams": [
+          300000,
+          300000,
+          300000,
+          300000,
+          0,
+          0
+        ],
+        "actionParams": [
+          1,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 3,
+        "event": 1,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 22,
+        "actionName": "SET_PHASE",
+        "target": 1,
+        "eventParams": [
+          300000,
+          300000,
+          300000,
+          300000,
+          0,
+          0
+        ],
+        "actionParams": [
+          1,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 128308,
+      "entry": 128308,
+      "name": "Shallow Grave",
+      "objectType": 3,
+      "stage": "root",
+      "reason": "unsupported cast target",
+      "parentRow": {
+        "id": 0,
+        "event": 64,
+        "eventName": "GOSSIP_HELLO",
+        "action": 11,
+        "actionName": "CAST",
+        "target": 1,
+        "eventParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          10247,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 64,
+        "eventName": "GOSSIP_HELLO",
+        "action": 11,
+        "actionName": "CAST",
+        "target": 1,
+        "eventParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          10247,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 141812,
+      "entry": 141812,
+      "name": "Stone of Binding",
+      "objectType": 10,
+      "stage": "root",
+      "reason": "spell missing",
+      "parentRow": {
+        "id": 0,
+        "event": 70,
+        "eventName": "GO_STATE_CHANGED",
+        "action": 11,
+        "actionName": "CAST",
+        "target": 19,
+        "eventParams": [
+          2,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          10805,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          7668,
+          40,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 70,
+        "eventName": "GO_STATE_CHANGED",
+        "action": 11,
+        "actionName": "CAST",
+        "target": 19,
+        "eventParams": [
+          2,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          10805,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          7668,
+          40,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 141857,
+      "entry": 141857,
+      "name": "Stone of Binding",
+      "objectType": 10,
+      "stage": "root",
+      "reason": "spell missing",
+      "parentRow": {
+        "id": 0,
+        "event": 70,
+        "eventName": "GO_STATE_CHANGED",
+        "action": 11,
+        "actionName": "CAST",
+        "target": 19,
+        "eventParams": [
+          2,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          10834,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          7669,
+          40,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 70,
+        "eventName": "GO_STATE_CHANGED",
+        "action": 11,
+        "actionName": "CAST",
+        "target": 19,
+        "eventParams": [
+          2,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          10834,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          7669,
+          40,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 141858,
+      "entry": 141858,
+      "name": "Stone of Binding",
+      "objectType": 10,
+      "stage": "root",
+      "reason": "spell missing",
+      "parentRow": {
+        "id": 0,
+        "event": 70,
+        "eventName": "GO_STATE_CHANGED",
+        "action": 11,
+        "actionName": "CAST",
+        "target": 19,
+        "eventParams": [
+          2,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          10835,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          7670,
+          40,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 70,
+        "eventName": "GO_STATE_CHANGED",
+        "action": 11,
+        "actionName": "CAST",
+        "target": 19,
+        "eventParams": [
+          2,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          10835,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          7670,
+          40,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 141859,
+      "entry": 141859,
+      "name": "Stone of Binding",
+      "objectType": 10,
+      "stage": "root",
+      "reason": "spell missing",
+      "parentRow": {
+        "id": 0,
+        "event": 70,
+        "eventName": "GO_STATE_CHANGED",
+        "action": 11,
+        "actionName": "CAST",
+        "target": 19,
+        "eventParams": [
+          2,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          10836,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          7671,
+          40,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 70,
+        "eventName": "GO_STATE_CHANGED",
+        "action": 11,
+        "actionName": "CAST",
+        "target": 19,
+        "eventParams": [
+          2,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          10836,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          7671,
+          40,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 142208,
+      "entry": 142208,
+      "name": "Gnome Face 04",
+      "objectType": 1,
+      "stage": "root",
+      "reason": "unsupported event",
+      "parentRow": {
+        "id": 0,
+        "event": 8,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 118,
+        "actionName": "GO_SET_GO_STATE",
+        "target": 1,
+        "eventParams": [
+          11518,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 8,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 118,
+        "actionName": "GO_SET_GO_STATE",
+        "target": 1,
+        "eventParams": [
+          11518,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 142209,
+      "entry": 142209,
+      "name": "Gnome Face 03",
+      "objectType": 1,
+      "stage": "root",
+      "reason": "unsupported event",
+      "parentRow": {
+        "id": 0,
+        "event": 8,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 118,
+        "actionName": "GO_SET_GO_STATE",
+        "target": 1,
+        "eventParams": [
+          11518,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 8,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 118,
+        "actionName": "GO_SET_GO_STATE",
+        "target": 1,
+        "eventParams": [
+          11518,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 142210,
+      "entry": 142210,
+      "name": "Gnome Face 02",
+      "objectType": 1,
+      "stage": "root",
+      "reason": "unsupported event",
+      "parentRow": {
+        "id": 0,
+        "event": 8,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 118,
+        "actionName": "GO_SET_GO_STATE",
+        "target": 1,
+        "eventParams": [
+          11518,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 8,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 118,
+        "actionName": "GO_SET_GO_STATE",
+        "target": 1,
+        "eventParams": [
+          11518,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 142211,
+      "entry": 142211,
+      "name": "Gnome Face 01",
+      "objectType": 1,
+      "stage": "root",
+      "reason": "unsupported event",
+      "parentRow": {
+        "id": 0,
+        "event": 8,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 118,
+        "actionName": "GO_SET_GO_STATE",
+        "target": 1,
+        "eventParams": [
+          11518,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 8,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 118,
+        "actionName": "GO_SET_GO_STATE",
+        "target": 1,
+        "eventParams": [
+          11518,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 142212,
+      "entry": 142212,
+      "name": "Gnome Face 06",
+      "objectType": 1,
+      "stage": "root",
+      "reason": "unsupported event",
+      "parentRow": {
+        "id": 0,
+        "event": 8,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 118,
+        "actionName": "GO_SET_GO_STATE",
+        "target": 1,
+        "eventParams": [
+          11518,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 8,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 118,
+        "actionName": "GO_SET_GO_STATE",
+        "target": 1,
+        "eventParams": [
+          11518,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 142213,
+      "entry": 142213,
+      "name": "Gnome Face 05",
+      "objectType": 1,
+      "stage": "root",
+      "reason": "unsupported event",
+      "parentRow": {
+        "id": 0,
+        "event": 8,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 118,
+        "actionName": "GO_SET_GO_STATE",
+        "target": 1,
+        "eventParams": [
+          11518,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 8,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 118,
+        "actionName": "GO_SET_GO_STATE",
+        "target": 1,
+        "eventParams": [
+          11518,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 142345,
+      "entry": 142345,
+      "name": "Matrix Punchograph 3005-A",
+      "objectType": 2,
+      "stage": "root",
+      "reason": "spell missing",
+      "parentRow": {
+        "id": 0,
+        "event": 62,
+        "eventName": "GOSSIP_SELECT",
+        "action": 134,
+        "actionName": "INVOKER_CAST",
+        "target": 7,
+        "eventParams": [
+          1045,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          11512,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 62,
+        "eventName": "GOSSIP_SELECT",
+        "action": 134,
+        "actionName": "INVOKER_CAST",
+        "target": 7,
+        "eventParams": [
+          1045,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          11512,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 148830,
+      "entry": 148830,
+      "name": "Atal'ai Statue",
+      "objectType": 10,
+      "stage": "root",
+      "reason": "spell missing",
+      "parentRow": {
+        "id": 3,
+        "event": 64,
+        "eventName": "GOSSIP_HELLO",
+        "action": 11,
+        "actionName": "CAST",
+        "target": 7,
+        "eventParams": [
+          1,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          18949,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 3,
+        "event": 64,
+        "eventName": "GOSSIP_HELLO",
+        "action": 11,
+        "actionName": "CAST",
+        "target": 7,
+        "eventParams": [
+          1,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          18949,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 148831,
+      "entry": 148831,
+      "name": "Atal'ai Statue",
+      "objectType": 10,
+      "stage": "root",
+      "reason": "spell missing",
+      "parentRow": {
+        "id": 3,
+        "event": 64,
+        "eventName": "GOSSIP_HELLO",
+        "action": 11,
+        "actionName": "CAST",
+        "target": 7,
+        "eventParams": [
+          1,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          18948,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 3,
+        "event": 64,
+        "eventName": "GOSSIP_HELLO",
+        "action": 11,
+        "actionName": "CAST",
+        "target": 7,
+        "eventParams": [
+          1,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          18948,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 148832,
+      "entry": 148832,
+      "name": "Atal'ai Statue",
+      "objectType": 10,
+      "stage": "root",
+      "reason": "spell missing",
+      "parentRow": {
+        "id": 3,
+        "event": 64,
+        "eventName": "GOSSIP_HELLO",
+        "action": 11,
+        "actionName": "CAST",
+        "target": 7,
+        "eventParams": [
+          1,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          12354,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 3,
+        "event": 64,
+        "eventName": "GOSSIP_HELLO",
+        "action": 11,
+        "actionName": "CAST",
+        "target": 7,
+        "eventParams": [
+          1,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          12354,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 148833,
+      "entry": 148833,
+      "name": "Atal'ai Statue",
+      "objectType": 10,
+      "stage": "root",
+      "reason": "spell missing",
+      "parentRow": {
+        "id": 3,
+        "event": 64,
+        "eventName": "GOSSIP_HELLO",
+        "action": 11,
+        "actionName": "CAST",
+        "target": 7,
+        "eventParams": [
+          1,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          18949,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 3,
+        "event": 64,
+        "eventName": "GOSSIP_HELLO",
+        "action": 11,
+        "actionName": "CAST",
+        "target": 7,
+        "eventParams": [
+          1,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          18949,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 148834,
+      "entry": 148834,
+      "name": "Atal'ai Statue",
+      "objectType": 10,
+      "stage": "root",
+      "reason": "spell missing",
+      "parentRow": {
+        "id": 3,
+        "event": 64,
+        "eventName": "GOSSIP_HELLO",
+        "action": 11,
+        "actionName": "CAST",
+        "target": 7,
+        "eventParams": [
+          1,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          18948,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 3,
+        "event": 64,
+        "eventName": "GOSSIP_HELLO",
+        "action": 11,
+        "actionName": "CAST",
+        "target": 7,
+        "eventParams": [
+          1,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          18948,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 148835,
+      "entry": 148835,
+      "name": "Atal'ai Statue",
+      "objectType": 10,
+      "stage": "root",
+      "reason": "spell missing",
+      "parentRow": {
+        "id": 3,
+        "event": 64,
+        "eventName": "GOSSIP_HELLO",
+        "action": 11,
+        "actionName": "CAST",
+        "target": 7,
+        "eventParams": [
+          1,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          12354,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 3,
+        "event": 64,
+        "eventName": "GOSSIP_HELLO",
+        "action": 11,
+        "actionName": "CAST",
+        "target": 7,
+        "eventParams": [
+          1,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          12354,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 150140,
+      "entry": 150140,
+      "name": "Arcane Focusing Crystal",
+      "objectType": 10,
+      "stage": "root",
+      "reason": "unsupported event",
+      "parentRow": {
+        "id": 0,
+        "event": 71,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 12,
+        "actionName": "SUMMON_CREATURE",
+        "target": 8,
+        "eventParams": [
+          3241,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          8581,
+          4,
+          300000,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 71,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 12,
+        "actionName": "SUMMON_CREATURE",
+        "target": 8,
+        "eventParams": [
+          3241,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          8581,
+          4,
+          300000,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 164689,
+      "entry": 164689,
+      "name": "Monument of Franclorn Forgewright",
+      "objectType": 2,
+      "stage": "root",
+      "reason": "unsupported summoned object",
+      "parentRow": {
+        "id": 0,
+        "event": 20,
+        "eventName": "REWARD_QUEST",
+        "action": 50,
+        "actionName": "SUMMON_GO",
+        "target": 1,
+        "eventParams": [
+          3802,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          164688,
+          150,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 20,
+        "eventName": "REWARD_QUEST",
+        "action": 50,
+        "actionName": "SUMMON_GO",
+        "target": 1,
+        "eventParams": [
+          3802,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          164688,
+          150,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 173265,
+      "entry": 173265,
+      "name": "Wooden Outhouse",
+      "objectType": 2,
+      "stage": "root",
+      "reason": "unsupported target",
+      "parentRow": {
+        "id": 0,
+        "event": 19,
+        "eventName": "ACCEPTED_QUEST",
+        "action": 70,
+        "actionName": "RESPAWN_TARGET",
+        "target": 14,
+        "eventParams": [
+          4450,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          47578,
+          173266,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 19,
+        "eventName": "ACCEPTED_QUEST",
+        "action": 70,
+        "actionName": "RESPAWN_TARGET",
+        "target": 14,
+        "eventParams": [
+          4450,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          47578,
+          173266,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 174554,
+      "entry": 174554,
+      "name": "Relic Coffer Door",
+      "objectType": 0,
+      "stage": "root",
+      "reason": "unsupported event",
+      "parentRow": {
+        "id": 0,
+        "event": 8,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 34,
+        "actionName": "SET_INST_DATA",
+        "target": 1,
+        "eventParams": [
+          13478,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          30,
+          1,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 8,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 34,
+        "actionName": "SET_INST_DATA",
+        "target": 1,
+        "eventParams": [
+          13478,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          30,
+          1,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 174555,
+      "entry": 174555,
+      "name": "Relic Coffer Door",
+      "objectType": 0,
+      "stage": "root",
+      "reason": "unsupported event",
+      "parentRow": {
+        "id": 0,
+        "event": 8,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 34,
+        "actionName": "SET_INST_DATA",
+        "target": 1,
+        "eventParams": [
+          13478,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          30,
+          1,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 8,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 34,
+        "actionName": "SET_INST_DATA",
+        "target": 1,
+        "eventParams": [
+          13478,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          30,
+          1,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 174556,
+      "entry": 174556,
+      "name": "Relic Coffer Door",
+      "objectType": 0,
+      "stage": "root",
+      "reason": "unsupported event",
+      "parentRow": {
+        "id": 0,
+        "event": 8,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 34,
+        "actionName": "SET_INST_DATA",
+        "target": 1,
+        "eventParams": [
+          13478,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          30,
+          1,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 8,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 34,
+        "actionName": "SET_INST_DATA",
+        "target": 1,
+        "eventParams": [
+          13478,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          30,
+          1,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 174557,
+      "entry": 174557,
+      "name": "Relic Coffer Door",
+      "objectType": 0,
+      "stage": "root",
+      "reason": "unsupported event",
+      "parentRow": {
+        "id": 0,
+        "event": 8,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 34,
+        "actionName": "SET_INST_DATA",
+        "target": 1,
+        "eventParams": [
+          13478,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          30,
+          1,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 8,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 34,
+        "actionName": "SET_INST_DATA",
+        "target": 1,
+        "eventParams": [
+          13478,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          30,
+          1,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 174558,
+      "entry": 174558,
+      "name": "Relic Coffer Door",
+      "objectType": 0,
+      "stage": "root",
+      "reason": "unsupported event",
+      "parentRow": {
+        "id": 0,
+        "event": 8,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 34,
+        "actionName": "SET_INST_DATA",
+        "target": 1,
+        "eventParams": [
+          13478,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          30,
+          1,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 8,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 34,
+        "actionName": "SET_INST_DATA",
+        "target": 1,
+        "eventParams": [
+          13478,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          30,
+          1,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 174559,
+      "entry": 174559,
+      "name": "Relic Coffer Door",
+      "objectType": 0,
+      "stage": "root",
+      "reason": "unsupported event",
+      "parentRow": {
+        "id": 0,
+        "event": 8,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 34,
+        "actionName": "SET_INST_DATA",
+        "target": 1,
+        "eventParams": [
+          13478,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          30,
+          1,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 8,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 34,
+        "actionName": "SET_INST_DATA",
+        "target": 1,
+        "eventParams": [
+          13478,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          30,
+          1,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 174560,
+      "entry": 174560,
+      "name": "Relic Coffer Door",
+      "objectType": 0,
+      "stage": "root",
+      "reason": "unsupported event",
+      "parentRow": {
+        "id": 0,
+        "event": 8,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 34,
+        "actionName": "SET_INST_DATA",
+        "target": 1,
+        "eventParams": [
+          13478,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          30,
+          1,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 8,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 34,
+        "actionName": "SET_INST_DATA",
+        "target": 1,
+        "eventParams": [
+          13478,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          30,
+          1,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 174561,
+      "entry": 174561,
+      "name": "Relic Coffer Door",
+      "objectType": 0,
+      "stage": "root",
+      "reason": "unsupported event",
+      "parentRow": {
+        "id": 0,
+        "event": 8,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 34,
+        "actionName": "SET_INST_DATA",
+        "target": 1,
+        "eventParams": [
+          13478,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          30,
+          1,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 8,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 34,
+        "actionName": "SET_INST_DATA",
+        "target": 1,
+        "eventParams": [
+          13478,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          30,
+          1,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 174562,
+      "entry": 174562,
+      "name": "Relic Coffer Door",
+      "objectType": 0,
+      "stage": "root",
+      "reason": "unsupported event",
+      "parentRow": {
+        "id": 0,
+        "event": 8,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 34,
+        "actionName": "SET_INST_DATA",
+        "target": 1,
+        "eventParams": [
+          13478,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          30,
+          1,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 8,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 34,
+        "actionName": "SET_INST_DATA",
+        "target": 1,
+        "eventParams": [
+          13478,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          30,
+          1,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 174563,
+      "entry": 174563,
+      "name": "Relic Coffer Door",
+      "objectType": 0,
+      "stage": "root",
+      "reason": "unsupported event",
+      "parentRow": {
+        "id": 0,
+        "event": 8,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 34,
+        "actionName": "SET_INST_DATA",
+        "target": 1,
+        "eventParams": [
+          13478,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          30,
+          1,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 8,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 34,
+        "actionName": "SET_INST_DATA",
+        "target": 1,
+        "eventParams": [
+          13478,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          30,
+          1,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 174564,
+      "entry": 174564,
+      "name": "Relic Coffer Door",
+      "objectType": 0,
+      "stage": "root",
+      "reason": "unsupported event",
+      "parentRow": {
+        "id": 0,
+        "event": 8,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 34,
+        "actionName": "SET_INST_DATA",
+        "target": 1,
+        "eventParams": [
+          13478,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          30,
+          1,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 8,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 34,
+        "actionName": "SET_INST_DATA",
+        "target": 1,
+        "eventParams": [
+          13478,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          30,
+          1,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 174566,
+      "entry": 174566,
+      "name": "Relic Coffer Door",
+      "objectType": 0,
+      "stage": "root",
+      "reason": "unsupported event",
+      "parentRow": {
+        "id": 0,
+        "event": 8,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 34,
+        "actionName": "SET_INST_DATA",
+        "target": 1,
+        "eventParams": [
+          13478,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          30,
+          1,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 8,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 34,
+        "actionName": "SET_INST_DATA",
+        "target": 1,
+        "eventParams": [
+          13478,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          30,
+          1,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 175588,
+      "entry": 175588,
+      "name": "Spire Spider Egg",
+      "objectType": 3,
+      "stage": "root",
+      "reason": "unsupported cast target",
+      "parentRow": {
+        "id": 0,
+        "event": 70,
+        "eventName": "GO_STATE_CHANGED",
+        "action": 11,
+        "actionName": "CAST",
+        "target": 1,
+        "eventParams": [
+          2,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          16453,
+          3,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 70,
+        "eventName": "GO_STATE_CHANGED",
+        "action": 11,
+        "actionName": "CAST",
+        "target": 1,
+        "eventParams": [
+          2,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          16453,
+          3,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 175606,
+      "entry": 175606,
+      "name": "Spire Spider Egg",
+      "objectType": 3,
+      "stage": "root",
+      "reason": "unsupported cast target",
+      "parentRow": {
+        "id": 0,
+        "event": 70,
+        "eventName": "GO_STATE_CHANGED",
+        "action": 11,
+        "actionName": "CAST",
+        "target": 1,
+        "eventParams": [
+          2,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          16453,
+          3,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 70,
+        "eventName": "GO_STATE_CHANGED",
+        "action": 11,
+        "actionName": "CAST",
+        "target": 1,
+        "eventParams": [
+          2,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          16453,
+          3,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 175621,
+      "entry": 175621,
+      "name": "Urok's Tribute Pile",
+      "objectType": 8,
+      "stage": "root",
+      "reason": "unsupported event",
+      "parentRow": {
+        "id": 0,
+        "event": 8,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 50,
+        "actionName": "SUMMON_GO",
+        "target": 1,
+        "eventParams": [
+          16447,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          175584,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 8,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 50,
+        "actionName": "SUMMON_GO",
+        "target": 1,
+        "eventParams": [
+          16447,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          175584,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 176216,
+      "entry": 176216,
+      "name": "Scarlet Cannon",
+      "objectType": 10,
+      "stage": "root",
+      "reason": "unsupported action",
+      "parentRow": {
+        "id": 3,
+        "event": 59,
+        "eventName": "TIMED_EVENT_TRIGGERED",
+        "action": 86,
+        "actionName": "CROSS_CAST",
+        "target": 12,
+        "eventParams": [
+          1,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          17278,
+          2,
+          12,
+          1,
+          0,
+          0
+        ],
+        "targetParams": [
+          1,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 3,
+        "event": 59,
+        "eventName": "TIMED_EVENT_TRIGGERED",
+        "action": 86,
+        "actionName": "CROSS_CAST",
+        "target": 12,
+        "eventParams": [
+          1,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          17278,
+          2,
+          12,
+          1,
+          0,
+          0
+        ],
+        "targetParams": [
+          1,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 176217,
+      "entry": 176217,
+      "name": "Scarlet Cannon",
+      "objectType": 10,
+      "stage": "root",
+      "reason": "unsupported action",
+      "parentRow": {
+        "id": 3,
+        "event": 59,
+        "eventName": "TIMED_EVENT_TRIGGERED",
+        "action": 86,
+        "actionName": "CROSS_CAST",
+        "target": 12,
+        "eventParams": [
+          1,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          17278,
+          2,
+          12,
+          1,
+          0,
+          0
+        ],
+        "targetParams": [
+          1,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 3,
+        "event": 59,
+        "eventName": "TIMED_EVENT_TRIGGERED",
+        "action": 86,
+        "actionName": "CROSS_CAST",
+        "target": 12,
+        "eventParams": [
+          1,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          17278,
+          2,
+          12,
+          1,
+          0,
+          0
+        ],
+        "targetParams": [
+          1,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 177673,
+      "entry": 177673,
+      "name": "Serpent Statue",
+      "objectType": 1,
+      "stage": "root",
+      "reason": "unsupported trap spell",
+      "parentRow": {
+        "id": 0,
+        "event": 70,
+        "eventName": "GO_STATE_CHANGED",
+        "action": 50,
+        "actionName": "SUMMON_GO",
+        "target": 8,
+        "eventParams": [
+          2,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          177705,
+          4,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 70,
+        "eventName": "GO_STATE_CHANGED",
+        "action": 50,
+        "actionName": "SUMMON_GO",
+        "target": 8,
+        "eventParams": [
+          2,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          177705,
+          4,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 178559,
+      "entry": 178559,
+      "name": "Larva Spewer",
+      "objectType": 10,
+      "stage": "root",
+      "reason": "unsupported event",
+      "parentRow": {
+        "id": 0,
+        "event": 8,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 22,
+        "actionName": "SET_PHASE",
+        "target": 1,
+        "eventParams": [
+          8386,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          2,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 8,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 22,
+        "actionName": "SET_PHASE",
+        "target": 1,
+        "eventParams": [
+          8386,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          2,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 178908,
+      "entry": 178908,
+      "name": "Vylestem Vine",
+      "objectType": 5,
+      "stage": "root",
+      "reason": "unsupported event",
+      "parentRow": {
+        "id": 0,
+        "event": 8,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 12,
+        "actionName": "SUMMON_CREATURE",
+        "target": 8,
+        "eventParams": [
+          21885,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          13696,
+          4,
+          30000,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 8,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 12,
+        "actionName": "SUMMON_CREATURE",
+        "target": 8,
+        "eventParams": [
+          21885,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          13696,
+          4,
+          30000,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 179485,
+      "entry": 179485,
+      "name": "Broken Trap",
+      "objectType": 2,
+      "stage": "root",
+      "reason": "unsupported action parameters",
+      "parentRow": {
+        "id": 0,
+        "event": 20,
+        "eventName": "REWARD_QUEST",
+        "action": 70,
+        "actionName": "RESPAWN_TARGET",
+        "target": 1,
+        "eventParams": [
+          1193,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          7200,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 20,
+        "eventName": "REWARD_QUEST",
+        "action": 70,
+        "actionName": "RESPAWN_TARGET",
+        "target": 1,
+        "eventParams": [
+          1193,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          7200,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 180453,
+      "entry": 180453,
+      "name": "Hive'Regal Glyphed Crystal",
+      "objectType": 2,
+      "stage": "root",
+      "reason": "spell missing",
+      "parentRow": {
+        "id": 1,
+        "event": 61,
+        "eventName": "LINK",
+        "action": 134,
+        "actionName": "INVOKER_CAST",
+        "target": 7,
+        "eventParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          24807,
+          2,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 1,
+        "event": 61,
+        "eventName": "LINK",
+        "action": 134,
+        "actionName": "INVOKER_CAST",
+        "target": 7,
+        "eventParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          24807,
+          2,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 180454,
+      "entry": 180454,
+      "name": "Hive'Ashi Glyphed Crystal",
+      "objectType": 2,
+      "stage": "root",
+      "reason": "spell missing",
+      "parentRow": {
+        "id": 1,
+        "event": 61,
+        "eventName": "LINK",
+        "action": 134,
+        "actionName": "INVOKER_CAST",
+        "target": 7,
+        "eventParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          24806,
+          2,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 1,
+        "event": 61,
+        "eventName": "LINK",
+        "action": 134,
+        "actionName": "INVOKER_CAST",
+        "target": 7,
+        "eventParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          24806,
+          2,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 180455,
+      "entry": 180455,
+      "name": "Hive'Zora Glyphed Crystal",
+      "objectType": 2,
+      "stage": "root",
+      "reason": "spell missing",
+      "parentRow": {
+        "id": 1,
+        "event": 61,
+        "eventName": "LINK",
+        "action": 134,
+        "actionName": "INVOKER_CAST",
+        "target": 7,
+        "eventParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          24805,
+          2,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 1,
+        "event": 61,
+        "eventName": "LINK",
+        "action": 134,
+        "actionName": "INVOKER_CAST",
+        "target": 7,
+        "eventParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          24805,
+          2,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 180665,
+      "entry": 180665,
+      "name": "Draconic for Dummies",
+      "objectType": 2,
+      "stage": "root",
+      "reason": "spell missing",
+      "parentRow": {
+        "id": 0,
+        "event": 62,
+        "eventName": "GOSSIP_SELECT",
+        "action": 134,
+        "actionName": "INVOKER_CAST",
+        "target": 7,
+        "eventParams": [
+          6669,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          25764,
+          2,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 62,
+        "eventName": "GOSSIP_SELECT",
+        "action": 134,
+        "actionName": "INVOKER_CAST",
+        "target": 7,
+        "eventParams": [
+          6669,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          25764,
+          2,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 180666,
+      "entry": 180666,
+      "name": "Draconic for Dummies",
+      "objectType": 2,
+      "stage": "root",
+      "reason": "spell missing",
+      "parentRow": {
+        "id": 0,
+        "event": 62,
+        "eventName": "GOSSIP_SELECT",
+        "action": 134,
+        "actionName": "INVOKER_CAST",
+        "target": 7,
+        "eventParams": [
+          6670,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          25765,
+          2,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 62,
+        "eventName": "GOSSIP_SELECT",
+        "action": 134,
+        "actionName": "INVOKER_CAST",
+        "target": 7,
+        "eventParams": [
+          6670,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          25765,
+          2,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 181582,
+      "entry": 181582,
+      "name": "Kaliri Nest",
+      "objectType": 10,
+      "stage": "root",
+      "reason": "unsupported action parameters",
+      "parentRow": {
+        "id": 1,
+        "event": 61,
+        "eventName": "LINK",
+        "action": 41,
+        "actionName": "FORCE_DESPAWN",
+        "target": 1,
+        "eventParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 1,
+        "event": 61,
+        "eventName": "LINK",
+        "action": 41,
+        "actionName": "FORCE_DESPAWN",
+        "target": 1,
+        "eventParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 181699,
+      "entry": 181699,
+      "name": "Barrel of Filth",
+      "objectType": 10,
+      "stage": "root",
+      "reason": "unsupported cast target",
+      "parentRow": {
+        "id": 21,
+        "event": 61,
+        "eventName": "LINK",
+        "action": 11,
+        "actionName": "CAST",
+        "target": 1,
+        "eventParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          69657,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 21,
+        "event": 61,
+        "eventName": "LINK",
+        "action": 11,
+        "actionName": "CAST",
+        "target": 1,
+        "eventParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          69657,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 182196,
+      "entry": 182196,
+      "name": "Arcane Container",
+      "objectType": 10,
+      "stage": "root",
+      "reason": "unsupported event",
+      "parentRow": {
+        "id": 0,
+        "event": 71,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 12,
+        "actionName": "SUMMON_CREATURE",
+        "target": 8,
+        "eventParams": [
+          14592,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          22890,
+          4,
+          300000,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 71,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 12,
+        "actionName": "SUMMON_CREATURE",
+        "target": 8,
+        "eventParams": [
+          14592,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          22890,
+          4,
+          300000,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 182197,
+      "entry": 182197,
+      "name": "Arcane Container",
+      "objectType": 10,
+      "stage": "root",
+      "reason": "unsupported event",
+      "parentRow": {
+        "id": 0,
+        "event": 71,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 12,
+        "actionName": "SUMMON_CREATURE",
+        "target": 8,
+        "eventParams": [
+          14593,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          22891,
+          4,
+          300000,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 71,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 12,
+        "actionName": "SUMMON_CREATURE",
+        "target": 8,
+        "eventParams": [
+          14593,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          22891,
+          4,
+          300000,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 182198,
+      "entry": 182198,
+      "name": "Arcane Container",
+      "objectType": 10,
+      "stage": "root",
+      "reason": "unsupported event",
+      "parentRow": {
+        "id": 0,
+        "event": 71,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 12,
+        "actionName": "SUMMON_CREATURE",
+        "target": 8,
+        "eventParams": [
+          14595,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          22892,
+          4,
+          300000,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 71,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 12,
+        "actionName": "SUMMON_CREATURE",
+        "target": 8,
+        "eventParams": [
+          14595,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          22892,
+          4,
+          300000,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 182589,
+      "entry": 182589,
+      "name": "Barrel",
+      "objectType": 10,
+      "stage": "root",
+      "reason": "unsupported event",
+      "parentRow": {
+        "id": 0,
+        "event": 8,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 34,
+        "actionName": "SET_INST_DATA",
+        "target": 1,
+        "eventParams": [
+          32744,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          10,
+          1,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 8,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 34,
+        "actionName": "SET_INST_DATA",
+        "target": 1,
+        "eventParams": [
+          32744,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          10,
+          1,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 182935,
+      "entry": 182935,
+      "name": "Rune of Spite",
+      "objectType": 10,
+      "stage": "root",
+      "reason": "unsupported event",
+      "parentRow": {
+        "id": 0,
+        "event": 8,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 99,
+        "actionName": "SET_GO_LOOT_STATE",
+        "target": 20,
+        "eventParams": [
+          35739,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          3,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          184656,
+          10,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 8,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 99,
+        "actionName": "SET_GO_LOOT_STATE",
+        "target": 20,
+        "eventParams": [
+          35739,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          3,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          184656,
+          10,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 184289,
+      "entry": 184289,
+      "name": "Portal Kruul",
+      "objectType": 10,
+      "stage": "root",
+      "reason": "spell missing",
+      "parentRow": {
+        "id": 0,
+        "event": 70,
+        "eventName": "GO_STATE_CHANGED",
+        "action": 11,
+        "actionName": "CAST",
+        "target": 19,
+        "eventParams": [
+          2,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          34386,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          19652,
+          10,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 70,
+        "eventName": "GO_STATE_CHANGED",
+        "action": 11,
+        "actionName": "CAST",
+        "target": 19,
+        "eventParams": [
+          2,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          34386,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          19652,
+          10,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 184290,
+      "entry": 184290,
+      "name": "Portal Xilus",
+      "objectType": 10,
+      "stage": "root",
+      "reason": "spell missing",
+      "parentRow": {
+        "id": 0,
+        "event": 70,
+        "eventName": "GO_STATE_CHANGED",
+        "action": 11,
+        "actionName": "CAST",
+        "target": 19,
+        "eventParams": [
+          2,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          34386,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          19717,
+          10,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 70,
+        "eventName": "GO_STATE_CHANGED",
+        "action": 11,
+        "actionName": "CAST",
+        "target": 19,
+        "eventParams": [
+          2,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          34386,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          19717,
+          10,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 184414,
+      "entry": 184414,
+      "name": "Portal Grimh",
+      "objectType": 10,
+      "stage": "root",
+      "reason": "spell missing",
+      "parentRow": {
+        "id": 0,
+        "event": 70,
+        "eventName": "GO_STATE_CHANGED",
+        "action": 11,
+        "actionName": "CAST",
+        "target": 19,
+        "eventParams": [
+          2,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          34386,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          19652,
+          10,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 70,
+        "eventName": "GO_STATE_CHANGED",
+        "action": 11,
+        "actionName": "CAST",
+        "target": 19,
+        "eventParams": [
+          2,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          34386,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          19652,
+          10,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 184415,
+      "entry": 184415,
+      "name": "Portal Kaalez",
+      "objectType": 10,
+      "stage": "root",
+      "reason": "spell missing",
+      "parentRow": {
+        "id": 0,
+        "event": 70,
+        "eventName": "GO_STATE_CHANGED",
+        "action": 11,
+        "actionName": "CAST",
+        "target": 19,
+        "eventParams": [
+          2,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          34386,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          19717,
+          10,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 70,
+        "eventName": "GO_STATE_CHANGED",
+        "action": 11,
+        "actionName": "CAST",
+        "target": 19,
+        "eventParams": [
+          2,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          34386,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          19717,
+          10,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 184568,
+      "entry": 184568,
+      "name": "Lady Vashj Bridge Console",
+      "objectType": 0,
+      "stage": "root",
+      "reason": "unsupported target",
+      "parentRow": {
+        "id": 0,
+        "event": 64,
+        "eventName": "GOSSIP_HELLO",
+        "action": 9,
+        "actionName": "ACTIVATE_GAMEOBJECT",
+        "target": 205,
+        "eventParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          26,
+          2,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 64,
+        "eventName": "GOSSIP_HELLO",
+        "action": 9,
+        "actionName": "ACTIVATE_GAMEOBJECT",
+        "target": 205,
+        "eventParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          26,
+          2,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 184867,
+      "entry": 184867,
+      "name": "Nether Drake Egg",
+      "objectType": 10,
+      "stage": "root",
+      "reason": "unsupported event parameters",
+      "parentRow": {
+        "id": 0,
+        "event": 64,
+        "eventName": "GOSSIP_HELLO",
+        "action": 12,
+        "actionName": "SUMMON_CREATURE",
+        "target": 1,
+        "eventParams": [
+          3,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          20021,
+          4,
+          30000,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 64,
+        "eventName": "GOSSIP_HELLO",
+        "action": 12,
+        "actionName": "SUMMON_CREATURE",
+        "target": 1,
+        "eventParams": [
+          3,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          20021,
+          4,
+          30000,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 184906,
+      "entry": 184906,
+      "name": "Power Converter",
+      "objectType": 10,
+      "stage": "root",
+      "reason": "unsupported action parameters",
+      "parentRow": {
+        "id": 0,
+        "event": 70,
+        "eventName": "GO_STATE_CHANGED",
+        "action": 41,
+        "actionName": "FORCE_DESPAWN",
+        "target": 1,
+        "eventParams": [
+          2,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          1000,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 70,
+        "eventName": "GO_STATE_CHANGED",
+        "action": 41,
+        "actionName": "FORCE_DESPAWN",
+        "target": 1,
+        "eventParams": [
+          2,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          1000,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 185051,
+      "entry": 185051,
+      "name": "Shield Generator",
+      "objectType": 0,
+      "stage": "root",
+      "reason": "unsupported event",
+      "parentRow": {
+        "id": 0,
+        "event": 8,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 41,
+        "actionName": "FORCE_DESPAWN",
+        "target": 19,
+        "eventParams": [
+          3366,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          12999,
+          10,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 8,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 41,
+        "actionName": "FORCE_DESPAWN",
+        "target": 19,
+        "eventParams": [
+          3366,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          12999,
+          10,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 185052,
+      "entry": 185052,
+      "name": "Shield Generator",
+      "objectType": 0,
+      "stage": "root",
+      "reason": "unsupported event",
+      "parentRow": {
+        "id": 0,
+        "event": 8,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 41,
+        "actionName": "FORCE_DESPAWN",
+        "target": 19,
+        "eventParams": [
+          3366,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          12999,
+          10,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 8,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 41,
+        "actionName": "FORCE_DESPAWN",
+        "target": 19,
+        "eventParams": [
+          3366,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          12999,
+          10,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 185053,
+      "entry": 185053,
+      "name": "Shield Generator",
+      "objectType": 0,
+      "stage": "root",
+      "reason": "unsupported event",
+      "parentRow": {
+        "id": 0,
+        "event": 8,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 41,
+        "actionName": "FORCE_DESPAWN",
+        "target": 19,
+        "eventParams": [
+          3366,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          12999,
+          10,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 8,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 41,
+        "actionName": "FORCE_DESPAWN",
+        "target": 19,
+        "eventParams": [
+          3366,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          12999,
+          10,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 185054,
+      "entry": 185054,
+      "name": "Shield Generator",
+      "objectType": 0,
+      "stage": "root",
+      "reason": "unsupported event",
+      "parentRow": {
+        "id": 0,
+        "event": 8,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 41,
+        "actionName": "FORCE_DESPAWN",
+        "target": 19,
+        "eventParams": [
+          3366,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          12999,
+          10,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 8,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 41,
+        "actionName": "FORCE_DESPAWN",
+        "target": 19,
+        "eventParams": [
+          3366,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          12999,
+          10,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 185193,
+      "entry": 185193,
+      "name": "Legion Obelisk",
+      "objectType": 10,
+      "stage": "root",
+      "reason": "unsupported action parameters",
+      "parentRow": {
+        "id": 0,
+        "event": 64,
+        "eventName": "GOSSIP_HELLO",
+        "action": 63,
+        "actionName": "SET_COUNTER",
+        "target": 10,
+        "eventParams": [
+          1,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          1,
+          1,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          78759,
+          22422,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 64,
+        "eventName": "GOSSIP_HELLO",
+        "action": 63,
+        "actionName": "SET_COUNTER",
+        "target": 10,
+        "eventParams": [
+          1,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          1,
+          1,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          78759,
+          22422,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 185195,
+      "entry": 185195,
+      "name": "Legion Obelisk",
+      "objectType": 10,
+      "stage": "root",
+      "reason": "unsupported action parameters",
+      "parentRow": {
+        "id": 0,
+        "event": 64,
+        "eventName": "GOSSIP_HELLO",
+        "action": 63,
+        "actionName": "SET_COUNTER",
+        "target": 10,
+        "eventParams": [
+          1,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          1,
+          1,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          78759,
+          22422,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 64,
+        "eventName": "GOSSIP_HELLO",
+        "action": 63,
+        "actionName": "SET_COUNTER",
+        "target": 10,
+        "eventParams": [
+          1,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          1,
+          1,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          78759,
+          22422,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 185196,
+      "entry": 185196,
+      "name": "Legion Obelisk",
+      "objectType": 10,
+      "stage": "root",
+      "reason": "unsupported action parameters",
+      "parentRow": {
+        "id": 0,
+        "event": 64,
+        "eventName": "GOSSIP_HELLO",
+        "action": 63,
+        "actionName": "SET_COUNTER",
+        "target": 10,
+        "eventParams": [
+          1,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          1,
+          1,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          78759,
+          22422,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 64,
+        "eventName": "GOSSIP_HELLO",
+        "action": 63,
+        "actionName": "SET_COUNTER",
+        "target": 10,
+        "eventParams": [
+          1,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          1,
+          1,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          78759,
+          22422,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 185197,
+      "entry": 185197,
+      "name": "Legion Obelisk",
+      "objectType": 10,
+      "stage": "root",
+      "reason": "unsupported action parameters",
+      "parentRow": {
+        "id": 0,
+        "event": 64,
+        "eventName": "GOSSIP_HELLO",
+        "action": 63,
+        "actionName": "SET_COUNTER",
+        "target": 10,
+        "eventParams": [
+          1,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          1,
+          1,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          78759,
+          22422,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 64,
+        "eventName": "GOSSIP_HELLO",
+        "action": 63,
+        "actionName": "SET_COUNTER",
+        "target": 10,
+        "eventParams": [
+          1,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          1,
+          1,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          78759,
+          22422,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 185198,
+      "entry": 185198,
+      "name": "Legion Obelisk",
+      "objectType": 10,
+      "stage": "root",
+      "reason": "unsupported action parameters",
+      "parentRow": {
+        "id": 0,
+        "event": 64,
+        "eventName": "GOSSIP_HELLO",
+        "action": 63,
+        "actionName": "SET_COUNTER",
+        "target": 10,
+        "eventParams": [
+          1,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          1,
+          1,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          78759,
+          22422,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 64,
+        "eventName": "GOSSIP_HELLO",
+        "action": 63,
+        "actionName": "SET_COUNTER",
+        "target": 10,
+        "eventParams": [
+          1,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          1,
+          1,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          78759,
+          22422,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 185500,
+      "entry": 185500,
+      "name": "Bogblossom",
+      "objectType": 10,
+      "stage": "root",
+      "reason": "unsupported action parameters",
+      "parentRow": {
+        "id": 0,
+        "event": 70,
+        "eventName": "GO_STATE_CHANGED",
+        "action": 41,
+        "actionName": "FORCE_DESPAWN",
+        "target": 1,
+        "eventParams": [
+          2,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          1000,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 70,
+        "eventName": "GO_STATE_CHANGED",
+        "action": 41,
+        "actionName": "FORCE_DESPAWN",
+        "target": 1,
+        "eventParams": [
+          2,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          1000,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 185861,
+      "entry": 185861,
+      "name": "Fel Cannonball Stack",
+      "objectType": 10,
+      "stage": "root",
+      "reason": "unsupported action parameters",
+      "parentRow": {
+        "id": 0,
+        "event": 38,
+        "eventName": "DATA_SET",
+        "action": 70,
+        "actionName": "RESPAWN_TARGET",
+        "target": 1,
+        "eventParams": [
+          0,
+          1,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          30,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 38,
+        "eventName": "DATA_SET",
+        "action": 70,
+        "actionName": "RESPAWN_TARGET",
+        "target": 1,
+        "eventParams": [
+          0,
+          1,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          30,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 186403,
+      "entry": 186403,
+      "name": "Whisper Gulch Ore",
+      "objectType": 10,
+      "stage": "root",
+      "reason": "unsupported action",
+      "parentRow": {
+        "id": 0,
+        "event": 38,
+        "eventName": "DATA_SET",
+        "action": 44,
+        "actionName": "UNSUPPORTED_GO_ACTION",
+        "target": 1,
+        "eventParams": [
+          0,
+          1,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          2,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 38,
+        "eventName": "DATA_SET",
+        "action": 44,
+        "actionName": "UNSUPPORTED_GO_ACTION",
+        "target": 1,
+        "eventParams": [
+          0,
+          1,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          2,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 188141,
+      "entry": 188141,
+      "name": "Frozen Phylactery",
+      "objectType": 10,
+      "stage": "root",
+      "reason": "unsupported action parameters",
+      "parentRow": {
+        "id": 0,
+        "event": 64,
+        "eventName": "GOSSIP_HELLO",
+        "action": 41,
+        "actionName": "FORCE_DESPAWN",
+        "target": 1,
+        "eventParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          3000,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 64,
+        "eventName": "GOSSIP_HELLO",
+        "action": 41,
+        "actionName": "FORCE_DESPAWN",
+        "target": 1,
+        "eventParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          3000,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 188165,
+      "entry": 188165,
+      "name": "Doodad_Kael_Explode_FX_Left01",
+      "objectType": 0,
+      "stage": "root",
+      "reason": "unsupported event",
+      "parentRow": {
+        "id": 0,
+        "event": 8,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 118,
+        "actionName": "GO_SET_GO_STATE",
+        "target": 1,
+        "eventParams": [
+          44233,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 8,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 118,
+        "actionName": "GO_SET_GO_STATE",
+        "target": 1,
+        "eventParams": [
+          44233,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 188166,
+      "entry": 188166,
+      "name": "Doodad_Kael_Explode_FX_Right01",
+      "objectType": 0,
+      "stage": "root",
+      "reason": "unsupported event",
+      "parentRow": {
+        "id": 0,
+        "event": 8,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 118,
+        "actionName": "GO_SET_GO_STATE",
+        "target": 1,
+        "eventParams": [
+          44233,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 8,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 118,
+        "actionName": "GO_SET_GO_STATE",
+        "target": 1,
+        "eventParams": [
+          44233,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 188463,
+      "entry": 188463,
+      "name": "Anub'ar Mechanism",
+      "objectType": 10,
+      "stage": "root",
+      "reason": "unsupported action parameters",
+      "parentRow": {
+        "id": 1,
+        "event": 61,
+        "eventName": "LINK",
+        "action": 70,
+        "actionName": "RESPAWN_TARGET",
+        "target": 1,
+        "eventParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          600,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 1,
+        "event": 61,
+        "eventName": "LINK",
+        "action": 70,
+        "actionName": "RESPAWN_TARGET",
+        "target": 1,
+        "eventParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          600,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 188464,
+      "entry": 188464,
+      "name": "Ancient Troll Mummy",
+      "objectType": 5,
+      "stage": "root",
+      "reason": "unsupported action parameters",
+      "parentRow": {
+        "id": 1,
+        "event": 70,
+        "eventName": "GO_STATE_CHANGED",
+        "action": 70,
+        "actionName": "RESPAWN_TARGET",
+        "target": 1,
+        "eventParams": [
+          2,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          120,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 1,
+        "event": 70,
+        "eventName": "GO_STATE_CHANGED",
+        "action": 70,
+        "actionName": "RESPAWN_TARGET",
+        "target": 1,
+        "eventParams": [
+          2,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          120,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 189313,
+      "entry": 189313,
+      "name": "Wolfsbane Root",
+      "objectType": 10,
+      "stage": "root",
+      "reason": "unsupported action parameters",
+      "parentRow": {
+        "id": 0,
+        "event": 70,
+        "eventName": "GO_STATE_CHANGED",
+        "action": 41,
+        "actionName": "FORCE_DESPAWN",
+        "target": 1,
+        "eventParams": [
+          2,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          1000,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 70,
+        "eventName": "GO_STATE_CHANGED",
+        "action": 41,
+        "actionName": "FORCE_DESPAWN",
+        "target": 1,
+        "eventParams": [
+          2,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          1000,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 191123,
+      "entry": 191123,
+      "name": "Convocation Summoning Circle",
+      "objectType": 10,
+      "stage": "root",
+      "reason": "unsupported action",
+      "parentRow": {
+        "id": 1,
+        "event": 61,
+        "eventName": "LINK",
+        "action": 80,
+        "actionName": "TIMED_ACTION_LIST",
+        "target": 1,
+        "eventParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          19112300,
+          2,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 0,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 44,
+        "actionName": "UNSUPPORTED_GO_ACTION",
+        "target": 1,
+        "eventParams": [
+          1000,
+          1000,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          2,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": 19112300
+    },
+    {
+      "owner": 191553,
+      "entry": 191553,
+      "name": "U.D.E.D. Dispenser",
+      "objectType": 2,
+      "stage": "root",
+      "reason": "spell missing",
+      "parentRow": {
+        "id": 1,
+        "event": 61,
+        "eventName": "LINK",
+        "action": 134,
+        "actionName": "INVOKER_CAST",
+        "target": 7,
+        "eventParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          54576,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 1,
+        "event": 61,
+        "eventName": "LINK",
+        "action": 134,
+        "actionName": "INVOKER_CAST",
+        "target": 7,
+        "eventParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          54576,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 191840,
+      "entry": 191840,
+      "name": "Plagued Proto-Drake Egg",
+      "objectType": 10,
+      "stage": "root",
+      "reason": "unsupported event",
+      "parentRow": {
+        "id": 0,
+        "event": 8,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 41,
+        "actionName": "FORCE_DESPAWN",
+        "target": 1,
+        "eventParams": [
+          55647,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 8,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 41,
+        "actionName": "FORCE_DESPAWN",
+        "target": 1,
+        "eventParams": [
+          55647,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 192518,
+      "entry": 192518,
+      "name": "Altar of Slad'ran",
+      "objectType": 1,
+      "stage": "root",
+      "reason": "unsupported action",
+      "parentRow": {
+        "id": 0,
+        "event": 64,
+        "eventName": "GOSSIP_HELLO",
+        "action": 80,
+        "actionName": "TIMED_ACTION_LIST",
+        "target": 1,
+        "eventParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          19251800,
+          2,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 0,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 86,
+        "actionName": "CROSS_CAST",
+        "target": 19,
+        "eventParams": [
+          4000,
+          4000,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          57071,
+          2,
+          19,
+          30298,
+          10,
+          0
+        ],
+        "targetParams": [
+          30298,
+          10,
+          0,
+          0
+        ]
+      },
+      "blockingListId": 19251800
+    },
+    {
+      "owner": 192519,
+      "entry": 192519,
+      "name": "Altar of Moorabi",
+      "objectType": 1,
+      "stage": "root",
+      "reason": "unsupported action",
+      "parentRow": {
+        "id": 0,
+        "event": 64,
+        "eventName": "GOSSIP_HELLO",
+        "action": 80,
+        "actionName": "TIMED_ACTION_LIST",
+        "target": 1,
+        "eventParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          19251900,
+          2,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 0,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 86,
+        "actionName": "CROSS_CAST",
+        "target": 19,
+        "eventParams": [
+          4000,
+          4000,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          57068,
+          2,
+          19,
+          30298,
+          10,
+          0
+        ],
+        "targetParams": [
+          30298,
+          10,
+          0,
+          0
+        ]
+      },
+      "blockingListId": 19251900
+    },
+    {
+      "owner": 192520,
+      "entry": 192520,
+      "name": "Altar of the Drakkari Colossus",
+      "objectType": 1,
+      "stage": "root",
+      "reason": "unsupported action",
+      "parentRow": {
+        "id": 0,
+        "event": 64,
+        "eventName": "GOSSIP_HELLO",
+        "action": 80,
+        "actionName": "TIMED_ACTION_LIST",
+        "target": 1,
+        "eventParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          19252000,
+          2,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 0,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 86,
+        "actionName": "CROSS_CAST",
+        "target": 19,
+        "eventParams": [
+          4000,
+          4000,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          57072,
+          2,
+          19,
+          30298,
+          10,
+          0
+        ],
+        "targetParams": [
+          30298,
+          10,
+          0,
+          0
+        ]
+      },
+      "blockingListId": 19252000
+    },
+    {
+      "owner": 193611,
+      "entry": 193611,
+      "name": "Activation Crystal",
+      "objectType": 0,
+      "stage": "root",
+      "reason": "spell missing",
+      "parentRow": {
+        "id": 0,
+        "event": 64,
+        "eventName": "GOSSIP_HELLO",
+        "action": 134,
+        "actionName": "INVOKER_CAST",
+        "target": 7,
+        "eventParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          57804,
+          2,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 64,
+        "eventName": "GOSSIP_HELLO",
+        "action": 134,
+        "actionName": "INVOKER_CAST",
+        "target": 7,
+        "eventParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          57804,
+          2,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 194537,
+      "entry": 194537,
+      "name": "Sir Wendell's Grave",
+      "objectType": 10,
+      "stage": "root",
+      "reason": "unsupported event",
+      "parentRow": {
+        "id": 0,
+        "event": 71,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 12,
+        "actionName": "SUMMON_CREATURE",
+        "target": 8,
+        "eventParams": [
+          21077,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          33439,
+          3,
+          19000,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 71,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 12,
+        "actionName": "SUMMON_CREATURE",
+        "target": 8,
+        "eventParams": [
+          21077,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          33439,
+          3,
+          19000,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 194538,
+      "entry": 194538,
+      "name": "Connall's Grave",
+      "objectType": 10,
+      "stage": "root",
+      "reason": "unsupported event",
+      "parentRow": {
+        "id": 0,
+        "event": 71,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 12,
+        "actionName": "SUMMON_CREATURE",
+        "target": 8,
+        "eventParams": [
+          21076,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          33457,
+          3,
+          19000,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 71,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 12,
+        "actionName": "SUMMON_CREATURE",
+        "target": 8,
+        "eventParams": [
+          21076,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          33457,
+          3,
+          19000,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 194539,
+      "entry": 194539,
+      "name": "Lorien's Grave",
+      "objectType": 10,
+      "stage": "root",
+      "reason": "unsupported event",
+      "parentRow": {
+        "id": 0,
+        "event": 71,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 12,
+        "actionName": "SUMMON_CREATURE",
+        "target": 8,
+        "eventParams": [
+          21075,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          33455,
+          3,
+          19000,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 71,
+        "eventName": "UNKNOWN_GO_EVENT",
+        "action": 12,
+        "actionName": "SUMMON_CREATURE",
+        "target": 8,
+        "eventParams": [
+          21075,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          33455,
+          3,
+          19000,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 194555,
+      "entry": 194555,
+      "name": "Archivum Console",
+      "objectType": 2,
+      "stage": "root",
+      "reason": "unsupported event flags",
+      "parentRow": {
+        "id": 1,
+        "event": 20,
+        "eventName": "REWARD_QUEST",
+        "action": 80,
+        "actionName": "TIMED_ACTION_LIST",
+        "target": 1,
+        "eventParams": [
+          13817,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          19455500,
+          2,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 1,
+        "event": 20,
+        "eventName": "REWARD_QUEST",
+        "action": 80,
+        "actionName": "TIMED_ACTION_LIST",
+        "target": 1,
+        "eventParams": [
+          13817,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          19455500,
+          2,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 194569,
+      "entry": 194569,
+      "name": "Ulduar Teleporter",
+      "objectType": 10,
+      "stage": "root",
+      "reason": "spell missing",
+      "parentRow": {
+        "id": 3,
+        "event": 62,
+        "eventName": "GOSSIP_SELECT",
+        "action": 11,
+        "actionName": "CAST",
+        "target": 7,
+        "eventParams": [
+          10389,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          64014,
+          2,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 3,
+        "event": 62,
+        "eventName": "GOSSIP_SELECT",
+        "action": 11,
+        "actionName": "CAST",
+        "target": 7,
+        "eventParams": [
+          10389,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          64014,
+          2,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 201295,
+      "entry": 201295,
+      "name": "Pants",
+      "objectType": 10,
+      "stage": "root",
+      "reason": "spell missing",
+      "parentRow": {
+        "id": 0,
+        "event": 64,
+        "eventName": "GOSSIP_HELLO",
+        "action": 134,
+        "actionName": "INVOKER_CAST",
+        "target": 19,
+        "eventParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          69542,
+          2,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          36851,
+          50,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 64,
+        "eventName": "GOSSIP_HELLO",
+        "action": 134,
+        "actionName": "INVOKER_CAST",
+        "target": 19,
+        "eventParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          69542,
+          2,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          36851,
+          50,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 201296,
+      "entry": 201296,
+      "name": "Shirts",
+      "objectType": 10,
+      "stage": "root",
+      "reason": "spell missing",
+      "parentRow": {
+        "id": 0,
+        "event": 64,
+        "eventName": "GOSSIP_HELLO",
+        "action": 134,
+        "actionName": "INVOKER_CAST",
+        "target": 19,
+        "eventParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          69543,
+          2,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          36851,
+          50,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 64,
+        "eventName": "GOSSIP_HELLO",
+        "action": 134,
+        "actionName": "INVOKER_CAST",
+        "target": 19,
+        "eventParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          69543,
+          2,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          36851,
+          50,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 201297,
+      "entry": 201297,
+      "name": "Unmentionables",
+      "objectType": 10,
+      "stage": "root",
+      "reason": "spell missing",
+      "parentRow": {
+        "id": 0,
+        "event": 64,
+        "eventName": "GOSSIP_HELLO",
+        "action": 134,
+        "actionName": "INVOKER_CAST",
+        "target": 19,
+        "eventParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          69544,
+          2,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          36851,
+          50,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 64,
+        "eventName": "GOSSIP_HELLO",
+        "action": 134,
+        "actionName": "INVOKER_CAST",
+        "target": 19,
+        "eventParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          69544,
+          2,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          36851,
+          50,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 201298,
+      "entry": 201298,
+      "name": "Water Bucket",
+      "objectType": 10,
+      "stage": "root",
+      "reason": "spell missing",
+      "parentRow": {
+        "id": 0,
+        "event": 64,
+        "eventName": "GOSSIP_HELLO",
+        "action": 134,
+        "actionName": "INVOKER_CAST",
+        "target": 19,
+        "eventParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          69548,
+          2,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          36851,
+          50,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 64,
+        "eventName": "GOSSIP_HELLO",
+        "action": 134,
+        "actionName": "INVOKER_CAST",
+        "target": 19,
+        "eventParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          69548,
+          2,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          36851,
+          50,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 201299,
+      "entry": 201299,
+      "name": "Unmentionables",
+      "objectType": 10,
+      "stage": "root",
+      "reason": "spell missing",
+      "parentRow": {
+        "id": 0,
+        "event": 64,
+        "eventName": "GOSSIP_HELLO",
+        "action": 134,
+        "actionName": "INVOKER_CAST",
+        "target": 19,
+        "eventParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          69544,
+          2,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          36851,
+          50,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 64,
+        "eventName": "GOSSIP_HELLO",
+        "action": 134,
+        "actionName": "INVOKER_CAST",
+        "target": 19,
+        "eventParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          69544,
+          2,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          36851,
+          50,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 201300,
+      "entry": 201300,
+      "name": "Shirts",
+      "objectType": 10,
+      "stage": "root",
+      "reason": "spell missing",
+      "parentRow": {
+        "id": 0,
+        "event": 64,
+        "eventName": "GOSSIP_HELLO",
+        "action": 134,
+        "actionName": "INVOKER_CAST",
+        "target": 19,
+        "eventParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          69543,
+          2,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          36851,
+          50,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 64,
+        "eventName": "GOSSIP_HELLO",
+        "action": 134,
+        "actionName": "INVOKER_CAST",
+        "target": 19,
+        "eventParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          69543,
+          2,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          36851,
+          50,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 201301,
+      "entry": 201301,
+      "name": "Pants",
+      "objectType": 10,
+      "stage": "root",
+      "reason": "spell missing",
+      "parentRow": {
+        "id": 0,
+        "event": 64,
+        "eventName": "GOSSIP_HELLO",
+        "action": 134,
+        "actionName": "INVOKER_CAST",
+        "target": 19,
+        "eventParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          69542,
+          2,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          36851,
+          50,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 64,
+        "eventName": "GOSSIP_HELLO",
+        "action": 134,
+        "actionName": "INVOKER_CAST",
+        "target": 19,
+        "eventParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          69542,
+          2,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          36851,
+          50,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 201855,
+      "entry": 201855,
+      "name": "Water Bucket",
+      "objectType": 10,
+      "stage": "root",
+      "reason": "spell missing",
+      "parentRow": {
+        "id": 0,
+        "event": 64,
+        "eventName": "GOSSIP_HELLO",
+        "action": 134,
+        "actionName": "INVOKER_CAST",
+        "target": 19,
+        "eventParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          69548,
+          2,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          36851,
+          50,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 64,
+        "eventName": "GOSSIP_HELLO",
+        "action": 134,
+        "actionName": "INVOKER_CAST",
+        "target": 19,
+        "eventParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          69548,
+          2,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          36851,
+          50,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 201931,
+      "entry": 201931,
+      "name": "Pants",
+      "objectType": 10,
+      "stage": "root",
+      "reason": "spell missing",
+      "parentRow": {
+        "id": 0,
+        "event": 64,
+        "eventName": "GOSSIP_HELLO",
+        "action": 134,
+        "actionName": "INVOKER_CAST",
+        "target": 19,
+        "eventParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          69542,
+          2,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          36851,
+          50,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 64,
+        "eventName": "GOSSIP_HELLO",
+        "action": 134,
+        "actionName": "INVOKER_CAST",
+        "target": 19,
+        "eventParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          69542,
+          2,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          36851,
+          50,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 201932,
+      "entry": 201932,
+      "name": "Shirts",
+      "objectType": 10,
+      "stage": "root",
+      "reason": "spell missing",
+      "parentRow": {
+        "id": 0,
+        "event": 64,
+        "eventName": "GOSSIP_HELLO",
+        "action": 134,
+        "actionName": "INVOKER_CAST",
+        "target": 19,
+        "eventParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          69543,
+          2,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          36851,
+          50,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 64,
+        "eventName": "GOSSIP_HELLO",
+        "action": 134,
+        "actionName": "INVOKER_CAST",
+        "target": 19,
+        "eventParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          69543,
+          2,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          36851,
+          50,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 201933,
+      "entry": 201933,
+      "name": "Unmentionables",
+      "objectType": 10,
+      "stage": "root",
+      "reason": "spell missing",
+      "parentRow": {
+        "id": 0,
+        "event": 64,
+        "eventName": "GOSSIP_HELLO",
+        "action": 134,
+        "actionName": "INVOKER_CAST",
+        "target": 19,
+        "eventParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          69544,
+          2,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          36851,
+          50,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 64,
+        "eventName": "GOSSIP_HELLO",
+        "action": 134,
+        "actionName": "INVOKER_CAST",
+        "target": 19,
+        "eventParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          69544,
+          2,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          36851,
+          50,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    },
+    {
+      "owner": 202443,
+      "entry": 202443,
+      "name": "Dedication of Honor",
+      "objectType": 10,
+      "stage": "root",
+      "reason": "object row condition",
+      "parentRow": {
+        "id": 0,
+        "event": 64,
+        "eventName": "GOSSIP_HELLO",
+        "action": 64,
+        "actionName": "STORE_TARGET_LIST",
+        "target": 7,
+        "eventParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          1,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingRow": {
+        "id": 0,
+        "event": 64,
+        "eventName": "GOSSIP_HELLO",
+        "action": 64,
+        "actionName": "STORE_TARGET_LIST",
+        "target": 7,
+        "eventParams": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionParams": [
+          1,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "targetParams": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "blockingListId": null
+    }
+  ]
+}

@@ -15,6 +15,7 @@
 #include "rendering/character_renderer.hpp"
 #include "rendering/wmo_renderer.hpp"
 #include "rendering/m2_renderer.hpp"
+#include "rendering/placement_transform.hpp"
 #include "audio/npc_voice_manager.hpp"
 #include "pipeline/m2_loader.hpp"
 #include "pipeline/wmo_loader.hpp"
@@ -40,6 +41,8 @@
 
 namespace wowee {
 namespace core {
+
+constexpr uint32_t kGuildTabardDisplayId = 20621; // 4.1071 item 5976 Guild Tabard's ItemDisplayInfo
 
 namespace {
 // The bare geoset ids, the group arithmetic and the appearance key all live in
@@ -820,6 +823,12 @@ void EntitySpawner::setOnlinePlayerEquipment(uint64_t guid,
         }
     }
 
+    // a guild member wearing the Guild Tabard (its display, 20621) shows the guild's emblem.
+    if (std::array<uint8_t,5> emblem{}; gameHandler_ &&
+        std::find(displayInfoIds.begin(), displayInfoIds.end(), kGuildTabardDisplayId) != displayInfoIds.end() &&
+        gameHandler_->guildEmblemOf(guid, emblem))
+        pipeline::appendGuildTabardLayers(*assetManager_, emblem, regionLayers);
+
     const auto slotsIt = playerTextureSlotsByModelId_.find(st.modelId);
     if (slotsIt == playerTextureSlotsByModelId_.end()) return;
     const PlayerTextureSlots& slots = slotsIt->second;
@@ -989,6 +998,14 @@ std::string EntitySpawner::transportModelPath(uint32_t entry, uint32_t displayId
         return "World\\Generic\\Gnome\\Passive Doodads\\Subway\\SubwayCar.m2";
     }
     return "";
+}
+
+glm::vec3 EntitySpawner::gameObjectPlacementEuler(uint64_t guid, float renderYaw, bool wmo) const {
+    const auto it = gameObjectRotations_.find(guid);
+    if (it == gameObjectRotations_.end()) return glm::vec3(0.0f, 0.0f, renderYaw);
+    // P16 the M2 game object's yaw is the server orientation, the WMO one's the canonical (server - 90 degrees).
+    return rendering::placementEulerFromRotation(it->second.x, it->second.y, it->second.z, it->second.w,
+                                                 wmo ? -1.57079632679f : 0.0f);
 }
 
 void EntitySpawner::spawnOnlineGameObject(uint64_t guid, uint32_t entry, uint32_t displayId, float x, float y, float z, float orientation, float scale) {
@@ -1165,7 +1182,7 @@ void EntitySpawner::spawnOnlineGameObject(uint64_t guid, uint32_t entry, uint32_
 
         if (loadedAsWmo) {
             uint32_t instanceId = wmoRenderer->createInstance(modelId, renderPos,
-                glm::vec3(0.0f, 0.0f, renderYawWmo), scale);
+                gameObjectPlacementEuler(guid, renderYawWmo, true), scale);
             if (instanceId == 0) {
                 LOG_WARNING("Failed to create gameobject WMO instance for guid 0x", std::hex, guid, std::dec);
                 return;
@@ -1307,7 +1324,7 @@ void EntitySpawner::spawnOnlineGameObject(uint64_t guid, uint32_t entry, uint32_
         }
 
         uint32_t instanceId = m2Renderer->createInstance(modelId, renderPos,
-            glm::vec3(0.0f, 0.0f, renderYawM2go), scale);
+            gameObjectPlacementEuler(guid, renderYawM2go, false), scale);
         if (instanceId == 0) {
             LOG_WARNING("Gameobject instance allocation deferred for five seconds: guid=0x",
                         std::hex, guid, std::dec, " display=", displayId);

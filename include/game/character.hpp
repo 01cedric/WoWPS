@@ -133,6 +133,20 @@ struct Character {
 
     // State
     uint32_t flags;             // Character flags (PvP, dead, etc.)
+    // WotLK SMSG_CHAR_ENUM: the uint32 after the flags (AzerothCore Player::BuildEnumData, CHAR_CUSTOMIZE_FLAG_*).
+    uint32_t customizeFlags = 0;
+
+    // AzerothCore Player.cpp: CHARACTER_FLAG_RENAME (AT_LOGIN_RENAME) and CHAR_CUSTOMIZE_FLAG_CUSTOMIZE
+    // (AT_LOGIN_CUSTOMIZE). The 3.3.5a client asks for a new name / appearance instead of logging such a character in.
+    static constexpr uint32_t kFlagRename = 0x00004000;
+    static constexpr uint32_t kCustomizeFlagCustomize = 0x00000001;
+    [[nodiscard]] bool needsRename() const { return (flags & kFlagRename) != 0; }
+    [[nodiscard]] bool needsCustomize() const { return (customizeFlags & kCustomizeFlagCustomize) != 0; }
+    // CHAR_CUSTOMIZE_FLAG_FACTION (AT_LOGIN_CHANGE_FACTION) and CHAR_CUSTOMIZE_FLAG_RACE (AT_LOGIN_CHANGE_RACE).
+    static constexpr uint32_t kCustomizeFlagFaction = 0x00010000;
+    static constexpr uint32_t kCustomizeFlagRace = 0x00100000;
+    [[nodiscard]] bool needsFactionChange() const { return (customizeFlags & kCustomizeFlagFaction) != 0; }
+    [[nodiscard]] bool needsRaceChange() const { return (customizeFlags & kCustomizeFlagRace) != 0; }
 
     // Optional data
     PetData pet;                                // Pet information (if exists)

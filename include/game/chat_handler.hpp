@@ -37,9 +37,21 @@ public:
     void sendTextEmote(uint32_t textEmoteId, uint64_t targetGuid = 0);
     void joinChannel(const std::string& channelName, const std::string& password = "");
     void leaveChannel(const std::string& channelName);
+    /// 4.857 the local realm's answer to a join or leave (YOU_JOINED / YOU_LEFT).
+    void applyLocalChannelNotify(bool joined, const std::string& channelName);
+    /// 4.1887 the local realm's other SMSG_CHANNEL_NOTIFY types (Channel.cpp's moderation): the type, the player it
+    /// names (actorIsSelf when that is this character) and its extra field (a second name, or the mode flags).
+    void applyLocalChannelNotice(uint8_t type, const std::string& channelName, const std::string& actorName,
+                                 bool actorIsSelf, const std::string& extra);
     /// Ask the server for a channel's members; the answer arrives as
     /// SMSG_CHANNEL_LIST and fires CHANNEL_ROSTER_UPDATE.
     void requestChannelList(const std::string& channelName);
+    void requestChannelMemberCount(const std::string& channelName);  // 4.1966 CMSG_GET_CHANNEL_MEMBER_COUNT
+    void requestChannelDisplayList(const std::string& channelName);
+    /// P20 the channel pane's watched channel: CMSG_SET_CHANNEL_WATCH (an empty name only clears the watch) and
+    /// CMSG_CLEAR_CHANNEL_WATCH; AzerothCore sends SMSG_USERLIST_ADD/REMOVE/UPDATE to a channel's watchers only.
+    void setChannelWatch(const std::string& channelName);
+    void clearChannelWatch();
     [[nodiscard]] std::string getChannelByIndex(int index) const;
     [[nodiscard]] int getChannelIndex(const std::string& channelName) const;
     [[nodiscard]] const std::vector<std::string>& getJoinedChannels() const { return joinedChannels_; }
@@ -90,6 +102,8 @@ public:
     void submitGmTicket(const std::string& text);
     /// Replace the text of the ticket already open.
     void updateGmTicket(const std::string& text);
+    /// 4.1906 GMReportLag(type): CMSG_GM_REPORT_LAG with where the player stands (HandleReportLag).
+    void reportGmLag(uint32_t lagType);
 
     /// Release the lines held for `guid`, now that its name is known.
     void flushChatAwaitingName(uint64_t guid);
@@ -109,6 +123,7 @@ public:
     ChatAutoJoin chatAutoJoin;
 
 private:
+    std::string watchedChannel_;  // P20 the channel CMSG_SET_CHANNEL_WATCH last named
     /// A chat line waiting for its sender's name. See deliverChatMessage.
     struct ChatAwaitingName {
         MessageChatData data;

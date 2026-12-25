@@ -12,7 +12,8 @@
     {"id": 1, "entry": 51, "mapId": 0, "x": 0, "y": 0, "z": 0, "requiredPhaseMask": 1}
   ],
   "quests": [
-    {"id": 1, "title": "Hear the announcement", "giverEntry": 51, "turnInEntry": 51, "objectives": []}
+    {"id": 1, "title": "Hear the announcement", "giverEntry": 51, "turnInEntry": 51, "objectives": []},
+    {"id": 2, "title": "Join the invasion", "giverEntry": 51, "turnInEntry": 51, "giverEvent": 700, "objectives": []}
   ],
   "scriptActions": [
     {"id": 100, "action": "spawn", "actorId": 100, "npcEntry": 50, "mapId": 0,

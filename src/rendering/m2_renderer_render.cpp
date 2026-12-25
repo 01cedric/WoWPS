@@ -1,3 +1,4 @@
+#include "rendering/world_visibility.hpp"
 #include "core/future_wait_guard.hpp"
 #include "rendering/shadow_instances.hpp"
 #include "rendering/m2_shadow_slice.hpp"
@@ -702,9 +703,17 @@ void M2Renderer::update(float deltaTime, const glm::vec3& cameraPos, const glm::
         const glm::vec3 d=instance.position-cachedCamPos_;
         return (model.isInstancePortal || model.isSpellEffect) && glm::dot(d,d)<80.f*80.f;
     };
-    std::stable_sort(particleInstanceIndices_.begin(),particleInstanceIndices_.end(),
-        [&](size_t a,size_t b){return effectPriority(a)>effectPriority(b);});
-    const size_t protectedCount=std::count_if(particleInstanceIndices_.begin(),particleInstanceIndices_.end(),effectPriority);
+    // one pass instead of a stable_sort (a temporary buffer and two
+    // priority evaluations per compare) plus a count: the prioritized
+    // emitters first, each group in its original order - the same result.
+    static thread_local std::vector<size_t> deferredEmitters;
+    deferredEmitters.clear();
+    size_t protectedCount=0;
+    for(const size_t idx:particleInstanceIndices_) {
+        if(effectPriority(idx))particleInstanceIndices_[protectedCount++]=idx;
+        else deferredEmitters.push_back(idx);
+    }
+    std::copy(deferredEmitters.begin(),deferredEmitters.end(),particleInstanceIndices_.begin()+std::ptrdiff_t(protectedCount));
     const size_t baseShare=particleInstanceShare_;
     size_t emittersThisFrame = 0;
     for (size_t idx : particleInstanceIndices_) {
@@ -943,22 +952,22 @@ void M2Renderer::dispatchCullCompute(VkCommandBuffer cmd, uint32_t frameIndex, c
     const bool useHiZ = (cullHiZPipeline_ != VK_NULL_HANDLE)
                      && hizSystem_ && hizSystem_->isReady();
     if (useHiZ) {
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cullHiZPipeline_);
+        countedCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cullHiZPipeline_);
         // Set 0: cull UBO + input/output SSBOs
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+        countedCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                                 cullHiZPipelineLayout_, 0, 1, &cullSet_[frameIndex], 0, nullptr);
         // Set 1: HiZ pyramid sampler
         VkDescriptorSet hizSet = hizSystem_->getDescriptorSet(frameIndex);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+        countedCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                                 cullHiZPipelineLayout_, 1, 1, &hizSet, 0, nullptr);
     } else {
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cullPipeline_);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+        countedCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cullPipeline_);
+        countedCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                                 cullPipelineLayout_, 0, 1, &cullSet_[frameIndex], 0, nullptr);
     }
 
     const uint32_t groupCount = (numInstances + 63) / 64;
-    vkCmdDispatch(cmd, groupCount, 1, 1);
+    countedCmdDispatch(cmd, groupCount, 1, 1);
 
     // Make writes available to the host after this frame's fence signals. The
     // CPU invalidates and reads them when this frame slot is reused.
@@ -992,9 +1001,9 @@ bool M2Renderer::ensureInstanceCapacity(uint32_t frameIndex, uint64_t required) 
     ::VkBuffer buffer = VK_NULL_HANDLE;
     VmaAllocation allocation = VK_NULL_HANDLE;
     const auto allocator = vkCtx_->getAllocator();
-    const VkResult result = vmaCreateBuffer(allocator, &bci, &aci, &buffer, &allocation, &info);
+    const VkResult result = trackedVmaCreateBuffer(allocator, &bci, &aci, &buffer, &allocation, &info);
     if (result != VK_SUCCESS || !buffer || !allocation || !info.pMappedData) {
-        if (buffer || allocation) vmaDestroyBuffer(allocator, buffer, allocation);
+        if (buffer || allocation) trackedVmaDestroyBuffer(allocator, buffer, allocation);
         LOG_ERROR("M2 instance storage: growth failed bytes=", bci.size, " result=", int(result));
         return false;
     }
@@ -1007,7 +1016,7 @@ bool M2Renderer::ensureInstanceCapacity(uint32_t frameIndex, uint64_t required) 
     write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     write.pBufferInfo = &bi;
     vkUpdateDescriptorSets(vkCtx_->getDevice(), 1, &write, 0, nullptr);
-    vmaDestroyBuffer(allocator, instanceBuffer_[frameIndex], instanceAlloc_[frameIndex]);
+    trackedVmaDestroyBuffer(allocator, instanceBuffer_[frameIndex], instanceAlloc_[frameIndex]);
     instanceBuffer_[frameIndex] = buffer;
     instanceAlloc_[frameIndex] = allocation;
     instanceMapped_[frameIndex] = info.pMappedData;
@@ -1016,7 +1025,58 @@ bool M2Renderer::ensureInstanceCapacity(uint32_t frameIndex, uint64_t required) 
     return true;
 }
 
+// Push constants now carry per-batch data only; per-instance data is in instance SSBO.
+struct M2PushConstants {
+    int32_t texCoordSet;        // UV set index (0 or 1)
+    int32_t isFoliage;          // -1 = sky, 0 = none, 1 = wind foliage, 2 = ground clutter
+    int32_t instanceDataOffset; // Base index into instance SSBO for this draw group
+    float swayRefHeight;        // Model-space height the wind normalises against
+    float swayAmp;              // Wind amplitude scale; 1.0 = the tree-sized default
+    float plantHeight;          // The model's own height, for the player brush
+};
+
+// Fill the sway half of the push constants for one model.
+//
+// Two modes, and the split is about who owns the idle motion. Ground clutter
+// plays a sequence of its own, so mode 2 asks the shader for the player
+// brush and no wind - two swings of one plant at two rates reads as a
+// glitch. Everything else the wind picks up has its animation disabled by
+// the classifier and gets mode 1, wind and brush both.
+//
+// The wind itself was written for trees: it normalised height against 20
+// yards and displaced by an absolute number of model units, so a one-yard
+// tuft travelled a fraction of a millimetre. Every model normalises against
+// its own height now, with an amplitude interpolated between the two ends
+// rather than switched at a threshold - a bush a foot taller than its
+// neighbour should not sway ten times less. Both ends reproduce the numbers
+// that were there: a 20-yard tree still throws 0.35 model units at the tip.
+static void fillSway(M2PushConstants& pc, const M2ModelGPU& mdl, bool sky) {
+    pc.swayRefHeight = 20.0f;
+    pc.swayAmp = 1.0f;
+    pc.plantHeight = 0.0f;
+    if (sky || !mdl.shadowWindFoliage) {
+        pc.isFoliage = sky ? -1 : 0;
+        return;
+    }
+    pc.isFoliage = mdl.isGroundDetail ? 2 : 1;
+
+    // Height above the model's own base, not above the origin: a few
+    // detail doodads sit with geometry below z=0.
+    const float height = std::max(mdl.boundMax.z - std::min(mdl.boundMin.z, 0.0f), 0.05f);
+    pc.plantHeight = height;
+    pc.swayRefHeight = height;
+
+    // How far the tip travels as a fraction of the plant's own height:
+    // about a tenth for grass, a fiftieth for a tree, and the blend between
+    // them for everything in the middle. 0.35 is the trunk layer's throw in
+    // the shader, so dividing by it turns a fraction back into that scale.
+    const float t = std::clamp((height - 1.0f) / 19.0f, 0.0f, 1.0f);
+    const float relativeThrow = 0.105f + (0.0175f - 0.105f) * t;
+    pc.swayAmp = relativeThrow * height / 0.35f;
+}
+
 void M2Renderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const Camera& camera) {
+    blendedPassPending_ = false; // 4.1500 a skipped render leaves no stale deferred pass
     lastVisibilityTestCount_ = 0;
     lastClusterSkippedCount_ = 0;
     if (instances.empty() || !opaquePipeline_) {
@@ -1194,6 +1254,7 @@ void M2Renderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const 
 
     const uint32_t totalInstances = static_cast<uint32_t>(instances.size());
     firstFrameStage("M2 first frame: visibility begin");
+    const float verticalScale=worldVisibility.projectionScale;
     auto classifyRange = [&](std::vector<VisibleEntry>& opaque,
                              std::vector<VisibleEntry>& transparent,
                              uint32_t begin, uint32_t end) {
@@ -1248,6 +1309,13 @@ void M2Renderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const 
                 if (distSq > effectiveMaxDistSq) continue;
                 float paddedRadius = instance.cachedPaddedRadius;
                 if (paddedRadius > 0.0f && !frustum.intersectsSphere(instance.cachedCullCenter, paddedRadius)) continue;
+#ifdef WOWEE_PS4
+                if (worldVisibility.owner && !instance.isGameObject && !instance.cachedHasAnimation &&
+                    !instance.cachedIsInstancePortal && !instance.cachedHasParticleEmitters &&
+                    !instance.cachedIsLightBeam && !instance.cachedIsSkyBird && !instance.cachedIsTransportDoodad &&
+                    instance.cachedModel && !instance.cachedModel->isSpellEffect &&
+                    worldVisibility.hiddenSphere(instance.cachedCullCenter,paddedRadius)) continue;
+#endif
             }
 
             if (instance.cachedIsSkyBird && instance.cachedHasAnimation && !instance.cachedDisableAnimation) {
@@ -1390,55 +1458,7 @@ void M2Renderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const 
     VkPipeline currentPipeline = VK_NULL_HANDLE;
     VkDescriptorSet currentMaterialSet = VK_NULL_HANDLE;
 
-    // Push constants now carry per-batch data only; per-instance data is in instance SSBO.
-    struct M2PushConstants {
-        int32_t texCoordSet;        // UV set index (0 or 1)
-        int32_t isFoliage;          // -1 = sky, 0 = none, 1 = wind foliage, 2 = ground clutter
-        int32_t instanceDataOffset; // Base index into instance SSBO for this draw group
-        float swayRefHeight;        // Model-space height the wind normalises against
-        float swayAmp;              // Wind amplitude scale; 1.0 = the tree-sized default
-        float plantHeight;          // The model's own height, for the player brush
-    };
-
-    // Fill the sway half of the push constants for one model.
-    //
-    // Two modes, and the split is about who owns the idle motion. Ground clutter
-    // plays a sequence of its own, so mode 2 asks the shader for the player
-    // brush and no wind - two swings of one plant at two rates reads as a
-    // glitch. Everything else the wind picks up has its animation disabled by
-    // the classifier and gets mode 1, wind and brush both.
-    //
-    // The wind itself was written for trees: it normalised height against 20
-    // yards and displaced by an absolute number of model units, so a one-yard
-    // tuft travelled a fraction of a millimetre. Every model normalises against
-    // its own height now, with an amplitude interpolated between the two ends
-    // rather than switched at a threshold - a bush a foot taller than its
-    // neighbour should not sway ten times less. Both ends reproduce the numbers
-    // that were there: a 20-yard tree still throws 0.35 model units at the tip.
-    auto fillSway = [](M2PushConstants& pc, const M2ModelGPU& mdl, bool sky) {
-        pc.swayRefHeight = 20.0f;
-        pc.swayAmp = 1.0f;
-        pc.plantHeight = 0.0f;
-        if (sky || !mdl.shadowWindFoliage) {
-            pc.isFoliage = sky ? -1 : 0;
-            return;
-        }
-        pc.isFoliage = mdl.isGroundDetail ? 2 : 1;
-
-        // Height above the model's own base, not above the origin: a few
-        // detail doodads sit with geometry below z=0.
-        const float height = std::max(mdl.boundMax.z - std::min(mdl.boundMin.z, 0.0f), 0.05f);
-        pc.plantHeight = height;
-        pc.swayRefHeight = height;
-
-        // How far the tip travels as a fraction of the plant's own height:
-        // about a tenth for grass, a fiftieth for a tree, and the blend between
-        // them for everything in the middle. 0.35 is the trunk layer's throw in
-        // the shader, so dividing by it turns a fraction back into that scale.
-        const float t = std::clamp((height - 1.0f) / 19.0f, 0.0f, 1.0f);
-        const float relativeThrow = 0.105f + (0.0175f - 0.105f) * t;
-        pc.swayAmp = relativeThrow * height / 0.35f;
-    };
+    // M2PushConstants and fillSway are file-scope (shared with recordBlendedPass).
 
     // What is left of a portal once it is too far away to be a portal.
     //
@@ -1496,26 +1516,26 @@ void M2Renderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const 
     }
 
     // Bind per-frame descriptor set (set 0) - shared across all draws
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+    countedCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                             pipelineLayout_, 0, 1, &perFrameSet, 0, nullptr);
 
     // Start with opaque pipeline
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, opaquePipeline_);
+    countedCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, opaquePipeline_);
     currentPipeline = opaquePipeline_;
 
     // Bind dummy bone set (set 2) so non-animated draws have a valid binding.
     // Bind mega bone SSBO instead - all instances index into one buffer via boneBase.
     if (megaBoneSet_[frameIndex]) {
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+        countedCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                 pipelineLayout_, 2, 1, &megaBoneSet_[frameIndex], 0, nullptr);
     } else if (dummyBoneSet_) {
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+        countedCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                 pipelineLayout_, 2, 1, &dummyBoneSet_, 0, nullptr);
     }
 
     // Bind instance data SSBO (set 3) - per-instance transforms, fade, bones
     if (instanceSet_[frameIndex]) {
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+        countedCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                 pipelineLayout_, 3, 1, &instanceSet_[frameIndex], 0, nullptr);
     }
 
@@ -1601,12 +1621,8 @@ void M2Renderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const 
                 if (needsBones && instance.megaBoneOffset == 0) continue;
 
                 // LOD selection
-                uint16_t desiredLOD = 0;
-                if (entry.distSq > 150.0f * 150.0f) desiredLOD = 3;
-                else if (entry.distSq > 80.0f * 80.0f) desiredLOD = 2;
-                else if (entry.distSq > 40.0f * 40.0f) desiredLOD = 1;
-                uint16_t targetLOD = desiredLOD;
-                if (desiredLOD > 0 && !(model.availableLODs & (1u << desiredLOD))) targetLOD = 0;
+                const uint16_t targetLOD = worldDetailLevel(entry.distSq,instance.cachedVisualRadius,
+                    verticalScale,model.availableLODs);
 
                 pending.push_back({.instanceIdx = entry.index, .fadeAlpha = instanceFadeAlpha, .useBones = needsBones, .targetLOD = targetLOD});
             }
@@ -1884,7 +1900,7 @@ void M2Renderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const 
                         }
                     }
                     if (desiredPipeline != currentPipeline) {
-                        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, desiredPipeline);
+                        countedCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, desiredPipeline);
                         currentPipeline = desiredPipeline;
                     }
 
@@ -1895,7 +1911,7 @@ void M2Renderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const 
                     // Bind material descriptor set (set 1)
                     if (!batch.materialSet) continue;
                     if (batch.materialSet != currentMaterialSet) {
-                        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                        countedCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                                 pipelineLayout_, 1, 1, &batch.materialSet, 0, nullptr);
                         currentMaterialSet = batch.materialSet;
                     }
@@ -1910,7 +1926,7 @@ void M2Renderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const 
                         LOG_INFO("M2 first draw ", lastDrawCallCount, " model=", model.name,
                                  " indices=", batch.indexCount, " instances=", groupSize,
                                  " ssboOffset=", drawOffset);
-                    vkCmdDrawIndexed(cmd, batch.indexCount, groupSize, batch.indexStart, 0, 0);
+                    countedCmdDrawIndexed(cmd, batch.indexCount, groupSize, batch.indexStart, 0, 0);
                     if (skyMode_) ++skyDiagDrawsOpaque_;
                     lastDrawCallCount++;
                 }
@@ -1922,6 +1938,43 @@ void M2Renderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const 
         }
     }
 
+    // pass 2 and the glow cards are recorded by recordBlendedPass(): here, or later in the
+    // frame through renderBlendedPass() when the blended pass is deferred (frame-wide order).
+    blendedPassFrame_ = frameIndex;
+    blendedPassLavaSeconds_ = lavaAnimSeconds;
+    blendedPassPending_ = true;
+    firstFrameStage("M2 first frame: opaque draws complete");
+    if (!deferBlendedPass_) recordBlendedPass(cmd, perFrameSet, false);
+    firstFrameStage("M2 first frame: all draws complete");
+}
+
+void M2Renderer::recordBlendedPass(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, bool rebindSets) {
+    if (!blendedPassPending_ || !perFrameSet) return;
+    blendedPassPending_ = false;
+    const uint32_t frameIndex = blendedPassFrame_;
+    if (frameIndex >= 2 || !instanceMapped_[frameIndex]) return;
+    auto* instSSBO = static_cast<M2InstanceGPU*>(instanceMapped_[frameIndex]);
+    const float lavaAnimSeconds = blendedPassLavaSeconds_;
+    const float verticalScale=worldVisibility.projectionScale;
+    const float fadeStartFraction = 0.75f;
+    if (rebindSets) {
+        // A deferred pass runs in another secondary or after other renderers bound their own
+        // layouts: the shared sets (per-frame, bones, instance SSBO) are bound again.
+        countedCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                pipelineLayout_, 0, 1, &perFrameSet, 0, nullptr);
+        if (megaBoneSet_[frameIndex]) {
+            countedCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                    pipelineLayout_, 2, 1, &megaBoneSet_[frameIndex], 0, nullptr);
+        } else if (dummyBoneSet_) {
+            countedCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                    pipelineLayout_, 2, 1, &dummyBoneSet_, 0, nullptr);
+        }
+        if (instanceSet_[frameIndex]) {
+            countedCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                    pipelineLayout_, 3, 1, &instanceSet_[frameIndex], 0, nullptr);
+        }
+    }
+
     // =====================================================================
     // Pass 2: Transparent/additive batches - back-to-front per instance
     // =====================================================================
@@ -1929,14 +1982,19 @@ void M2Renderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const 
     // front order for correct alpha compositing. Each batch issues its own
     // indexed draw; equal UV transforms within an instance share an SSBO entry.
     std::sort(transparentVisible_.begin(), transparentVisible_.end(),
-              [](const VisibleEntry& a, const VisibleEntry& b) { return a.distSq > b.distSq; });
+              [](const VisibleEntry& a, const VisibleEntry& b) {
+                  // equal distances (stacked effects, instances at one spot) are ordered by
+                  // instance index: std::sort leaves ties in an unspecified order that changes with
+                  // the visible set, which flips their blending from frame to frame.
+                  if (a.distSq != b.distSq) return a.distSq > b.distSq;
+                  return a.index < b.index;
+              });
 
-    firstFrameStage("M2 first frame: opaque draws complete");
-    currentModelId = UINT32_MAX;
-    currentModel = nullptr;
-    currentModelValid = false;
-    currentPipeline = VK_NULL_HANDLE; // force the first transparent draw to bind its actual pipeline
-    currentMaterialSet = VK_NULL_HANDLE;
+    uint32_t currentModelId = UINT32_MAX;
+    const M2ModelGPU* currentModel = nullptr;
+    bool currentModelValid = false;
+    VkPipeline currentPipeline = VK_NULL_HANDLE; // force the first transparent draw to bind its actual pipeline
+    VkDescriptorSet currentMaterialSet = VK_NULL_HANDLE;
 
     for (const auto& entry : transparentVisible_) {
         if (entry.index >= instances.size()) continue;
@@ -1980,12 +2038,8 @@ void M2Renderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const 
         bool needsBones = modelNeedsAnimation && !instance.boneMatrices.empty();
         if (needsBones && instance.megaBoneOffset == 0) continue;
 
-        uint16_t desiredLOD = 0;
-        if (entry.distSq > 150.0f * 150.0f) desiredLOD = 3;
-        else if (entry.distSq > 80.0f * 80.0f) desiredLOD = 2;
-        else if (entry.distSq > 40.0f * 40.0f) desiredLOD = 1;
-        uint16_t targetLOD = desiredLOD;
-        if (desiredLOD > 0 && !(model.availableLODs & (1u << desiredLOD))) targetLOD = 0;
+        const uint16_t targetLOD = worldDetailLevel(entry.distSq,instance.cachedVisualRadius,
+                    verticalScale,model.availableLODs);
 
         // A spell effect whose geometry is one or two quads carrying emitters is
         // emission scaffolding and the particles are the effect - except for a
@@ -2107,7 +2161,7 @@ void M2Renderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const 
                 default: desiredPipeline = additivePipeline_; break;
             }
             if (desiredPipeline != currentPipeline) {
-                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, desiredPipeline);
+                countedCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, desiredPipeline);
                 currentPipeline = desiredPipeline;
             }
 
@@ -2141,7 +2195,7 @@ void M2Renderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const 
 
             if (!batch.materialSet) continue;
             if (batch.materialSet != currentMaterialSet) {
-                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                countedCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                         pipelineLayout_, 1, 1, &batch.materialSet, 0, nullptr);
                 currentMaterialSet = batch.materialSet;
             }
@@ -2152,7 +2206,7 @@ void M2Renderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const 
             fillSway(pc, model, skyMode_);
             pc.instanceDataOffset = static_cast<int32_t>(drawOffset);
             vkCmdPushConstants(cmd, pipelineLayout_, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pc), &pc);
-            vkCmdDrawIndexed(cmd, batch.indexCount, 1, batch.indexStart, 0, 0);
+            countedCmdDrawIndexed(cmd, batch.indexCount, 1, batch.indexStart, 0, 0);
             if (skyMode_) ++skyDiagDrawsTransparent_;
             lastDrawCallCount++;
         }
@@ -2160,10 +2214,10 @@ void M2Renderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const 
 
     // Render glow sprites as billboarded additive point lights
     if (!glowSprites_.empty() && particleAdditivePipeline_ && glowVB_ && glowTexDescSet_) {
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, particleAdditivePipeline_);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+        countedCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, particleAdditivePipeline_);
+        countedCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                 particlePipelineLayout_, 0, 1, &perFrameSet, 0, nullptr);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+        countedCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                 particlePipelineLayout_, 1, 1, &glowTexDescSet_, 0, nullptr);
 
         // Push constants for particle: tileCount(vec2) + alphaKey(int)
@@ -2189,7 +2243,7 @@ void M2Renderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const 
 
         VkDeviceSize offset = 0;
         vkCmdBindVertexBuffers(cmd, 0, 1, &glowVB_, &offset);
-        vkCmdDraw(cmd, static_cast<uint32_t>(uploadCount), 1, 0, 0);
+        countedCmdDraw(cmd, static_cast<uint32_t>(uploadCount), 1, 0, 0);
     }
 
     // How many of the sky's layers were actually drawn this frame.
@@ -2210,7 +2264,6 @@ void M2Renderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const 
         skyDiagLastOpaque_ = skyDiagDrawsOpaque_;
         skyDiagLastTransparent_ = skyDiagDrawsTransparent_;
     }
-    firstFrameStage("M2 first frame: all draws complete");
 }
 
 bool M2Renderer::initializeShadow(VkRenderPass shadowRenderPass) {
@@ -2299,13 +2352,13 @@ void M2Renderer::destroyShadowInstancing() {
     shadowInstancedPipeline_ = VK_NULL_HANDLE;
     if (shadowInstancedLayout_) vkDestroyPipelineLayout(device, shadowInstancedLayout_, nullptr);
     shadowInstancedLayout_ = VK_NULL_HANDLE;
-    if (shadowInstancePool_) vkDestroyDescriptorPool(device, shadowInstancePool_, nullptr);
+    if (shadowInstancePool_) trackedVkDestroyDescriptorPool(device, shadowInstancePool_, nullptr);
     shadowInstancePool_ = VK_NULL_HANDLE;
     if (shadowInstanceSetLayout_) vkDestroyDescriptorSetLayout(device, shadowInstanceSetLayout_, nullptr);
     shadowInstanceSetLayout_ = VK_NULL_HANDLE;
     for (uint32_t frame = 0; frame < 2; ++frame) {
         if (shadowInstanceBuffer_[frame] || shadowInstanceAlloc_[frame])
-            vmaDestroyBuffer(vkCtx_->getAllocator(), shadowInstanceBuffer_[frame], shadowInstanceAlloc_[frame]);
+            trackedVmaDestroyBuffer(vkCtx_->getAllocator(), shadowInstanceBuffer_[frame], shadowInstanceAlloc_[frame]);
         shadowInstanceBuffer_[frame] = VK_NULL_HANDLE;
         shadowInstanceAlloc_[frame] = VK_NULL_HANDLE;
         shadowInstanceMapped_[frame] = nullptr;
@@ -2329,7 +2382,7 @@ bool M2Renderer::initializeShadowInstancing(VkRenderPass renderPass,
     pool.maxSets = 2;
     pool.poolSizeCount = 1;
     pool.pPoolSizes = &size;
-    if (vkCreateDescriptorPool(device, &pool, nullptr, &shadowInstancePool_) != VK_SUCCESS) return false;
+    if (trackedVkCreateDescriptorPool(device, &pool, nullptr, &shadowInstancePool_) != VK_SUCCESS) return false;
     constexpr VkDeviceSize bytes = M2ShadowSlice::bufferBytes;
     static_assert(MAX_SHADOW_INSTANCE_DATA == M2ShadowSlice::capacity);
     static_assert(sizeof(glm::mat4) == 64, "Shadow matrix must match std430 mat4");
@@ -2341,7 +2394,7 @@ bool M2Renderer::initializeShadowInstancing(VkRenderPass renderPass,
         memory.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
         memory.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
         VmaAllocationInfo info{};
-        if (vmaCreateBuffer(vkCtx_->getAllocator(), &buffer, &memory,
+        if (trackedVmaCreateBuffer(vkCtx_->getAllocator(), &buffer, &memory,
                 &shadowInstanceBuffer_[frame], &shadowInstanceAlloc_[frame], &info) != VK_SUCCESS)
             return false;
         shadowInstanceMapped_[frame] = info.pMappedData;
@@ -2350,7 +2403,7 @@ bool M2Renderer::initializeShadowInstancing(VkRenderPass renderPass,
         alloc.descriptorPool = shadowInstancePool_;
         alloc.descriptorSetCount = 1;
         alloc.pSetLayouts = &shadowInstanceSetLayout_;
-        if (vkAllocateDescriptorSets(device, &alloc, &shadowInstanceSet_[frame]) != VK_SUCCESS) return false;
+        if (trackedVkAllocateDescriptorSets(device, &alloc, &shadowInstanceSet_[frame]) != VK_SUCCESS) return false;
         VkDescriptorBufferInfo storage{shadowInstanceBuffer_[frame], 0, bytes};
         VkWriteDescriptorSet write{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
         write.dstSet = shadowInstanceSet_[frame];
@@ -2506,8 +2559,8 @@ void M2Renderer::renderShadow(VkCommandBuffer cmd, const glm::mat4& lightSpaceMa
     glm::vec4 lightRows[3];
     m2ShadowAffineRows(lightSpaceMatrix, lightRows);
     if (useInstancing) {
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowInstancedPipeline_);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowInstancedLayout_,
+        countedCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowInstancedPipeline_);
+        countedCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowInstancedLayout_,
             2, 1, &shadowInstanceSet_[frameIdx], 0, nullptr);
         uint32_t draws = 0, individualDraws = 0, animatedUvDraws = 0, animatedUvInstances = 0;
         uint32_t uvSamples = 0, uvReused = 0;
@@ -2521,14 +2574,14 @@ void M2Renderer::renderShadow(VkCommandBuffer cmd, const glm::mat4& lightSpaceMa
             vkCmdBindIndexBuffer(cmd, model.indexBuffer, 0, VK_INDEX_TYPE_UINT16);
             const VkDescriptorSet set = model.shadowWindFoliage ? foliageSet.set : shadowParams_.set;
             if (set != currentSet) {
-                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowInstancedLayout_,
+                countedCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowInstancedLayout_,
                     0, 1, &set, 0, nullptr);
                 currentSet = set;
             }
             for (const auto& batch : model.shadowBatches) {
                 const auto& material = model.batches[batch.materialBatch];
                 if (material.materialSet != currentMaterial) {
-                    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowInstancedLayout_,
+                    countedCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowInstancedLayout_,
                         1, 1, &material.materialSet, 0, nullptr);
                     currentMaterial = material.materialSet;
                 }
@@ -2559,7 +2612,7 @@ void M2Renderer::renderShadow(VkCommandBuffer cmd, const glm::mat4& lightSpaceMa
                     push.uvOffset = uv.offset;
                     vkCmdPushConstants(cmd, shadowInstancedLayout_, pushStages, 0, sizeof(push), &push);
                     for (const auto& range : batch.ranges) {
-                        vkCmdDrawIndexed(cmd, range.indexCount, static_cast<uint32_t>(step), range.firstIndex, 0, 0);
+                        countedCmdDrawIndexed(cmd, range.indexCount, static_cast<uint32_t>(step), range.firstIndex, 0, 0);
                         ++draws;
                         individualDraws += static_cast<uint32_t>(step);
                         if (perInstanceUv) {
@@ -2585,7 +2638,7 @@ void M2Renderer::renderShadow(VkCommandBuffer cmd, const glm::mat4& lightSpaceMa
     }
 
     uint32_t mergedDraws = 0, originalDraws = 0;
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowPipeline_);
+    countedCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowPipeline_);
     VkDescriptorSet currentSet = VK_NULL_HANDLE, currentMaterial = VK_NULL_HANDLE;
     uint32_t currentModelId = UINT32_MAX;
     M2ShadowPush push{};
@@ -2601,7 +2654,7 @@ void M2Renderer::renderShadow(VkCommandBuffer cmd, const glm::mat4& lightSpaceMa
         }
         const VkDescriptorSet set = model.shadowWindFoliage ? foliageSet.set : shadowParams_.set;
         if (set != currentSet) {
-            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowPipelineLayout_,
+            countedCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowPipelineLayout_,
                 0, 1, &set, 0, nullptr);
             currentSet = set;
         }
@@ -2614,7 +2667,7 @@ void M2Renderer::renderShadow(VkCommandBuffer cmd, const glm::mat4& lightSpaceMa
         for (const auto& batch : model.shadowBatches) {
             const auto& material = model.batches[batch.materialBatch];
             if (material.materialSet != currentMaterial) {
-                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowPipelineLayout_,
+                countedCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowPipelineLayout_,
                     1, 1, &material.materialSet, 0, nullptr);
                 currentMaterial = material.materialSet;
             }
@@ -2625,7 +2678,7 @@ void M2Renderer::renderShadow(VkCommandBuffer cmd, const glm::mat4& lightSpaceMa
             push.maskMode = batch.maskMode;
             vkCmdPushConstants(cmd, shadowPipelineLayout_, pushStages, 0, sizeof(push), &push);
             for (const auto& range : batch.ranges) {
-                vkCmdDrawIndexed(cmd, range.indexCount, 1, range.firstIndex, 0, 0);
+                countedCmdDrawIndexed(cmd, range.indexCount, 1, range.firstIndex, 0, 0);
                 ++mergedDraws;
             }
         }

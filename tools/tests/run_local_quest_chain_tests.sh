@@ -12,4 +12,4 @@ if [ "${SANITIZE:-0}" = 1 ]; then SAN_FLAGS=(-fsanitize=address,undefined -fno-o
     "$ROOT/src/game/local_bots.cpp" "$ROOT/src/game/local_world_catalog.cpp" \
     "$ROOT/src/pipeline/dbc_loader.cpp" "$ROOT/src/core/logger.cpp" \
     -Wl,--gc-sections -pthread -o "$TEST_DIR/local_quest_chain_test"
-"$TEST_DIR/local_quest_chain_test" "$ROOT/tools/tests/fixtures/quest_chain_world.json" "$ROOT/assets/local_realm/world.json"
+"$TEST_DIR/local_quest_chain_test" "$ROOT/tools/tests/fixtures/quest_chain_world.json" "$ROOT/assets/local_realm/world.json" ${1:+"$1"}

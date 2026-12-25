@@ -1,11 +1,40 @@
 #include "game/local_gameplay.hpp"
 #include "game/local_services.hpp"
+#include "game/local_client_table_import.hpp"
+#include "game/local_world_event.hpp"
+#include <limits>
 #include <cassert>
 #include <iostream>
 
 using namespace wowee::game;
 
 int main() {
+    {
+        unsigned rejected=0;
+        const auto warn=[&](uint32_t,const char*){++rejected;};
+        std::vector<LocalFactionTemplate> templates{{44},{0},{7},{12},{7}};
+        localUniqueClientRows(templates,warn);
+        assert(rejected==2 && templates.size()==2 && templates[0].id==12 && templates[1].id==44);
+        std::vector<LocalHolidayDefinition> holidays(4);
+        holidays[0].id=7;holidays[1].id=13;holidays[2].id=7;holidays[3].id=11;
+        holidays[1].texture="winter";
+        localUniqueClientRows(holidays,warn);
+        assert(rejected==3 && holidays.size()==2 && holidays[0].id==11 && holidays[1].texture=="winter");
+        std::vector<LocalFactionReputationBase> rows{{44},{11},{22},{44},{33},{55}};
+        rows[1].parent=11;
+        rows[1].base[0]=3000;
+        rows[2].parent=12;
+        rows[2].spilloverRateIn=-1.1f;
+        rows[4].base[1]=43000;
+        rows[5].spilloverRateOut=std::numeric_limits<float>::quiet_NaN();
+        localPrepareReputationRows(rows,warn);
+        assert(rejected==7 && rows.size()==3);
+        assert(rows[0].factionId==11 && !rows[0].parent && rows[0].base[0]==3000);
+        assert(rows[1].factionId==22 && rows[1].parent==12 && rows[1].spilloverRateIn==-1.1f);
+        assert(rows[2].factionId==55 && rows[2].spilloverRateOut==0);
+        std::cout<<"PASS duplicate factions and holidays, invalid spillover isolated, base reputation preserved\n";
+    }
+
     LocalFactionReputationBase base;
     base.factionId=72;
     base.raceMasks={1u<<0,1u<<1,0,0};

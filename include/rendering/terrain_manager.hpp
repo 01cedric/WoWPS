@@ -166,6 +166,7 @@ struct PendingTile {
     struct AmbientEmitter {
         glm::vec3 position;
         uint32_t type;  // Maps to AmbientSoundManager::AmbientType
+        uint32_t liquidType = 0xFFFFu;  // 4.1868 the liquid's LiquidType id (MH2O) or kind (MCLQ); 0xFFFF = not a liquid
     };
     std::vector<AmbientEmitter> ambientEmitters;
 
@@ -413,6 +414,12 @@ public:
      * Returns empty if terrain is not loaded at that position.
      */
     [[nodiscard]] std::optional<std::string> getDominantTextureAt(float glX, float glY) const;
+
+    /**
+     * 4.1507 the dominant layer's ground type (GroundEffectTexture.TerrainType of its MCLY effect id), the key the
+     * original client chooses footstep sounds by. Empty if the layer has no ground effect.
+     */
+    [[nodiscard]] std::optional<uint32_t> getDominantTerrainTypeAt(float glX, float glY) const;
 
     /**
      * Get statistics
@@ -674,12 +681,20 @@ private:
     // Tiles currently being incrementally finalized across frames
     std::deque<FinalizingTile> finalizingTiles_;
     std::atomic<bool> stationaryPreload_{false};
+    // Device-local GPU heaps at >= 95 % of their budget (VkContext::gpuHeapPressure),
+    // copied by the main thread each frame; workers then admit one probe tile
+    // per second instead of filling the queue (TerrainPreparationBudget).
+    std::atomic<bool> gpuHeapSevere_{false};
 
     struct GroundEffectEntry {
         std::array<uint32_t, 4> doodadIds{{0, 0, 0, 0}};
         std::array<uint32_t, 4> weights{{0, 0, 0, 0}};
         uint32_t density = 0;
+        uint32_t terrainType = 0;     // 4.1507 GroundEffectTexture field 10
+        bool hasTerrainType = false;
     };
+    struct DominantLayer { std::string texture; uint32_t effectId = 0; };
+    [[nodiscard]] std::optional<DominantLayer> getDominantLayerAt(float glX, float glY) const;
     bool groundEffectsLoaded_ = false;
     std::unordered_map<uint32_t, GroundEffectEntry> groundEffectById_; // effectId -> config
     std::unordered_map<uint32_t, std::string> groundDoodadModelById_;  // doodadId -> model path

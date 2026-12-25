@@ -6,25 +6,25 @@
   "maps": [
     {
       "id": 0,
-      "spawnCount": 22269,
+      "spawnCount": 28792,
       "instanceMap": false,
       "upstreamScript": ""
     },
     {
       "id": 1,
-      "spawnCount": 24487,
+      "spawnCount": 29050,
       "instanceMap": false,
       "upstreamScript": ""
     },
     {
       "id": 30,
-      "spawnCount": 0,
+      "spawnCount": 123,
       "instanceMap": true,
       "upstreamScript": ""
     },
     {
       "id": 33,
-      "spawnCount": 174,
+      "spawnCount": 211,
       "instanceMap": true,
       "upstreamScript": "instance_shadowfang_keep"
     },
@@ -42,13 +42,13 @@
     },
     {
       "id": 36,
-      "spawnCount": 202,
+      "spawnCount": 213,
       "instanceMap": true,
       "upstreamScript": "instance_deadmines"
     },
     {
       "id": 43,
-      "spawnCount": 249,
+      "spawnCount": 312,
       "instanceMap": true,
       "upstreamScript": "instance_wailing_caverns"
     },
@@ -60,37 +60,37 @@
     },
     {
       "id": 47,
-      "spawnCount": 187,
+      "spawnCount": 191,
       "instanceMap": true,
       "upstreamScript": "instance_razorfen_kraul"
     },
     {
       "id": 48,
-      "spawnCount": 211,
+      "spawnCount": 212,
       "instanceMap": true,
       "upstreamScript": "instance_blackfathom_deeps"
     },
     {
       "id": 70,
-      "spawnCount": 315,
+      "spawnCount": 317,
       "instanceMap": true,
       "upstreamScript": "instance_uldaman"
     },
     {
       "id": 90,
-      "spawnCount": 390,
+      "spawnCount": 403,
       "instanceMap": true,
       "upstreamScript": "instance_gnomeregan"
     },
     {
       "id": 109,
-      "spawnCount": 300,
+      "spawnCount": 311,
       "instanceMap": true,
       "upstreamScript": "instance_sunken_temple"
     },
     {
       "id": 129,
-      "spawnCount": 207,
+      "spawnCount": 261,
       "instanceMap": true,
       "upstreamScript": "instance_razorfen_downs"
     },
@@ -102,25 +102,25 @@
     },
     {
       "id": 189,
-      "spawnCount": 326,
+      "spawnCount": 340,
       "instanceMap": true,
       "upstreamScript": "instance_scarlet_monastery"
     },
     {
       "id": 209,
-      "spawnCount": 265,
+      "spawnCount": 271,
       "instanceMap": true,
       "upstreamScript": "instance_zulfarrak"
     },
     {
       "id": 229,
-      "spawnCount": 589,
+      "spawnCount": 595,
       "instanceMap": true,
       "upstreamScript": "instance_blackrock_spire"
     },
     {
       "id": 230,
-      "spawnCount": 1082,
+      "spawnCount": 1093,
       "instanceMap": true,
       "upstreamScript": "instance_blackrock_depths"
     },
@@ -132,37 +132,37 @@
     },
     {
       "id": 269,
-      "spawnCount": 138,
+      "spawnCount": 220,
       "instanceMap": true,
       "upstreamScript": "instance_the_black_morass"
     },
     {
       "id": 289,
-      "spawnCount": 341,
+      "spawnCount": 398,
       "instanceMap": true,
       "upstreamScript": "instance_scholomance"
     },
     {
       "id": 309,
-      "spawnCount": 695,
+      "spawnCount": 824,
       "instanceMap": true,
       "upstreamScript": "instance_zulgurub"
     },
     {
       "id": 329,
-      "spawnCount": 459,
+      "spawnCount": 466,
       "instanceMap": true,
       "upstreamScript": "instance_stratholme"
     },
     {
       "id": 349,
-      "spawnCount": 485,
+      "spawnCount": 604,
       "instanceMap": true,
       "upstreamScript": "instance_maraudon"
     },
     {
       "id": 369,
-      "spawnCount": 12,
+      "spawnCount": 28,
       "instanceMap": false,
       "upstreamScript": ""
     },
@@ -180,7 +180,7 @@
     },
     {
       "id": 429,
-      "spawnCount": 786,
+      "spawnCount": 937,
       "instanceMap": true,
       "upstreamScript": "instance_dire_maul"
     },
@@ -192,7 +192,7 @@
     },
     {
       "id": 469,
-      "spawnCount": 312,
+      "spawnCount": 313,
       "instanceMap": true,
       "upstreamScript": "instance_blackwing_lair"
     },
@@ -204,49 +204,49 @@
     },
     {
       "id": 509,
-      "spawnCount": 98,
+      "spawnCount": 364,
       "instanceMap": true,
       "upstreamScript": "instance_ruins_of_ahnqiraj"
     },
     {
       "id": 529,
-      "spawnCount": 0,
+      "spawnCount": 121,
       "instanceMap": true,
       "upstreamScript": ""
     },
     {
       "id": 530,
-      "spawnCount": 23671,
+      "spawnCount": 28913,
       "instanceMap": false,
       "upstreamScript": ""
     },
     {
       "id": 531,
-      "spawnCount": 47,
+      "spawnCount": 575,
       "instanceMap": true,
       "upstreamScript": "instance_temple_of_ahnqiraj"
     },
     {
       "id": 532,
-      "spawnCount": 609,
+      "spawnCount": 706,
       "instanceMap": true,
       "upstreamScript": "instance_karazhan"
     },
     {
       "id": 533,
-      "spawnCount": 576,
+      "spawnCount": 843,
       "instanceMap": true,
       "upstreamScript": "instance_naxxramas"
     },
     {
       "id": 534,
-      "spawnCount": 178,
+      "spawnCount": 186,
       "instanceMap": true,
       "upstreamScript": "instance_hyjal"
     },
     {
       "id": 540,
-      "spawnCount": 143,
+      "spawnCount": 240,
       "instanceMap": true,
       "upstreamScript": "instance_shattered_halls"
     },
@@ -264,43 +264,43 @@
     },
     {
       "id": 544,
-      "spawnCount": 18,
+      "spawnCount": 20,
       "instanceMap": true,
       "upstreamScript": "instance_magtheridons_lair"
     },
     {
       "id": 545,
-      "spawnCount": 154,
+      "spawnCount": 175,
       "instanceMap": true,
       "upstreamScript": "instance_steam_vault"
     },
     {
       "id": 546,
-      "spawnCount": 192,
+      "spawnCount": 209,
       "instanceMap": true,
       "upstreamScript": "instance_the_underbog"
     },
     {
       "id": 547,
-      "spawnCount": 199,
+      "spawnCount": 231,
       "instanceMap": true,
       "upstreamScript": "instance_the_slave_pens"
     },
     {
       "id": 548,
-      "spawnCount": 274,
+      "spawnCount": 303,
       "instanceMap": true,
       "upstreamScript": "instance_serpent_shrine"
     },
     {
       "id": 550,
-      "spawnCount": 188,
+      "spawnCount": 196,
       "instanceMap": true,
       "upstreamScript": "instance_the_eye"
     },
     {
       "id": 552,
-      "spawnCount": 69,
+      "spawnCount": 94,
       "instanceMap": true,
       "upstreamScript": "instance_arcatraz"
     },
@@ -318,25 +318,25 @@
     },
     {
       "id": 555,
-      "spawnCount": 196,
+      "spawnCount": 230,
       "instanceMap": true,
       "upstreamScript": "instance_shadow_labyrinth"
     },
     {
       "id": 556,
-      "spawnCount": 135,
+      "spawnCount": 166,
       "instanceMap": true,
       "upstreamScript": "instance_sethekk_halls"
     },
     {
       "id": 557,
-      "spawnCount": 134,
+      "spawnCount": 173,
       "instanceMap": true,
       "upstreamScript": "instance_mana_tombs"
     },
     {
       "id": 558,
-      "spawnCount": 126,
+      "spawnCount": 154,
       "instanceMap": true,
       "upstreamScript": "instance_auchenai_crypts"
     },
@@ -348,7 +348,7 @@
     },
     {
       "id": 560,
-      "spawnCount": 528,
+      "spawnCount": 534,
       "instanceMap": true,
       "upstreamScript": "instance_old_hillsbrad"
     },
@@ -360,7 +360,7 @@
     },
     {
       "id": 564,
-      "spawnCount": 597,
+      "spawnCount": 721,
       "instanceMap": true,
       "upstreamScript": "instance_black_temple"
     },
@@ -378,13 +378,13 @@
     },
     {
       "id": 568,
-      "spawnCount": 211,
+      "spawnCount": 359,
       "instanceMap": true,
       "upstreamScript": "instance_zulaman"
     },
     {
       "id": 571,
-      "spawnCount": 24466,
+      "spawnCount": 32793,
       "instanceMap": false,
       "upstreamScript": ""
     },
@@ -396,31 +396,31 @@
     },
     {
       "id": 574,
-      "spawnCount": 123,
+      "spawnCount": 163,
       "instanceMap": true,
       "upstreamScript": "instance_utgarde_keep"
     },
     {
       "id": 575,
-      "spawnCount": 92,
+      "spawnCount": 196,
       "instanceMap": true,
       "upstreamScript": "instance_utgarde_pinnacle"
     },
     {
       "id": 576,
-      "spawnCount": 241,
+      "spawnCount": 257,
       "instanceMap": true,
       "upstreamScript": "instance_nexus"
     },
     {
       "id": 578,
-      "spawnCount": 105,
+      "spawnCount": 119,
       "instanceMap": true,
       "upstreamScript": "instance_oculus"
     },
     {
       "id": 580,
-      "spawnCount": 214,
+      "spawnCount": 301,
       "instanceMap": true,
       "upstreamScript": "instance_sunwell_plateau"
     },
@@ -438,7 +438,7 @@
     },
     {
       "id": 585,
-      "spawnCount": 180,
+      "spawnCount": 194,
       "instanceMap": true,
       "upstreamScript": "instance_magisters_terrace"
     },
@@ -450,7 +450,7 @@
     },
     {
       "id": 587,
-      "spawnCount": 7,
+      "spawnCount": 9,
       "instanceMap": false,
       "upstreamScript": ""
     },
@@ -462,19 +462,19 @@
     },
     {
       "id": 589,
-      "spawnCount": 8,
+      "spawnCount": 11,
       "instanceMap": false,
       "upstreamScript": ""
     },
     {
       "id": 590,
-      "spawnCount": 8,
+      "spawnCount": 11,
       "instanceMap": false,
       "upstreamScript": ""
     },
     {
       "id": 591,
-      "spawnCount": 8,
+      "spawnCount": 21,
       "instanceMap": false,
       "upstreamScript": ""
     },
@@ -486,49 +486,49 @@
     },
     {
       "id": 594,
-      "spawnCount": 23,
+      "spawnCount": 24,
       "instanceMap": false,
       "upstreamScript": ""
     },
     {
       "id": 595,
-      "spawnCount": 247,
+      "spawnCount": 320,
       "instanceMap": true,
       "upstreamScript": "instance_culling_of_stratholme"
     },
     {
       "id": 599,
-      "spawnCount": 102,
+      "spawnCount": 131,
       "instanceMap": true,
       "upstreamScript": "instance_halls_of_stone"
     },
     {
       "id": 600,
-      "spawnCount": 115,
+      "spawnCount": 159,
       "instanceMap": true,
       "upstreamScript": "instance_drak_tharon_keep"
     },
     {
       "id": 601,
-      "spawnCount": 72,
+      "spawnCount": 93,
       "instanceMap": true,
       "upstreamScript": "instance_azjol_nerub"
     },
     {
       "id": 602,
-      "spawnCount": 169,
+      "spawnCount": 186,
       "instanceMap": true,
       "upstreamScript": "instance_halls_of_lightning"
     },
     {
       "id": 603,
-      "spawnCount": 931,
+      "spawnCount": 1073,
       "instanceMap": true,
       "upstreamScript": "instance_ulduar"
     },
     {
       "id": 604,
-      "spawnCount": 177,
+      "spawnCount": 205,
       "instanceMap": true,
       "upstreamScript": "instance_gundrak"
     },
@@ -540,19 +540,19 @@
     },
     {
       "id": 608,
-      "spawnCount": 15,
+      "spawnCount": 24,
       "instanceMap": true,
       "upstreamScript": "instance_violet_hold"
     },
     {
       "id": 609,
-      "spawnCount": 543,
+      "spawnCount": 1851,
       "instanceMap": false,
       "upstreamScript": ""
     },
     {
       "id": 610,
-      "spawnCount": 6,
+      "spawnCount": 7,
       "instanceMap": false,
       "upstreamScript": ""
     },
@@ -564,7 +564,7 @@
     },
     {
       "id": 613,
-      "spawnCount": 6,
+      "spawnCount": 7,
       "instanceMap": false,
       "upstreamScript": ""
     },
@@ -576,7 +576,7 @@
     },
     {
       "id": 615,
-      "spawnCount": 26,
+      "spawnCount": 154,
       "instanceMap": true,
       "upstreamScript": "instance_obsidian_sanctum"
     },
@@ -600,7 +600,7 @@
     },
     {
       "id": 619,
-      "spawnCount": 144,
+      "spawnCount": 212,
       "instanceMap": true,
       "upstreamScript": "instance_ahnkahet"
     },
@@ -618,19 +618,19 @@
     },
     {
       "id": 622,
-      "spawnCount": 38,
+      "spawnCount": 56,
       "instanceMap": false,
       "upstreamScript": ""
     },
     {
       "id": 623,
-      "spawnCount": 60,
+      "spawnCount": 62,
       "instanceMap": false,
       "upstreamScript": ""
     },
     {
       "id": 624,
-      "spawnCount": 12,
+      "spawnCount": 13,
       "instanceMap": true,
       "upstreamScript": "instance_vault_of_archavon"
     },
@@ -642,67 +642,67 @@
     },
     {
       "id": 631,
-      "spawnCount": 288,
+      "spawnCount": 403,
       "instanceMap": true,
       "upstreamScript": "instance_icecrown_citadel"
     },
     {
       "id": 632,
-      "spawnCount": 44,
+      "spawnCount": 63,
       "instanceMap": true,
       "upstreamScript": "instance_forge_of_souls"
     },
     {
       "id": 641,
-      "spawnCount": 12,
+      "spawnCount": 17,
       "instanceMap": false,
       "upstreamScript": ""
     },
     {
       "id": 642,
-      "spawnCount": 10,
+      "spawnCount": 17,
       "instanceMap": false,
       "upstreamScript": ""
     },
     {
       "id": 647,
-      "spawnCount": 9,
+      "spawnCount": 12,
       "instanceMap": false,
       "upstreamScript": ""
     },
     {
       "id": 649,
-      "spawnCount": 80,
+      "spawnCount": 92,
       "instanceMap": true,
       "upstreamScript": "instance_trial_of_the_crusader"
     },
     {
       "id": 650,
-      "spawnCount": 59,
+      "spawnCount": 94,
       "instanceMap": true,
       "upstreamScript": "instance_trial_of_the_champion"
     },
     {
       "id": 658,
-      "spawnCount": 169,
+      "spawnCount": 200,
       "instanceMap": true,
       "upstreamScript": "instance_pit_of_saron"
     },
     {
       "id": 668,
-      "spawnCount": 48,
+      "spawnCount": 53,
       "instanceMap": true,
       "upstreamScript": "instance_halls_of_reflection"
     },
     {
       "id": 672,
-      "spawnCount": 12,
+      "spawnCount": 27,
       "instanceMap": false,
       "upstreamScript": ""
     },
     {
       "id": 673,
-      "spawnCount": 12,
+      "spawnCount": 27,
       "instanceMap": false,
       "upstreamScript": ""
     },
@@ -714,13 +714,13 @@
     },
     {
       "id": 713,
-      "spawnCount": 32,
+      "spawnCount": 48,
       "instanceMap": false,
       "upstreamScript": ""
     },
     {
       "id": 724,
-      "spawnCount": 45,
+      "spawnCount": 48,
       "instanceMap": true,
       "upstreamScript": "instance_ruby_sanctum"
     }
@@ -4111,49 +4111,97 @@
   ],
   "files": {
     "cells.idx": {
-      "bytes": 137848,
-      "sha256": "26c7f01c2caa118c6467672409acbc0a88576f33ab1e2c81fb8709be04be7e35"
+      "bytes": 141856,
+      "sha256": "4e631917c2c7894fa9f9c9036f2bcc645f31db03447cb7e96f62a3fef0a6c31d"
     },
     "contacts.pack": {
-      "bytes": 22923,
-      "sha256": "0f88d75c0dea8c784cd5db0da56952e3c9bcac4f556ee5dae03011d9e481db38"
+      "bytes": 119142,
+      "sha256": "27bacc046510eff042f2ee33aaf6ab14032aadae1c988e2ce7727bb75c2e2960"
+    },
+    "eventspawns.idx": {
+      "bytes": 75560,
+      "sha256": "9146839c001e6e1c45beff9cba9d69fa1358b7765360b897d101856fbc1536ea"
     },
     "gossip.pack": {
-      "bytes": 323272,
-      "sha256": "432115c114851af3cc67ae65f1dc7e59b3f632a1b07d12d4ae8bcf5099a85249"
+      "bytes": 417083,
+      "sha256": "7dfdba4ca6539532457aedfb4d2230c2665c07c607d0b0da1ef10e7ef6294dcd"
+    },
+    "gossip_go_owners.pack": {
+      "bytes": 1832,
+      "sha256": "f5d1b54e9bae2ecacb5402600eae6372a95b334078a2909e99cc6956f162ad92"
     },
     "gossip_owners.pack": {
-      "bytes": 36544,
-      "sha256": "d3d9dc2fed87bce6956756802f3d1d0136759cb7c5d6605d55348b166e9ac1db"
+      "bytes": 42676,
+      "sha256": "fdc8643abb5d70e7844228634809433098b8ebf6e6028b415636f409e90abf1f"
     },
     "gossip_texts.pack": {
-      "bytes": 1053154,
-      "sha256": "7352ac3ba4731dc5b183f6994a83644df531ad0cb687a87eef66c3f924943f8c"
+      "bytes": 1208284,
+      "sha256": "7b81e4e2c0208b6219f99431b05534f125959165cb5eeafc83000d11c3b28071"
+    },
+    "iobjects.idx": {
+      "bytes": 118556,
+      "sha256": "cf847bd5c1db697f1df1dedf484df442bbb1cfcbf03dfb3d3a75970f277e0481"
+    },
+    "iobjects.pack": {
+      "bytes": 2142420,
+      "sha256": "383e9b35936dee2a6de66a60f70397a2e2e7ac6d8b480bcb44bef5c09de8e931"
     },
     "items.pack": {
-      "bytes": 8362253,
-      "sha256": "1b39b602fda50297eff2ed596a0237da7bf18fc53de1a94673f5d0aa5290271b"
+      "bytes": 11861721,
+      "sha256": "715bcdd23f4ce666d300cffde02f936d95db54fe5014f5c2a0474d4827d0594b"
     },
     "motion.pack": {
-      "bytes": 1089424,
-      "sha256": "6ffbcedcc51d8d2dd8b4a08d465d3591a7790e7285d997e33e0f8bbf507420fb"
+      "bytes": 1325200,
+      "sha256": "e1dbebb930a88f6bb158895d2b04633ca28da7519b56a16ead8b33d2e8eae910"
     },
     "npcs.pack": {
-      "bytes": 5355682,
-      "sha256": "06c2c64faa1fc12f1c83f5b4eccce552bba1def101ed5243883975ce811c0818"
+      "bytes": 9586335,
+      "sha256": "b676c2a5f07c68dd44ebc092e1587e4d2746a1da8ac914ba3d0ae3753d14f26b"
+    },
+    "objects.pack": {
+      "bytes": 140629,
+      "sha256": "13112382e3843f6e071316c17f3ade3aeab5fd479ac5397b4afb5e11c10adba6"
+    },
+    "oloot.pack": {
+      "bytes": 667503,
+      "sha256": "63afdddde228d564f493019a9fc93c7109d3fd96ff294ffcbcf24305311bd25d"
     },
     "paths.pack": {
-      "bytes": 2972720,
-      "sha256": "606f64f431b570a308a9d0157174ad59f2e8eafd4e0ea056aa12a8c9f63a4b34"
+      "bytes": 3430936,
+      "sha256": "ed9ea37c054a08e98588b9d7bdd7eb8eff64879e57e36043ca97746cb7cdb3da"
+    },
+    "phaseareas.idx": {
+      "bytes": 5016,
+      "sha256": "9897f4b4b8f705ae06ed8565eddfa0525b68192e37a60500ff8405422c5db131"
+    },
+    "phasespawns.idx": {
+      "bytes": 38040,
+      "sha256": "c5a57a4f465fc30553386e3723cd011a5ba3ada7f546b8e43f5c1e123592a83c"
+    },
+    "qobjects.idx": {
+      "bytes": 885396,
+      "sha256": "5d62ae7014c7b09d22525b49cfeacc28a3518d549228eed2ae94ea795b59e9aa"
+    },
+    "qobjects.pack": {
+      "bytes": 15988207,
+      "sha256": "c25eecb7eab9c8e3cc52b3bde2a084f6f5cae36d1b3e2d1af8d9578e29f81e5e"
     },
     "quests.pack": {
-      "bytes": 463544,
-      "sha256": "b25df5c6a93df6cfb19159dc21612a8ad70a9e6e57958fb361986669069ca464"
+      "bytes": 11636182,
+      "sha256": "8c8dbc7dd8dab88a6906b4647083a3d737f272baaccc7a8b52f3665570d100c9"
     },
     "spawns.pack": {
-      "bytes": 3162488,
-      "sha256": "48fcd57a6370a8b5717a2a6d8d5e279a9879ea4e853499fe5b8ed0f1d4cf3c98"
+      "bytes": 4001620,
+      "sha256": "02d2bfa5b6ee1f57a675749ea4eaba05af73a37f2b3473eb388b5972bcb130f6"
+    },
+    "vehiclekits.idx": {
+      "bytes": 43576,
+      "sha256": "418bdec1055f5a02ee08d55435c43a81e4aa702e5ce187078a6ca8d13ee27550"
+    },
+    "vehicles.idx": {
+      "bytes": 38840,
+      "sha256": "e1ba2e5a06823b6717c5ed2b3027f066cb182903e523b38cb21eb357b91d1cce"
     }
   },
-  "fingerprint": 4146777085
+  "fingerprint": 43816480
 }

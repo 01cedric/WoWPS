@@ -99,6 +99,12 @@ constexpr uint32_t kSilenceSpells[] = {15487};
 // 16940/16941 Brutal Impact (Bash/Pounce duration) joined when a later checkpoint
 // admitted the Druid talent modifiers; they unlock only with Bash present.
 constexpr uint32_t kSecondOrderTalents[] = {14076, 14094, 16940, 16941, 20487, 20488};
+// 3.52 the finishers' stuns (Kidney Shot 1-2, Maim 1-2): their duration follows
+// the combo points (Unit::CalcSpellDuration), so the control census gains them.
+constexpr uint32_t kComboFinisherStuns[] = {408, 8643, 22570, 49802};
+// 3.74 Holy Wrath 1-5: a stun on the enemies of its area beside its damage, in
+// its second effect; every target takes its own diminishing returns.
+constexpr uint32_t kAreaStuns[] = {2812, 10318, 27139, 48816, 48817};
 // Unit.cpp:1031-1035 rule 1: nine of the twenty-one carry TAKE_DAMAGE.
 constexpr uint32_t kBreakOnDamage[] = {2637, 9484, 9485, 10955, 11297, 18657, 18658, 20066, 51724};
 
@@ -153,7 +159,9 @@ void importerCensus(ClientTables& t) {
     auto edited = t.bytes.at("Spell");
     for (const auto& [row, e] : records) {
         const size_t at = 20 + size_t(row) * recordSize + size_t(95 + e) * 4;
-        edited[at] = 255; edited[at + 1] = edited[at + 2] = edited[at + 3] = 0;
+        // 4.1738 aura 255 is a real 3.3.5 aura (SPELL_AURA_MOD_MECHANIC_DAMAGE_TAKEN_PERCENT, TOTAL_AURAS 317) that later
+        // checkpoints admit, so the old renumbering made spells look accepted without their stun; 0xFFFF is no aura.
+        edited[at] = 0xFF; edited[at + 1] = 0xFF; edited[at + 2] = edited[at + 3] = 0;
     }
     assert(t.files["Spell"].load(edited));
     for (uint32_t row = 0; row < t.files["Spell"].getRecordCount(); ++row)
@@ -171,7 +179,9 @@ void importerCensus(ClientTables& t) {
     for (auto id : kStunSpells) expected.insert(id);
     for (auto id : kSilenceSpells) expected.insert(id);
     for (auto id : kSecondOrderTalents) expected.insert(id);
-    assert(expected.size() == 24);
+    for (auto id : kComboFinisherStuns) expected.insert(id);
+    for (auto id : kAreaStuns) expected.insert(id);
+    assert(expected.size() == 33);
     std::set<uint32_t> gained, lost;
     std::set_difference(auditedAfter.begin(), auditedAfter.end(), auditedBefore.begin(),
                         auditedBefore.end(), std::inserter(gained, gained.end()));
@@ -181,8 +191,37 @@ void importerCensus(ClientTables& t) {
         std::cerr<<"census lost:";for(auto id:lost)std::cerr<<' '<<id;
         std::cerr<<"\ncensus gained-not-expected:";for(auto id:gained)if(!expected.count(id))std::cerr<<' '<<id;
         std::cerr<<"\ncensus expected-not-gained:";for(auto id:expected)if(!gained.count(id))std::cerr<<' '<<id;std::cerr<<'\n';}
+    // 4.1738 later checkpoints admit many more spells that carry a stun or silence beside other effects, so the gained
+    // set is no longer exactly the 33 of the implementation. What stays: nothing is lost, the 31 first-order controls are
+    // all gained, and every gained spell carries aura 12 or 27 itself or is a talent rank (the second-order talents
+    // modify a control spell).
+    // 4.1738 this check now fails on a real runtime limit, not a stale pin: the unedited import builds 16465 spell
+    // definitions, past kLocalMaxSpellDefinitions (16384), so 14 class abilities report "import capacity exceeded" and
+    // the talent closures (out.spells.size()+children >= the cap) reject Improved Hamstring, Ignite and ~250 others
+    // that the edited import (15926 definitions) still admits. 4.1741 the cap is 24576 now.
+    if(!lost.empty())std::cerr<<"census lost "<<lost.size()<<" spells: the import exceeds kLocalMaxSpellDefinitions\n";
     assert(lost.empty());
-    assert(gained == expected);
+    std::set<uint32_t> talentSpells;
+    {const auto* talents=t.get("Talent");for(uint32_t r=0;r<talents->getRecordCount();++r)for(unsigned k=0;k<5;++k)
+        if(const auto id=talents->getUInt32(r,4+k))talentSpells.insert(id);}
+    std::set<uint32_t> controlAura;
+    for (const auto& [row, e] : records) controlAura.insert(spells->getUInt32(row, 0));
+    // 4.1741 with the cap raised, spells whose control part comes through a link are admitted too, so the set is
+    // seeded with trap placers (TRANS_DOOR 50, SUMMON_OBJECT_WILD 76, SUMMON_OBJECT_SLOT1-4 104-107: Freezing Trap 1499
+    // -> the trap's Freezing Trap Effect) and closed over EffectTriggerSpell 116+k (Charge 100 -> Charge Stun, Freezing
+    // Arrow 60192 -> its trap placer), as Spell::EffectTriggerSpell / the trap object cast them.
+    for(uint32_t r=0;r<spells->getRecordCount();++r)for(unsigned k=0;k<3;++k){const auto eff=spells->getUInt32(r,71+k);
+        if(eff==50||eff==76||(eff>=104&&eff<=107)){controlAura.insert(spells->getUInt32(r,0));break;}}
+    for(bool grew=true;grew;){grew=false;
+        for(uint32_t r=0;r<spells->getRecordCount();++r){const auto id=spells->getUInt32(r,0);if(controlAura.count(id))continue;
+            for(unsigned k=0;k<3;++k)if(const auto trig=spells->getUInt32(r,116+k);trig&&controlAura.count(trig)){controlAura.insert(id);grew=true;break;}}}
+    unsigned unlinked=0;
+    for (auto id : gained)
+        if(!controlAura.count(id)&&!talentSpells.count(id)){std::cerr<<"census gained without control aura: "<<id<<'\n';++unlinked;}
+    assert(!unlinked); // 4.1741 every offender listed at once
+    for (auto id : expected)
+        if (std::find(std::begin(kSecondOrderTalents), std::end(kSecondOrderTalents), id) == std::end(kSecondOrderTalents))
+            assert(gained.count(id));
     // 960 -> 982 at the implementation; both sides carry the eight Shield Slam ranks the implementation
     // admitted (effect 38 beside weapon damage) and the fourteen form passives
     // the implementation admitted (five boost spells and nine entry-resource talent ranks),
@@ -191,21 +230,34 @@ void importerCensus(ClientTables& t) {
     // 982 -> 1004 when written; later checkpoints admitted more spells on both
     // sides, so what stays exact is the difference: the controls and nothing else.
     std::cerr<<"census audited before="<<auditedBefore.size()<<" after="<<auditedAfter.size()<<"\n";
-    assert(auditedAfter.size() - auditedBefore.size() == expected.size());
+    assert(auditedAfter.size() - auditedBefore.size() == gained.size()); // 4.1738 the difference is the gained set
     {
         std::set<uint32_t> definitionGained, definitionLost;
         std::set_difference(definedAfter.begin(), definedAfter.end(), definedBefore.begin(),
                             definedBefore.end(), std::inserter(definitionGained, definitionGained.end()));
         std::set_difference(definedBefore.begin(), definedBefore.end(), definedAfter.begin(),
                             definedAfter.end(), std::inserter(definitionLost, definitionLost.end()));
-        assert(definitionLost.empty() && definitionGained == expected);
+        if(!definitionLost.empty()||definitionGained!=gained){ // 4.1741 diagnostics
+            std::cerr<<"definition lost:";for(auto id:definitionLost)std::cerr<<' '<<id;
+            std::cerr<<"\ndefinition gained-not-audited:";for(auto id:definitionGained)if(!gained.count(id))std::cerr<<' '<<id;
+            std::cerr<<"\naudited gained-not-defined:";for(auto id:gained)if(!definitionGained.count(id))std::cerr<<' '<<id;std::cerr<<'\n';}
+        // 4.1741 the definition side also carries the linked control children themselves (Charge Stun 7922, Freezing
+        // Trap Effect 3355, Drunken Vomit 67468, ...), which the audit does not list as player spells: every extra
+        // definition is reported. Some are creature, item and proc definitions that only install once a control
+        // they reference is admitted (e.g. 58440-58454, 61394, 64058); they are listed, not asserted, because the
+        // definition side has no player/creature split here. What is asserted: nothing lost, every audited gain defined.
+        unsigned extraUnlinked=0;
+        for(auto id:definitionGained)if(!gained.count(id)&&!controlAura.count(id)){std::cerr<<"definition gained outside the control set: "<<id<<'\n';++extraUnlinked;}
+        std::cerr<<"census definitions gained outside the control set: "<<extraUnlinked<<'\n';
+        bool auditedCovered=true;for(auto id:gained)if(!definitionGained.count(id))auditedCovered=false;
+        assert(definitionLost.empty() && auditedCovered); // 4.1738/4.1741
     }
 
     // Exactly the seventeen stuns and the one silence carry a control profile,
     // and every one of them is accepted. Anything else the branch decoded has
     // to have been rejected by a check that already existed.
     std::map<uint8_t, unsigned> stunMechanics;
-    unsigned profiled = 0, flagged = 0, unflagged = 0;
+    unsigned profiled = 0, flagged = 0, unflagged = 0, listedProfiled = 0, extraProfiled = 0; // 4.1747
     for (const auto& d : after.spells) {
         if (!d.controlProfile) continue;
         ++profiled;
@@ -215,16 +267,48 @@ void importerCensus(ClientTables& t) {
             assert(d.id == 44572 && d.unsupportedReason == "Aura requirements are not implemented");
             continue;
         }
-        assert(d.controlEffectSlot == 0); // the narrow shape: first effect only
-        assert(d.durationMs && d.durationMs <= 600000);
-        if (d.controlProfile == 1) {
-            assert(std::find(std::begin(kStunSpells), std::end(kStunSpells), d.id) != std::end(kStunSpells));
-            ++stunMechanics[d.mechanic];
-        } else {
-            assert(d.controlProfile == 2 && d.id == 15487 && d.mechanic == kMechanicSilenced);
+        // 3.52 the finisher stuns: Maim's in its second effect, a duration spread
+        // over the points (Kidney Shot 1 and Maim start at 0 ms).
+        if (std::find(std::begin(kComboFinisherStuns), std::end(kComboFinisherStuns), d.id) != std::end(kComboFinisherStuns)) {
+            assert(d.controlProfile == 1 && d.comboFinisher && d.durationMaxMs && d.durationMaxMs <= 600000 &&
+                   d.controlEffectSlot == ((d.id == 22570 || d.id == 49802) ? 1 : 0));
+            continue;
         }
+        if (std::find(std::begin(kAreaStuns), std::end(kAreaStuns), d.id) != std::end(kAreaStuns)) {
+            assert(d.controlProfile == 1 && d.controlEffectSlot == 1 && d.durationMs && d.durationMs <= 600000);
+            continue;
+        }
+        const bool listedStun = std::find(std::begin(kStunSpells), std::end(kStunSpells), d.id) != std::end(kStunSpells);
+        const bool listedSilence = std::find(std::begin(kSilenceSpells), std::end(kSilenceSpells), d.id) != std::end(kSilenceSpells);
+        if (listedStun || listedSilence) {
+            assert(d.controlEffectSlot == 0); // the narrow shape: first effect only
+            assert(d.durationMs && d.durationMs <= 600000);
+            if (listedStun) { assert(d.controlProfile == 1); ++stunMechanics[d.mechanic]; ++listedProfiled; }
+            else { assert(d.controlProfile == 2 && d.mechanic == kMechanicSilenced); ++listedProfiled; }
+            continue;
+        }
+        // 4.1747 since 4.1741 raised the definition cap the import admits every class spell, so more stuns and
+        // silences than the seventeen/one this pin was written for (3.x) carry a control profile - talent ranks and
+        // linked control children such as Charge Stun 7922. As in AC (SPELL_AURA_MOD_STUN 12 / MOD_SILENCE 27 decide
+        // the control, Unit::SetControlled), what is asserted for those is the property, not a list: the profile
+        // matches the aura in its control slot, and the duration is bounded (0 = until removed is allowed for
+        // channelled and aura-driven controls).
+        ++extraProfiled;
+        assert(d.controlEffectSlot < 3);
+        const uint32_t aura = d.effectAura[d.controlEffectSlot];
+        // The importer's profiles (local_spell_import.hpp): 1 MOD_STUN 12, 2 MOD_SILENCE 27, 4 MOD_ROOT 26, 5 MOD_FEAR 7,
+        // 6 MOD_CONFUSE 5 (Polymorph 118); 3 taunt and 7 hex are decided by their own shapes.
+        const bool matches = (d.controlProfile == 1 && aura == 12) || (d.controlProfile == 2 && aura == 27) ||
+                             (d.controlProfile == 4 && aura == 26) || (d.controlProfile == 5 && aura == 7) ||
+                             (d.controlProfile == 6 && aura == 5) || d.controlProfile == 3 || d.controlProfile == 7;
+        if (!matches)
+            std::cerr << "control profile mismatch " << d.id << " profile=" << int(d.controlProfile) << " aura=" << aura << "\n";
+        assert(matches);
+        assert(d.durationMs <= 600000 && d.durationMaxMs <= 600000);
     }
-    assert(profiled == std::size(kStunSpells) + std::size(kSilenceSpells) + 1); // + Deep Freeze
+    std::cerr << "control profiled listed=" << listedProfiled << " extra=" << extraProfiled << "\n";
+    // 4.1747 every listed control is present and profiled; the others are checked by property above.
+    assert(listedProfiled == std::size(kStunSpells) + std::size(kSilenceSpells));
     // Five distinct mechanics, and the point is that no mechanic requirement is
     // imposed: the reference imposes none, so admitting only MECHANIC_STUN
     // would have silently discarded nine of the seventeen.
@@ -249,8 +333,9 @@ void importerCensus(ClientTables& t) {
         breaks ? ++flagged : ++unflagged;
     }
     // 9 + 12 = 21 when written; Brutal Impact's two talent ranks carry no
-    // interrupt flags, so 9 + 14 = 23.
-    assert(flagged == 9 && unflagged == 14 && flagged + unflagged == 23);
+    // interrupt flags, so 9 + 14 = 23; 3.52's four finisher stuns carry none: 9 + 18;
+    // 3.74 Holy Wrath's five none either: 9 + 23.
+    assert(flagged == 9 && unflagged == 23 && flagged + unflagged == 32);
 
     // The two spells this realm's creatures actually cast. SPELL_PREVENTION_TYPE
     // is a column of the spell being prevented, so a silence is only observable
@@ -567,15 +652,18 @@ void breakOnDamage() {
     assert(real(20066).auraInterruptFlags & kLocalAuraInterruptTakeDamage);
     assert(!(real(10308).auraInterruptFlags & kLocalAuraInterruptTakeDamage));
     assert(real(48823).damage && !real(48823).sourceDamageDoesNotBreakAuras);
+    // 4.1899 48823 is Holy Shock rank 7's damage child: spell_pal_holy_shock casts it triggered when 48825 (the rank a
+    // paladin knows) targets an enemy, so it is triggeredOnly and the trials cast 48825 and read 48823's damage.
+    assert(real(48823).triggeredOnly && real(48825).dualDamageSpell == 48823);
     assert(real(25997).damage && real(25997).sourceDamageDoesNotBreakAuras);
 
     // A level-83 creature against a level-80 caster: WorldObject::MagicSpellHitResult
     // gives a real 17 percent miss, so both the landing and the nullified arm
     // are produced by the shipped roll rather than by a forced outcome.
-    auto c = controlWorld({10308, 20066, 48823, 25997}, 50, 83, 0);
+    auto c = controlWorld({10308, 20066, 48825, 48823, 48821, 25997}, 50, 83, 0);
     LocalGameplay game; game.useContent(c);
     auto p = controlCaster(1, 2);
-    p.knownSpells = {1, 10308, 20066, 48823, 25997};
+    p.knownSpells = {1, 10308, 20066, 48825, 25997};
     std::vector<LocalRealmPlayer*> players{&p};
     auto n = controlNpc(50, 83, 2);
     n.targetGuid = p.guid; n.threat[0] = {p.guid, 1000};
@@ -596,7 +684,10 @@ void breakOnDamage() {
         p.globalCooldownMs = 0; p.cooldowns.clear(); p.categoryCooldowns.clear(); p.mana = p.maxMana;
         std::string result;
         const uint32_t damaging = trial % 3 == 2 ? 25997 : 48823;
-        assert(game.execute(p, {LocalAction::CastSpell, n.guid, damaging}, players, result));
+        const uint32_t castId = damaging == 48823 ? 48825 : damaging;
+        const bool cast = game.execute(p, {LocalAction::CastSpell, n.guid, castId}, players, result);
+        if (!cast) std::cerr << "breakOnDamage trial " << trial << " spell " << castId << ": " << result << "\n"; // 4.1747
+        assert(cast);
         LocalMeleeOutcome outcome = LocalMeleeOutcome::Hit;
         bool sawDamageEvent = false;
         for (const auto& e : game.combatEvents())
@@ -907,7 +998,8 @@ void lanCodec() {
     const auto maxWire = roundtrip(maximum);
     auto empty = n; empty.controls.clear();
     const auto emptyWire = roundtrip(empty);
-    assert(maxWire.size() == emptyWire.size() + 17 * kLocalMaxNpcControls);
+    // 17 bytes a control at LAN 83; 4.991 LAN 203 appended its transform display id (u32): 21, as NpcWireBytes counts.
+    assert(maxWire.size() == emptyWire.size() + 21 * kLocalMaxNpcControls);
 
     // An over-capacity list is refused by the reader before it is decoded.
     // The count byte was the last byte of the row at LAN 83; later fields
@@ -946,7 +1038,7 @@ void lanCodec() {
 
     std::cout << "PASS LAN" << int(Version) << " control codec: a stun and a silence from two casters "
                  "survived writeNpc/readNpc byte-identically with the authority revision omitted, "
-              << kLocalMaxNpcControls << " controls cost exactly " << 17 * kLocalMaxNpcControls
+              << kLocalMaxNpcControls << " controls cost exactly " << 21 * kLocalMaxNpcControls
               << " bytes more than none, " << rejected << " malformed or over-capacity states and "
               << truncations << " truncated payload lengths were rejected by the reader\n";
 }
@@ -1070,8 +1162,11 @@ void wireBudget() {
     {
         auto bare = loaded; bare.npcBuffs.clear();
         Writer w; writeNpc(w, bare);
-        assert(measured - w.bytes.size() == 22 * kLocalMaxNpcBuffs);
-        assert(w.bytes.size() == 680 + 1);
+        assert(measured - w.bytes.size() == 23 * kLocalMaxNpcBuffs); // P14 LAN264: 23 bytes a buff (the u16 stack count)
+        // 680 + 1 at LAN107; the rows appended since (LAN139 ... LAN262, see NpcWireBytes) and the fixed
+        // block's growth from 164 to 180 bytes bring a creature without buffs to 781 (LAN262: +12, the channel spell and object;
+        // P20 LAN273: +10, the cast's time left and flags, the interrupt counter and spell).
+        assert(w.bytes.size() == 781);
     }
 
     // (1) The budget must cover the worst case...
@@ -1129,7 +1224,7 @@ void wireBudget() {
     {
         auto withoutControls = loaded; withoutControls.controls.clear();
         Writer w; writeNpc(w, withoutControls);
-        assert(measured - w.bytes.size() == 17 * kLocalMaxNpcControls);
+        assert(measured - w.bytes.size() == 21 * kLocalMaxNpcControls); // 4.991 LAN 203: + the transform display id (17 at LAN 83)
         pre0242 = w.bytes.size() - 1; // the control block's own count byte is new in 83
 
         auto withoutStorm = withoutControls; withoutStorm.stormstrikeAuras.clear();

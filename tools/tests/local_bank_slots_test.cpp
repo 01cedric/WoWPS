@@ -1,4 +1,6 @@
 #include "game/local_bots.hpp"
+#include <chrono>
+#include <random>
 #define private public
 #include "game/local_realm.hpp"
 #undef private
@@ -39,7 +41,9 @@ static void authority(){
     // mode keeps the banker friendly and in range and puts a live hostile
     // creature the player is actually engaged with on the map beside it.
     for(int mode=0;mode<6;++mode){auto n=banker();auto foe=rewardNpc(99);p=player(1);if(mode==0)p.dead=true;if(mode==1)p.flight.active=true;if(mode==2)p.castingSpellId=1;if(mode==3)p.attackTarget=foe.guid;if(mode==4)n.x=100;if(mode==5)n.instanceId=1;std::vector<LocalRealmNpc> around{n};if(mode==3)around.push_back(foe);game.setRemoteNpcs(around);reject(deposit(p,1,28,1));}
-    game.setRemoteNpcs({banker()});p=player(1);p.inventory.assign(24,{117,20});p.bank.fill({118,20});assert(call(deposit(p,24,28,20)));assert(p.inventory.size()==24 && p.inventory[23].itemId==118 && p.bank[27].itemId==117);
+    game.setRemoteNpcs({banker()});p=player(1);// 4.1004 a full backpack is its 16 cells (no bags worn).
+    p.inventory.assign(kLocalBackpackCells,{117,20});p.bank.fill({118,20});assert(call(deposit(p,kLocalBackpackCells,28,20)));
+    assert(p.inventory.size()==kLocalBackpackCells && p.inventory[kLocalBackpackCells-1].itemId==118 && p.bank[27].itemId==117);
     std::cout<<"PASS targeted bank authority: chosen empty/merge/swap slots, full bags/bank, exact source consumption, stale item/count guards, malformed arguments, equipped-copy and service/state protections\n";
     p=player(1);LocalRealmCommand buy{LocalAction::BuyFromVendor,1,900000};buy.serviceNpcGuid=banker().guid;reject(buy);assert(localVendorBuyTotal(*content->item(900000),1)==1000000005ULL);
     p.inventory={{900000,5}};p.money=0;LocalRealmCommand sell{LocalAction::SellToVendor,5,900000};sell.serviceNpcGuid=banker().guid;reject(sell);assert(p.buyback.empty());
@@ -53,7 +57,7 @@ static void bankLan(){
     h.state=LocalRealmState::Hosting;g.state=LocalRealmState::Connected;h.realmId=g.realmId=123;h.directory=dir;h.self=player(1);g.self=player(2);h.saved={{{1,11},h.self},{{2,22},g.self}};
     assert(h.openSocket(0) && g.openSocket(0));g.host=loopback(h.port);g.session=987;LocalRealm::Impl::Peer peer;peer.guid=2;peer.identity={2,22};peer.address=loopback(g.port);peer.session=g.session;peer.loading=false;h.peers.push_back(peer);
     h.gameplay.setRemoteNpcs({banker()});g.gameplay.setRemoteNpcs({banker()});h.refreshPlayers();g.players=h.players;auto& member=h.saved[1].player;const auto good=h.directory;
-    auto receive=[&]{for(;;){std::array<uint8_t,MaxPacket+1> b{};auto n=::recvfrom(g.socket,reinterpret_cast<char*>(b.data()),b.size(),net::datagramFlags(),nullptr,nullptr);if(n<0){assert(net::isWouldBlock(net::lastError()));break;}assert(size_t(n)<=MaxPacket);Reader r(b.data(),n);assert(r.u32()==WireMagic && r.u8()==Version);auto type=Message(r.u8());assert(r.u16()==n);auto seq=r.u32();auto token=r.u64();g.handleClient(type,r,g.host,token,seq);}};
+    auto receive=[&]{for(;;){std::array<uint8_t,MaxPacket+1> b{};auto n=::recvfrom(g.socket,reinterpret_cast<char*>(b.data()),b.size(),net::datagramFlags(),nullptr,nullptr);if(n<0){assert(net::isWouldBlock(net::lastError()));break;}assert(size_t(n)<=MaxPacket);Reader r(b.data(),n);assert(r.u32()==WireMagic && r.u8()==WireByte);auto type=Message(r.u8());assert(r.u16()==n);auto seq=r.u32();auto token=r.u64();g.handleClient(type,r,g.host,token,seq);}};
     auto command=[&](LocalRealmCommand c){assert(guest.command(c));guest.update(.21f);h.receive();h.history(h.peers[0]);receive();assert(g.pendingCommands.empty());};
     auto wire=[&](uint32_t id,LocalRealmCommand c,bool extension){Writer w;w.u32(id);w.u8(uint8_t(c.action));w.u64(c.target);w.u32(c.id);w.u32(c.bid);w.u32(c.buyout);w.u32(c.durationMinutes);if(extension){w.u16(c.bankSourceCount);w.u16(c.bankDestinationCount);}w.u64(c.serviceNpcGuid);assert(HeaderSize+w.bytes.size()<=MaxPacket);g.send(Message::Command,g.session,w,g.host);h.receive();receive();};
     auto c=deposit(member,1,28,4);wire(1,c,false);assert(h.peers[0].lastCommand==0 && member.inventory[0].count==10);
@@ -65,7 +69,15 @@ static void bankLan(){
     assert(host.depositBankSlot(1,28,4,{117,10},{},banker().guid));
     c=deposit(member,1,2,6);auto before=member;h.directory+="/missing/swap";command(c);assert(member.inventory==before.inventory && member.bank==before.bank);h.directory=good;command(c);assert((member.inventory[0]==LocalItemStack{118,3,0}) && (member.bank[1]==LocalItemStack{117,6}) && g.self.inventory==member.inventory);
     assert(host.depositBankSlot(1,2,6,{117,6},{118,3},banker().guid));
+    // P15 Save109 the realm's world states (WorldState::setWorldState's `worldstates` rows, LoadWorldStates at startup): Riggle
+    // Bassbait's winner (197 previous win time, 198 has winner) survives the restart; a set marks the realm dirty.
+    h.dirty=false;h.savedWorldStatesRevision=localWorldStatesRevision();h.playedSavedAt=1e18;
+    localSetWorldState(197,1700000000u);localSetWorldState(198,1);h.playedAt=h.now;h.now+=2;h.accruePlayed();assert(h.dirty);
+    assert(h.saveRealm()&&h.savedWorldStatesRevision==localWorldStatesRevision());
+    localWorldStates().clear();assert(!localWorldState(198));
     LocalRealm::Impl loaded,scanner;loaded.gameplay.useContent(content);assert(loaded.parseSave(h.directory+"/realm.wprs") && scanner.parseSave(h.directory+"/realm.wprs"));for(uint64_t id:{1,2}){const auto* p=loaded.findSaved(id);assert(p && (p->player.inventory[0]==LocalItemStack{118,3,0}) && (p->player.bank[1]==LocalItemStack{117,6}) && p->player.bank[27].count==4);assert(scanner.findSaved(id)->player.bank==p->player.bank);}
+    assert(localWorldStates().size()==2&&localWorldState(197)==1700000000u&&localWorldState(198)==1);
+    std::cout<<"PASS Save"<<int(SaveVersion)<<" world states: the fishing contest's winner and win time restored at the realm's reload\n";
     host.stop();guest.stop();std::filesystem::remove_all(dir);
     std::cout<<"PASS targeted bank LAN/save: actual new command encoding, missing extension rejection, host/guest disk rollback, stale/replayed/changed-destination commands, slot swaps, save28 and catalog-free reload\n";
 }

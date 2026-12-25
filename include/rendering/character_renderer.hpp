@@ -3,7 +3,7 @@
 #include "rendering/vk_shader.hpp"
 #include "rendering/shadow_params.hpp"
 #include "rendering/shadow_texture_cache.hpp"
-#include "rendering/bone_hierarchy.hpp"
+#include "rendering/character_pose_cache.hpp"
 #include "rendering/bone_upload_state.hpp"
 #include "rendering/character_placement_cache.hpp"
 
@@ -99,6 +99,19 @@ public:
     /// the scene one draw at a time to learn which one the GPU refuses.
     void render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const Camera& camera,
                 int drawFilter = -1);
+    /// 4.1504 frame-wide transparent pass: with the blended pass deferred, render() records the
+    /// depth-writing batches only (blend modes 0 and 1, and whole-instance fades), and
+    /// renderBlendedPass() records the blended batches (blend mode 2 and up, which write no depth)
+    /// of the same instances afterwards, after the M2 opaque pass - the same split as the WMO and M2
+    /// renderers' (4.1500). Each instance still draws its blended batches after its own opaque
+    /// ones, so the hair-over-cape order of the two-pass loop holds.
+    void setDeferBlendedPass(bool defer) { deferBlendedPass_ = defer; }
+    void renderBlendedPass(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const Camera& camera) {
+        if (!deferBlendedPass_ || renderPassOverride_ != VK_NULL_HANDLE) return; // previews draw inline
+        blendedPhase_ = true;
+        render(cmd, perFrameSet, camera);
+        blendedPhase_ = false;
+    }
     /// How many draws the last render() call counted, and what the filtered
     /// one was (model, batch, indices), for the log line written before its submit.
     [[nodiscard]] uint32_t lastRenderDrawCount() const { return drawsCounted_; }
@@ -338,6 +351,7 @@ private:
         bool animationLoop = true;
         uint32_t oneShotReturnAnim = 0; // Anim to resume when a one-shot ends (0 = Stand)
         bool isDead = false;  // Prevents movement while in death state
+        CharacterPoseCache poseCache;
         std::vector<glm::mat4> boneMatrices;  // Current bone transforms
 
         // Geoset visibility - which submesh IDs to render
@@ -401,8 +415,6 @@ private:
     void setupModelBuffers(M2ModelGPU& gpuModel);
     void calculateBindPose(M2ModelGPU& gpuModel);
     void calculateBoneMatrices(CharacterInstance& instance);
-    glm::mat4 getBoneTransform(const pipeline::M2Bone& bone, float animTime, float globalSeqTime,
-                               int sequenceIndex, const std::vector<uint32_t>& globalSeqDurations);
     [[nodiscard]] glm::mat4 getModelMatrix(const CharacterInstance& instance) const;
     void destroyModelGPU(M2ModelGPU& gpuModel, bool defer = false);
     void destroyInstanceBones(CharacterInstance& inst, bool defer = false);
@@ -481,6 +493,8 @@ private:
     // Descriptor pool
     uint32_t drawsCounted_ = 0;
     uint32_t submittedDraws_ = 0;
+    bool deferBlendedPass_ = false; // 4.1504
+    bool blendedPhase_ = false;     // 4.1504 renderBlendedPass() is recording
     std::string lastDrawDescription_;
     DrawOverrides drawOverrides_;
     VkDescriptorPool materialDescPools_[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};

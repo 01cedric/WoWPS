@@ -33,7 +33,41 @@ inline constexpr LocalFormProfile kLocalForms[]={
     // SpellShapeshiftForm 16: Beast, model 4613, no alternate action bar or
     // attack-speed override. Spell 2645 supplies the 40% run-speed aura.
     {2645,16,7,0,LocalResourceType::Mana,4613,4613,100,100,100,100,140,100},
+    // SpellShapeshiftForm 30: Stealth, no model, the rogue's stealth bar
+    // (bonus bar 1); Stealth's own MOD_DECREASE_SPEED -30 on every move.
+    {1784,30,4,1,LocalResourceType::Energy,0,0,100,100,100,100,70,70},
+    // SpellShapeshiftForm 28: Shadow, no model, no bar. Shadowform's own
+    // MOD_DAMAGE_PERCENT_TAKEN -15 %; HandleShapeshiftBoosts' 49868 carries the
+    // MOD_THREAT -30 % (its DoT critical arms are not admitted here).
+    {15473,28,5,0,LocalResourceType::Mana,0,0,100,70,100,85,100,100},
+    // SpellShapeshiftForm 31: Moonkin, bonus bar 4, models 15374 / 15375.
+    // HandleShapeshiftBoosts' 24905 (Moonkin Form (Passive)): MOD_BASE_RESISTANCE_PCT
+    // of armor +370 % (its PROC_TRIGGER_SPELL 53506 and the zero MOD_TOTAL_STAT
+    // are not carried); the form's own 24907 is a raid aura (local_area_aura_import).
+    {24858,31,11,4,LocalResourceType::Mana,15374,15375,470,100,100,100,100,100},
+    // SpellShapeshiftForm 2: Tree of Life, bonus bar 2, model 864;
+    // HandleShapeshiftBoosts' 34123 is its raid aura (MOD_HEALING_PCT).
+    {33891,2,11,2,LocalResourceType::Mana,864,864,100,100,100,100,100,100},
+    // SpellShapeshiftForm 22: Metamorphosis, no bar, model 25277; the spell's
+    // own MOD_BASE_RESISTANCE_PCT armor +600 % and MOD_DAMAGE_PERCENT_DONE +20 %
+    // (every school: melee here, spells through the form aura). 30 s.
+    {47241,22,9,0,LocalResourceType::Mana,25277,25277,700,100,120,100,100,100},
+    // SpellShapeshiftForm 29 / 27: Flight Form / Swift Flight Form, no bar;
+    // player_shapeshift_model's Night Elf / Tauren models. HandleShapeshiftBoosts'
+    // 33948 / 40121: MOD_INCREASE_SPEED +60 / +100 % and MOD_INCREASE_FLIGHT_SPEED
+    // +150 / +280 % (localFormFlightPercent); 34764 / 40122 are MOD_PACIFY.
+    {33943,29,11,0,LocalResourceType::Mana,20857,20872,100,100,100,100,160,100},
+    {40120,27,11,0,LocalResourceType::Mana,21243,21244,100,100,100,100,200,100},
+    // SpellShapeshiftForm 26 (FORM_MASTER_ANGLER): the Hook of the Master Angler 19979's Master Angler 24347, any class
+    // (class 0 here: no power of its own - HandleAuraModShapeshift's PowerType stays POWER_MANA, so no pool changes), no bar,
+    // model 17170 (Player::GetModelForForm: the form's display), flags 0xd8 (no SHAPESHIFT_FLAG_STANCE: SpellInfo::CheckShapeshift
+    // acts as shifted). The spell's own MOD_INCREASE_SWIM_SPEED +35 % is the swim column; its WATER_BREATHING the breath rule.
+    {24347,26,0,0,LocalResourceType::Mana,17170,17170,100,100,100,100,100,135},
 };
+// the flight forms' MOD_INCREASE_FLIGHT_SPEED (33948 / 40121), and their
+// MOD_PACIFY (34764 / 40122: no melee).
+inline uint32_t localFormFlightPercent(uint8_t form){return form==29?150u:form==27?280u:0u;}
+inline bool localFormPacified(uint8_t form){return form==29||form==27;}
 inline const LocalFormProfile* localFormProfile(uint32_t spell){for(const auto& f:kLocalForms)if(f.spell==spell)return &f;return nullptr;}
 inline const LocalFormProfile* localFormProfileByForm(uint8_t form){for(const auto& f:kLocalForms)if(f.form==form)return &f;return nullptr;}
 // The reference's per-form grant table is the switch in
@@ -61,6 +95,18 @@ inline constexpr LocalFormBoost kLocalFormBoosts[]={
     {7381, uint64_t(1)<<18},                           // Berserker Stance Passive, form 19
 };
 inline const LocalFormBoost* localFormBoost(uint32_t spell){for(const auto& b:kLocalFormBoosts)if(b.spell==spell)return &b;return nullptr;}
+// spell_linked_spell SPELL_LINK_AURA rows of two form passives: Defensive
+// Stance Passive (7376, form 18) and Bear Form (Passive2) (21178, forms 5 and 8)
+// both add Tank Class Passive Threat (57339, MOD_THREAT +43 on every school)
+// when they are applied and remove it with them (Aura::HandleAuraSpecificMods).
+// ThreatManager::UpdateMySpellSchoolModifiers multiplies every MOD_THREAT
+// aura (GetTotalAuraMultiplierByMiscMask), so a tank's threat is the form's
+// 145 % times these 143 %.
+struct LocalFormLinkedAura { uint32_t parent; uint64_t forms; uint32_t child; };
+inline constexpr LocalFormLinkedAura kLocalFormLinkedAuras[]={
+    {7376, uint64_t(1)<<17, 57339},                    // Defensive Stance Passive, form 18
+    {21178,(uint64_t(1)<<4)|(uint64_t(1)<<7), 57339},  // Bear Form (Passive2), forms 5 and 8
+};
 // The three passives the reference reads on a transition to give resource BACK.
 // Furor is a druid dummy read by GetDummyAuraEffect(SPELLFAMILY_DRUID, 238, 0)
 // (SpellAuraEffects.cpp:2103); Stance Mastery and Tactical Mastery are found by
@@ -94,7 +140,7 @@ inline uint32_t localFormBoostAmount(uint32_t level,uint32_t base,float perLevel
     }
     return uint32_t(std::clamp(amount,0.0,1000000.0));
 }
-inline const LocalFormProfile* localActiveForm(const LocalRealmPlayer& p){const auto* f=localFormProfile(p.formSpellId);return f&&f->clazz==p.classId&&!p.dead?f:nullptr;}
+inline const LocalFormProfile* localActiveForm(const LocalRealmPlayer& p){const auto* f=localFormProfile(p.formSpellId);return f&&(f->clazz==p.classId||!f->clazz/* Master Angler */)&&!p.dead?f:nullptr;}
 inline uint32_t localBaseMana(const LocalRealmPlayer& p){return localClassBaseMana(p);}
 inline uint32_t localManaCapacity(const LocalRealmPlayer& p){return p.classId==11&&p.formSpellId&&p.resourceType!=LocalResourceType::Mana?p.druidManaCapacity:p.maxMana;}
 inline uint32_t localAvailableMana(const LocalRealmPlayer& p){return p.resourceType==LocalResourceType::Mana?p.mana:p.druidMana;}
@@ -111,7 +157,8 @@ inline bool localSpellFormReady(const LocalRealmPlayer& p,const LocalSpellDefini
     if(s.requiredForms&mask)return true;
     // Ghost Wolf is a real shapeshift (source flags 0xd8 have no STANCE bit),
     // while warrior stances permit normal non-shapeshifted activities.
-    const bool shifted=f&&(f->clazz==11||f->form==16);
+    // Master Angler (form 26, flags 0xd8) too: SPELL_ATTR0_NOT_SHAPESHIFTED and a Stances requirement refuse a spell.
+    const bool shifted=f&&(f->clazz==11||f->form==16||f->form==26);
     if(shifted&&(s.notShapeshifted||s.requiredForms))return false;
     return shifted||!s.requiredForms||s.allowWithoutForm;
 }
@@ -137,6 +184,7 @@ inline bool validLocalFormState(const LocalRealmPlayer& p){
     if(p.druidMana>1000000||p.druidManaRemainder>=1000)return false;
     if(!p.formSpellId)return !p.druidMana&&!p.druidManaRemainder;
     const auto* f=localFormProfile(p.formSpellId);
+    if(f&&!f->clazz)return !p.dead&&!p.druidMana&&!p.druidManaRemainder; // Master Angler keeps the class's own pool
     return f&&f->clazz==p.classId&&!p.dead&&p.resourceType==f->power&&
         (p.classId==11||(!p.druidMana&&!p.druidManaRemainder));
 }
@@ -155,6 +203,11 @@ inline void leaveLocalForm(LocalRealmPlayer& p){
 // passed in rather than read here because the bear grant is a roll and this
 // header has no random source.
 inline void enterLocalForm(LocalRealmPlayer& p,const LocalFormProfile& f,uint32_t entryResource=0){
+    // Master Angler: HandleAuraModShapeshift's RemoveAurasByType(SPELL_AURA_MOD_SHAPESHIFT) ends the old form or stance
+    // (a druid's pool back to mana, as its own removal); FORM_MASTER_ANGLER changes no power.
+    // A warrior's stance removal keeps no more rage than entryResource (the stance's remove arm: Stance Mastery + Tactical Mastery).
+    if(!f.clazz){if(p.classId==1&&p.formSpellId&&p.resourceType==LocalResourceType::Rage)p.mana=std::min(p.mana,entryResource);
+        leaveLocalForm(p);p.formSpellId=f.spell;p.mountSpellId=0;p.attackTimer=0;return;}
     if(p.classId==11){
         const auto mana=localAvailableMana(p);const auto rem=p.resourceType==LocalResourceType::Mana?p.resourceRegenRemainder:p.druidManaRemainder;
         p.druidMana=mana;p.druidManaRemainder=rem;p.resourceType=f.power;p.maxMana=f.power==LocalResourceType::Mana?p.druidManaCapacity:100;

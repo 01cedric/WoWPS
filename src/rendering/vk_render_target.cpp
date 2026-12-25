@@ -277,7 +277,7 @@ void VkRenderTarget::destroy(VkDevice device, VmaAllocator allocator) {
         renderPass_ = VK_NULL_HANDLE;
     }
     if (sampler_ && ownsSampler_) {
-        vkDestroySampler(device, sampler_, nullptr);
+        trackedVkDestroySampler(device, sampler_, nullptr);
     }
     sampler_ = VK_NULL_HANDLE;
     ownsSampler_ = true;

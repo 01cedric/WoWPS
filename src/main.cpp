@@ -4,6 +4,7 @@
 #include <exception>
 #include <csignal>
 #include <cstdlib>
+#include <cstdio>
 #include "core/env.hpp"
 #include <cctype>
 #include <filesystem>
@@ -14,6 +15,8 @@
 #endif
 #ifdef WOWEE_PS4
 #include "platform/ps4/ps4_platform.hpp"
+#include "platform/ps4/session_control.hpp"
+#include <orbis/SystemService.h>
 #endif
 
 // backtrace(3) and friends live in libSystem on macOS and in glibc on Linux, so
@@ -132,6 +135,32 @@ static void selectMacUserDataPath() {
     if (hasManifest) {
         wowee::core::setEnvVar("WOW_DATA_PATH", dataRoot.c_str(), /*overwrite=*/false);
     }
+}
+#endif
+
+#ifdef WOWEE_PS4
+namespace {
+void finishSession() {
+    using namespace wowee::platform::ps4;
+    // Application::shutdown has joined the save writer and workers, drained
+    // the GPU and closed video, audio and controller handles. A fresh image
+    // also discards libc arenas and thread-local state from this session.
+    const bool restart = session.action == SessionAction::Launcher;
+    wowee::core::Logger::getInstance().flushIfStale();
+    std::fflush(nullptr);
+    shutdownSystem();
+    if (restart) {
+        reportBootStage("session: load launcher");
+        const int result = sceSystemServiceLoadExec("/app0/eboot.bin", nullptr);
+        if (result >= 0) return;
+        char text[96];
+        std::snprintf(text, sizeof(text), "session: launcher load failed 0x%08x", unsigned(result));
+        reportBootStage(text);
+    }
+    reportBootStage("session: system exit");
+    const int result = sceSystemServiceLoadExec("exit", nullptr);
+    if (result < 0) reportBootStage("session: system exit refused");
+}
 }
 #endif
 
@@ -278,6 +307,13 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char* argv[]) {
         wowee::platform::ps4::reportBootStage("application: initializing");
 #endif
         if (!app.initialize()) {
+#ifdef WOWEE_PS4
+            if (wowee::platform::ps4::session.action == wowee::platform::ps4::SessionAction::Exit) {
+                app.shutdown();
+                finishSession();
+                return 0;
+            }
+#endif
             LOG_FATAL("Failed to initialize application");
 #ifdef WOWEE_PS4
             wowee::platform::ps4::showStartupError("Client initialization failed. Check boot.log and wowps.log.");
@@ -294,6 +330,9 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char* argv[]) {
         LOG_INFO("Application exited successfully");
 #if defined(__linux__) && !defined(__ANDROID__)
         if (g_emergencyDisplay) { XCloseDisplay(g_emergencyDisplay); g_emergencyDisplay = nullptr; }
+#endif
+#ifdef WOWEE_PS4
+        finishSession();
 #endif
         return 0;
     }

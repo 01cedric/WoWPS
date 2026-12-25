@@ -1,6 +1,7 @@
 #define MINIAUDIO_IMPLEMENTATION
 #include "audio/audio_engine.hpp"
 #include "audio/decoded_audio_cache.hpp"
+#include "audio/sound_processing.hpp"
 #ifdef WOWEE_PS4
 #include "platform/ps4/audio_backend_ps4.hpp"
 #endif
@@ -94,6 +95,9 @@ static DecodedAudioCache<DecodedWavCacheEntry> gDecodedWavCache(kDecodedAudioCac
 // Required because playSound2D() can be called from multiple threads
 // (main thread, async loaders, animation callbacks).
 static std::shared_mutex gDecodedWavCacheMutex;
+// PCM after a SoundFilter chain or the environment reverb, keyed by the source clip and the
+// processing. Only touched under AudioEngine::playbackMutex_.
+static DecodedAudioCache<DecodedWavCacheEntry> gProcessedWavCache(8ull * 1024 * 1024, 64);
 
 static uint64_t makeWavCacheKey(const std::vector<uint8_t>& wavData) {
     // Full encoded content: distinct WAVs commonly have identical headers and
@@ -363,11 +367,13 @@ bool AudioEngine::playSound2D(const std::vector<uint8_t>& wavData, float volume,
     if (masterVolume_ <= 0.0f || !hasVoiceCapacity()) return false;
 
     DecodedWavCacheEntry decoded;
-    if (!decodeWavCached(wavData, decoded) || !decoded.pcmData || decoded.frames == 0) {
+    uint64_t contentKey = 0;
+    if (!decodeWavCached(wavData, decoded, &contentKey) || !decoded.pcmData || decoded.frames == 0) {
         return false;
     }
-
-    return playDecoded2D(decoded, volume);
+    const uint32_t soundId = soundIdForContent(contentKey);
+    noteDuck(soundId, 0.0f, decoded);
+    return playDecoded2D(processed(decoded, contentKey, soundId, 0, true), volume);
 }
 
 bool AudioEngine::playDecoded2D(const DecodedWavCacheEntry& decoded, float volume) {
@@ -430,7 +436,7 @@ bool AudioEngine::playDecoded2D(const DecodedWavCacheEntry& decoded, float volum
     return true;
 }
 
-uint32_t AudioEngine::playSound2DStoppable(const std::vector<uint8_t>& wavData, float volume) {
+uint32_t AudioEngine::playSound2DStoppable(const std::vector<uint8_t>& wavData, float volume, bool loop) {
     std::lock_guard<std::recursive_mutex> playbackLock(playbackMutex_);
     if (cinematicAudioExclusive_) return 0;
     if (!initialized_ || !engine_ || wavData.empty()) return 0;
@@ -465,6 +471,7 @@ uint32_t AudioEngine::playSound2DStoppable(const std::vector<uint8_t>& wavData, 
     sound.markInitialised();
 
     ma_sound_set_volume(sound.get(), volume);
+    ma_sound_set_looping(sound.get(), loop ? MA_TRUE : MA_FALSE); // 4.1507
     if (ma_sound_start(sound.get()) != MA_SUCCESS) {
         return 0;
     }
@@ -474,6 +481,14 @@ uint32_t AudioEngine::playSound2DStoppable(const std::vector<uint8_t>& wavData, 
     activeSounds_.reserve(activeSounds_.size() + 1);
     activeSounds_.push_back({sound.release(), audioBuffer.release(), decoded.pcmData, id});
     return id;
+}
+
+bool AudioEngine::isSoundActive(uint32_t id) {
+    std::lock_guard<std::recursive_mutex> playbackLock(playbackMutex_);
+    if (id == 0) return false;
+    for (const auto& active : activeSounds_)
+        if (active.id == id) return ma_sound_is_playing(active.sound) == MA_TRUE;
+    return false;
 }
 
 void AudioEngine::stopSound(uint32_t id) {
@@ -494,6 +509,27 @@ void AudioEngine::stopSound(uint32_t id) {
 }
 
 bool AudioEngine::playSound2D(const std::string& mpqPath, float volume, float pitch) {
+    (void)pitch; // same NO_PITCH 2D channel as the byte overload
+    return playSound2DPath(mpqPath, volume, 0);
+}
+
+bool AudioEngine::playSound2DFiltered(const std::string& mpqPath, float volume, uint32_t soundFilterId) {
+    return playSound2DPath(mpqPath, volume, soundFilterId);
+}
+
+bool AudioEngine::playSound2DFiltered(const std::vector<uint8_t>& wavData, float volume, uint32_t soundFilterId) {
+    std::lock_guard<std::recursive_mutex> playbackLock(playbackMutex_);
+    if (cinematicAudioExclusive_ || !initialized_ || !engine_ || wavData.empty()) return false;
+    update(0.0f);
+    if (masterVolume_ <= 0.0f || !hasVoiceCapacity()) return false;
+    DecodedWavCacheEntry decoded;
+    uint64_t contentKey = 0;
+    if (!decodeWavCached(wavData, decoded, &contentKey) || !decoded.pcmData || decoded.frames == 0) return false;
+    const uint32_t soundId = soundIdForContent(contentKey);
+    return playDecoded2D(processed(decoded, contentKey, soundId, soundFilterId, true), volume);
+}
+
+bool AudioEngine::playSound2DPath(const std::string& mpqPath, float volume, uint32_t filterId) {
     std::lock_guard<std::recursive_mutex> playbackLock(playbackMutex_);
     if (cinematicAudioExclusive_) return 0;
     // Which file, and how loud, for the one-shots that name a path.
@@ -507,10 +543,10 @@ bool AudioEngine::playSound2D(const std::string& mpqPath, float volume, float pi
         LOG_WARNING("AudioEngine::playSound2D(path): no AssetManager set");
         return false;
     }
-    (void)pitch; // same NO_PITCH 2D channel as the byte overload
     if (!initialized_ || !engine_) return false;
     update(0.0f);
     if (masterVolume_ <= 0.0f || !hasVoiceCapacity()) return false;
+    const uint32_t soundId = processing_ ? processing_->soundIdForPath(mpqPath) : 0;
     try {
         DecodedWavCacheEntry decoded;
         // A warm ambience clip needs neither a new 5 MiB MPQ read nor a hash.
@@ -521,7 +557,10 @@ bool AudioEngine::playSound2D(const std::string& mpqPath, float volume, float pi
                 std::lock_guard<std::shared_mutex> cacheLock(gDecodedWavCacheMutex);
                 cached = gDecodedWavCache.find(found->second, decoded);
             }
-            if (cached) return playDecoded2D(decoded, volume);
+            if (cached) {
+                noteDuck(soundId, 0.0f, decoded);
+                return playDecoded2D(processed(decoded, found->second, soundId, filterId, true), volume);
+            }
             decodedPathKeys_.erase(found);
         }
         auto data = assetManager_->readFileBounded(mpqPath, 32ull * 1024 * 1024);
@@ -539,20 +578,21 @@ bool AudioEngine::playSound2D(const std::string& mpqPath, float volume, float pi
                 // Optional metadata may fail; the already decoded clip can play.
             }
         }
-        return playDecoded2D(decoded, volume);
+        noteDuck(soundId, 0.0f, decoded);
+        return playDecoded2D(processed(decoded, contentKey, soundId, filterId, true), volume);
     } catch (const std::bad_alloc&) {
         LOG_WARNING("Audio clip skipped: CPU allocation failed for ", mpqPath);
         return false;
     }
 }
 
-uint32_t AudioEngine::playSound2DStoppable(const std::string& mpqPath, float volume) {
+uint32_t AudioEngine::playSound2DStoppable(const std::string& mpqPath, float volume, bool loop) {
     std::lock_guard<std::recursive_mutex> playbackLock(playbackMutex_);
     if (cinematicAudioExclusive_) return 0;
     if (!assetManager_) return 0;
     try {
         auto data = assetManager_->readFileBounded(mpqPath, 32ull * 1024 * 1024);
-        return playSound2DStoppable(data, volume);
+        return playSound2DStoppable(data, volume, loop);
     } catch (const std::bad_alloc&) {
         LOG_WARNING("Audio clip skipped: CPU allocation failed for ", mpqPath);
         return 0;
@@ -561,16 +601,45 @@ uint32_t AudioEngine::playSound2DStoppable(const std::string& mpqPath, float vol
 
 bool AudioEngine::playSound3D(const std::vector<uint8_t>& wavData, const glm::vec3& position,
                               float volume, float pitch, float maxDistance, float referenceDistance) {
+    return playSound3DImpl(wavData, position, volume, pitch, maxDistance, referenceDistance, 0);
+}
+
+bool AudioEngine::playSound3DImpl(const std::vector<uint8_t>& wavData, const glm::vec3& position,
+                                  float volume, float pitch, float maxDistance, float referenceDistance,
+                                  uint32_t soundIdHint) {
     std::lock_guard<std::recursive_mutex> playbackLock(playbackMutex_);
     if (cinematicAudioExclusive_) return 0;
     if (!initialized_ || !engine_ || wavData.empty()) return false;
     update(0.0f); // menu sounds also retire when no world renderer is updating
     if (masterVolume_ <= 0.0f || !hasVoiceCapacity()) return false;
 
-    DecodedWavCacheEntry decoded;
-    if (!decodeWavCached(wavData, decoded) || !decoded.pcmData || decoded.frames == 0) {
+    DecodedWavCacheEntry source;
+    uint64_t contentKey = 0;
+    if (!decodeWavCached(wavData, source, &contentKey) || !source.pcmData || source.frames == 0) {
         return false;
     }
+    // SoundEntriesAdvanced and the environment: inside InnerRadius2D the sound plays without
+    // position; a ducking row lowers the music; EAXDef feeds the area's reverb.
+    // between InnerRadius2D and OuterRadius2D the direction blends from straight ahead (no
+    // panning) to the true one at the true distance, so the attenuation is unchanged and only the
+    // stereo image widens with distance (spatialDirection, sound_processing.hpp).
+    const uint32_t soundId = soundIdHint ? soundIdHint : soundIdForContent(contentKey);
+    const float distance = glm::length(position - listenerPosition_);
+    noteDuck(soundId, distance, source);
+    glm::vec3 playPosition = position;
+    if (processing_) {
+        if (const auto* adv = processing_->advancedForSound(soundId)) {
+            const float blend = SoundProcessingTables::spatialBlend(*adv, distance);
+            if (blend <= 0.0f) return playDecoded2D(processed(source, contentKey, soundId, 0, true), volume);
+            if (blend < 1.0f) {
+                const auto dir = SoundProcessingTables::spatialDirection(
+                    {listenerForward_.x, listenerForward_.y, listenerForward_.z},
+                    {position.x - listenerPosition_.x, position.y - listenerPosition_.y, position.z - listenerPosition_.z}, blend);
+                playPosition = listenerPosition_ + glm::vec3(dir[0], dir[1], dir[2]) * distance;
+            }
+        }
+    }
+    const DecodedWavCacheEntry decoded = processed(source, contentKey, soundId, 0, true);
 
     if (!hasVoiceCapacity(decoded.pcmData->capacity())) return false;
 
@@ -616,7 +685,7 @@ bool AudioEngine::playSound3D(const std::vector<uint8_t>& wavData, const glm::ve
     sound.markInitialised();
 
     // Set 3D position and attenuation
-    ma_sound_set_position(sound.get(), position.x, position.y, position.z);
+    ma_sound_set_position(sound.get(), playPosition.x, playPosition.y, playPosition.z);
     ma_sound_set_volume(sound.get(), volume);
     ma_sound_set_pitch(sound.get(), pitch);  // Enable pitch variation
     ma_sound_set_attenuation_model(sound.get(), ma_attenuation_model_inverse);
@@ -652,7 +721,8 @@ bool AudioEngine::playSound3D(const std::string& mpqPath, const glm::vec3& posit
             LOG_WARNING("AudioEngine::playSound3D: failed to load '", mpqPath, "'");
             return false;
         }
-        return playSound3D(data, position, volume, pitch, maxDistance, referenceDistance);
+        return playSound3DImpl(data, position, volume, pitch, maxDistance, referenceDistance,
+                               processing_ ? processing_->soundIdForPath(mpqPath) : 0);
     } catch (const std::bad_alloc&) {
         LOG_WARNING("Audio clip skipped: CPU allocation failed for ", mpqPath);
         return false;
@@ -686,6 +756,8 @@ void AudioEngine::stopAllSounds() {
     decodedPathKeys_.clear();
     // Keep monotonically increasing handles, so old precast IDs cannot stop
     // unrelated sounds in the next world session.
+    gProcessedWavCache.clear();
+    ducks_.clear();
     std::lock_guard<std::shared_mutex> cacheLock(gDecodedWavCacheMutex);
     gDecodedWavCache.clear();
 }
@@ -740,7 +812,7 @@ void AudioEngine::setCinematicAudioExclusive(bool exclusive) {
     if (cinematicAudioExclusive_ == exclusive) return;
     cinematicAudioExclusive_ = exclusive;
     if (exclusive) stopAllSounds();
-    if (musicSound_) ma_sound_set_volume(musicSound_, exclusive ? 0.0f : musicVolume_);
+    if (musicSound_) ma_sound_set_volume(musicSound_, musicVolumeNow());
     LOG_INFO("[INTRO_AUDIO] exclusive=", exclusive);
 }
 
@@ -842,7 +914,7 @@ bool AudioEngine::playMusic(std::shared_ptr<const std::vector<uint8_t>> musicDat
     }
 
     // Set volume and looping
-    ma_sound_set_volume(musicSound_, cinematicAudioExclusive_ ? 0.0f : volume);
+    ma_sound_set_volume(musicSound_, musicVolumeNow());
     ma_sound_set_looping(musicSound_, loop ? MA_TRUE : MA_FALSE);
 
     // Start playback
@@ -903,17 +975,17 @@ void AudioEngine::setMusicVolume(float volume) {
     std::lock_guard<std::recursive_mutex> playbackLock(playbackMutex_);
     musicVolume_ = glm::clamp(volume, 0.0f, 1.0f);
     if (musicSound_) {
-        ma_sound_set_volume(musicSound_, cinematicAudioExclusive_ ? 0.0f : musicVolume_);
+        ma_sound_set_volume(musicSound_, musicVolumeNow());
     }
 }
 
 void AudioEngine::update(float deltaTime) {
     std::lock_guard<std::recursive_mutex> playbackLock(playbackMutex_);
-    (void)deltaTime;
 
     if (!initialized_ || !engine_) {
         return;
     }
+    updateDucks(deltaTime);
 
     if (narrationSound_ && !narrationPaused_ && ma_sound_at_end(narrationSound_))
         stopNarration();
@@ -933,6 +1005,112 @@ void AudioEngine::update(float deltaTime) {
         } else {
             ++i;
         }
+    }
+}
+
+} // namespace audio
+} // namespace wowee
+
+namespace wowee {
+namespace audio {
+
+// ---- 4.1894 sound processing (SoundEntriesAdvanced, SoundFilter, SoundProviderPreferences, SoundSamplePreferences)
+
+void AudioEngine::setSoundProcessing(std::shared_ptr<const SoundProcessingTables> tables) {
+    std::lock_guard<std::recursive_mutex> playbackLock(playbackMutex_);
+    processing_ = std::move(tables);
+    gProcessedWavCache.clear();
+}
+
+void AudioEngine::setEnvironment(uint32_t providerPrefId) {
+    std::lock_guard<std::recursive_mutex> playbackLock(playbackMutex_);
+    environmentId_ = providerPrefId;
+}
+
+void AudioEngine::noteSamplePath(const std::vector<uint8_t>& wavData, const std::string& path) {
+    if (wavData.empty() || path.empty()) return;
+    const uint64_t key = makeWavCacheKey(wavData);
+    std::lock_guard<std::recursive_mutex> playbackLock(playbackMutex_);
+    if (samplePathByContent_.size() >= 8192) samplePathByContent_.clear();
+    samplePathByContent_[key] = path;
+}
+
+uint32_t AudioEngine::soundIdForContent(uint64_t contentKey) const {
+    if (!processing_ || !contentKey) return 0;
+    const auto it = samplePathByContent_.find(contentKey);
+    return it == samplePathByContent_.end() ? 0 : processing_->soundIdForPath(it->second);
+}
+
+float AudioEngine::musicVolumeNow() const {
+    return cinematicAudioExclusive_ ? 0.0f : musicVolume_ * musicDuck_;
+}
+
+void AudioEngine::noteDuck(uint32_t soundId, float distance, const DecodedWavCacheEntry& decoded) {
+    if (!processing_ || !soundId || decoded.sampleRate == 0) return;
+    const auto* adv = processing_->advancedForSound(soundId);
+    if (!adv) return;
+    const float factor = SoundProcessingTables::duckFactor(adv->duckToMusic, *adv, distance);
+    if (factor >= 1.0f) return;
+    Duck d;
+    d.factor = factor;
+    d.length = static_cast<float>(decoded.frames) / static_cast<float>(decoded.sampleRate);
+    d.attack = adv->timeToDuck / 1000.0f;
+    d.release = adv->timeToUnduck / 1000.0f;
+    if (ducks_.size() >= 32) ducks_.erase(ducks_.begin());
+    ducks_.push_back(d);
+}
+
+void AudioEngine::updateDucks(float deltaTime) {
+    float duck = 1.0f;
+    for (size_t i = 0; i < ducks_.size();) {
+        Duck& d = ducks_[i];
+        d.t += std::max(0.0f, deltaTime);
+        float g;
+        if (d.t < d.attack) g = 1.0f + (d.factor - 1.0f) * (d.t / d.attack);
+        else if (d.t < d.length) g = d.factor;
+        else if (d.t < d.length + d.release) g = d.factor + (1.0f - d.factor) * ((d.t - d.length) / d.release);
+        else { ducks_[i] = ducks_.back(); ducks_.pop_back(); continue; }
+        duck = std::min(duck, g);
+        ++i;
+    }
+    if (std::fabs(duck - musicDuck_) > 1e-4f) {
+        musicDuck_ = duck;
+        if (musicSound_) ma_sound_set_volume(musicSound_, musicVolumeNow());
+    }
+}
+
+DecodedWavCacheEntry AudioEngine::processed(const DecodedWavCacheEntry& source, uint64_t contentKey,
+                                            uint32_t soundId, uint32_t filterId, bool reverb) {
+    if (!processing_ || !source.pcmData || source.frames == 0 || source.channels == 0) return source;
+    const SoundProviderPref* env = environmentId_ ? processing_->providerPref(environmentId_) : nullptr;
+    const float send = (reverb && env && env->active() && soundId) ? processing_->reverbSend(soundId) : 0.0f;
+    const auto* chain = filterId ? processing_->filterChain(filterId) : nullptr;
+    if (send <= 0.0f && (!chain || chain->empty())) return source;
+
+    const uint64_t key = contentKey ^ (uint64_t(filterId) * 0x9E3779B97F4A7C15ull) ^
+                         ((uint64_t(environmentId_) << 20) * 0xC2B2AE3D27D4EB4Full) ^
+                         (uint64_t(send * 1000.0f) << 56);
+    DecodedWavCacheEntry out;
+    if (gProcessedWavCache.find(key, out)) return out;
+
+    try {
+        const size_t samples = size_t(source.frames) * source.channels;
+        std::vector<float> pcm(samples);
+        ma_pcm_convert(pcm.data(), ma_format_f32, source.pcmData->data(), source.format, samples, ma_dither_mode_none);
+        if (chain) dsp::applyFilterChain(pcm, source.channels, source.sampleRate, *chain);
+        if (send > 0.0f) dsp::applyEnvironmentReverb(pcm, source.channels, source.sampleRate, *env, send);
+        for (float& v : pcm) v = std::clamp(v, -1.0f, 1.0f);
+        auto bytes = std::make_shared<platform::CpuGeometryVector<uint8_t>>(pcm.size() * sizeof(float));
+        std::memcpy(bytes->data(), pcm.data(), pcm.size() * sizeof(float));
+        out.format = ma_format_f32;
+        out.channels = source.channels;
+        out.sampleRate = source.sampleRate;
+        out.frames = pcm.size() / source.channels;
+        out.pcmData = std::move(bytes);
+        gProcessedWavCache.insert(key, out);
+        return out;
+    } catch (const std::bad_alloc&) {
+        return source;   // the dry clip still plays
     }
 }
 

@@ -39,17 +39,24 @@
 // number typed into the test.
 //
 // Reference: AzerothCore 9c416aaacb5537636abb13c80f55a88947838e33.
+#include <chrono>
+#include <random>
 #define private public
 #include "game/local_realm.hpp"
 #undef private
 #include "../../src/game/local_realm.cpp"
 #include "game/local_spell_import.hpp"
+#include "game/local_wsg_spell_import.hpp"
+#include "game/local_deserter.hpp"
+#include "game/local_glyph_import.hpp"
 #include "game/local_class_pools.hpp"
 #include "game/local_melee.hpp"
 #include "game/local_services.hpp"
 #include "game/local_proc_talents.hpp"
 #include "game/local_test_characters.hpp"
 #include "game/lan_discovery.hpp"
+#include "game/local_trainers.hpp"
+#include "game/local_item_use_spells.hpp"
 #include <algorithm>
 #include <cassert>
 #include <filesystem>
@@ -83,21 +90,41 @@ struct ClientTables {
     void load(const fs::path& dbc) {
         for (const auto* name : {"Spell", "SpellRange", "SpellCastTimes", "SpellDuration", "SpellIcon",
                                  "SpellRadius", "SpellRuneCost", "SkillLine", "SkillLineAbility",
-                                 "Talent", "TalentTab", "ChrClasses", "CharBaseInfo"}) {
+                                 "Talent", "TalentTab", "ChrClasses", "CharBaseInfo",
+                                 "SummonProperties", "GlyphProperties", "GlyphSlot"}) {
             std::ifstream f(dbc / (std::string(name) + ".dbc"), std::ios::binary);
             bytes[name] = {std::istreambuf_iterator<char>(f), {}};
-            assert(files[name].load(bytes[name]));
+            if (!files[name].load(bytes[name])) {
+                std::cerr << "Missing or invalid WotLK table " << name << ".dbc\n";
+                std::exit(2);
+            }
         }
     }
-    /// Exactly what application_local_realm.cpp does between loading the DBCs
-    /// and calling setStarterSpells: no filtering of any kind.
+    /// Mirror the client definition-deck assembly, including WSG, Deserter
+    /// and glyph children. Ancillary resolver catalogs have separate suites.
     LocalSpellImport import() {
         auto out = importClientStarterSpells(get("Spell"), get("SpellRange"), get("SpellCastTimes"),
             get("SpellDuration"), get("SpellIcon"), get("SkillLineAbility"), get("SkillLine"),
-            get("Talent"), get("SpellRuneCost"), get("SpellRadius"));
+            get("Talent"), get("SpellRuneCost"), get("SpellRadius"), get("SummonProperties"));
         detail::importClientTalents(out, get("Talent"), get("TalentTab"), get("Spell"), get("SpellRange"),
             get("SpellCastTimes"), get("SpellDuration"), get("SpellIcon"), get("SpellRuneCost"),
             get("SpellRadius"));
+        out.wsgMetadata = importClientWsgSpellMetadata(get("Spell"), get("SpellDuration"), get("SpellIcon"));
+        for (const auto& row : out.wsgMetadata) {
+            if (!row.reviewed) continue;
+            if (out.spells.size() >= kLocalMaxSpellDefinitions) break;
+            const auto existing = std::find_if(out.spells.begin(),out.spells.end(),
+                [&](const auto& s){return s.id == row.definition.id;});
+            if (existing == out.spells.end()) out.spells.push_back(row.definition);
+            else *existing = row.definition;
+        }
+        if (auto deserter = importClientDeserterSpell(get("Spell"),get("SpellDuration"),get("SpellIcon"));
+            deserter && out.spells.size() < kLocalMaxSpellDefinitions &&
+            std::none_of(out.spells.begin(),out.spells.end(),[](const auto& s){return s.id == kLocalDeserterSpell;}))
+            out.spells.push_back(*deserter);
+        std::sort(out.spells.begin(),out.spells.end(),[](const auto& a,const auto& b){return a.id<b.id;});
+        importClientGlyphs(out,get("GlyphProperties"),get("GlyphSlot"),get("Spell"),get("SpellRange"),
+            get("SpellCastTimes"),get("SpellDuration"),get("SpellIcon"),get("SpellRuneCost"),get("SpellRadius"));
         return out;
     }
 };
@@ -142,20 +169,36 @@ void entryGate() {
         expect(fireball->clientSpell, "11985 Fireball is a client spell");
     }
 
+    // The gate's rule since P4 (pet suites): a zero class mask is admitted for a creature spell (npcOnly), an item's
+    // on-use spell (itemSpell) and a server-triggered definition (triggeredOnly: triggered children, linked auras,
+    // reward buffs, objective and event spells - never learned, never cast from a bar) and a spell a quest teaches to
+    // any class (the profession specializations, the quest-taught profession passives). Every row learned by class
+    // and level names its classes.
     std::set<uint32_t> zeroMaskIds;
-    size_t zeroMaskAndNotNpc = 0;
-    for (const auto& d : set) if (!d.allowableClasses) {
+    size_t zeroMaskLearnable = 0, itemSpells = 0, zeroMaskItemSpells = 0;
+    for (const auto& d : set) {
+        // 3.70 the consumables' on-use spells are cast through their items and
+        // carry no class; the gate exempts them by the itemSpell flag.
+        if (d.itemSpell) { ++itemSpells; if (!d.allowableClasses) ++zeroMaskItemSpells; continue; }
+        if (d.allowableClasses) continue;
         zeroMaskIds.insert(d.id);
-        if (!d.npcOnly) ++zeroMaskAndNotNpc;
+        if (!d.npcOnly && !d.triggeredOnly && !d.professionSpecialization &&
+            std::find(std::begin(kLocalQuestRewardSpells), std::end(kLocalQuestRewardSpells), d.id) == std::end(kLocalQuestRewardSpells))
+            ++zeroMaskLearnable;
     }
-    // the implementation adds the actual Imp-owned Firebolt rank chain to this same import.
-    // Keep an independent exact ID set, and continue handing the gate the
-    // whole import: neither NPC spells nor pet spells may be filtered away.
-    const std::set<uint32_t> expectedNpcAndPetIds{
-        5401, 11985, 3110, 7799, 7800, 7801, 7802, 11762, 11763, 27267, 47964};
-    expect(zeroMaskIds == expectedNpcAndPetIds,
-           "the two NPC spells and all nine Imp Firebolt ranks are the exact zero-class-mask definitions");
-    expect(zeroMaskAndNotNpc == 0, "no PLAYER definition in the real import carries a zero class mask");
+    // Most on-use item spells carry no class (the gate exempts them by the itemSpell flag); a few item rows the importer
+    // reads from a class ability keep that ability's mask, which the gate accepts as well.
+    expect(itemSpells > 0 && zeroMaskItemSpells > 0, "the on-use item spells are imported, classless ones among them");
+    // The whole import goes to the gate: neither NPC spells nor the Imp's Firebolt ranks may be filtered away.
+    bool npcAndPetPresent = true;
+    for (const uint32_t id : {5401u, 11985u, 3110u, 7799u, 7800u, 7801u, 7802u, 11762u, 11763u, 27267u, 47964u})
+        npcAndPetPresent = npcAndPetPresent && zeroMaskIds.count(id);
+    expect(npcAndPetPresent, "the two NPC spells and all nine Imp Firebolt ranks are zero-class-mask definitions");
+    expect(zeroMaskLearnable == 0, "no learnable PLAYER definition in the real import carries a zero class mask (" +
+           std::to_string(zeroMaskLearnable) + ")");
+    std::set<uint32_t> unique;size_t duplicates = 0;
+    for (const auto& d : set) if (!unique.insert(d.id).second) ++duplicates;
+    expect(duplicates == 0, "the importer keeps one definition per spell id (" + std::to_string(duplicates) + ")");
 
     expect(!shippedUntil0250(set),
            "the the reference-the reference predicate refuses the real imported set - this is the shipped defect");
@@ -203,6 +246,16 @@ void entryGate() {
         std::string why;
         expect(!narrow.setStarterSpells(tainted, "", why),
                "5401 with npcOnly cleared is refused - the exemption is the flag, not the id");
+    }
+    {
+        // 3.70 likewise an item spell with itemSpell cleared.
+        LocalGameplay narrow;
+        narrow.useContent(std::make_shared<LocalWorldContent>());
+        auto tainted = set;
+        for (auto& d : tainted) if (d.itemSpell && !d.allowableClasses) { d.itemSpell = false; break; }
+        std::string why;
+        expect(!narrow.setStarterSpells(tainted, "", why),
+               "an item spell with itemSpell cleared is refused - the exemption is the flag");
     }
     {
         // Nothing else was loosened: a zero id, a duplicate and an over-long
@@ -306,6 +359,13 @@ std::set<uint32_t> expectedSpellbook(const LocalWorldContent& c, uint8_t classId
         if (!localProcTalentPrerequisite(probe, c, spell)) continue;
         if (!(spell.allowableClasses & (1u << (classId - 1)))) continue;
         if (localSpellUnlockLevel(spell) > level) continue;
+        // 4.38-4.40 initializePlayer's trainer passives: a weapon or armor skill passive at its class trainer's
+        // ReqLevel, never a weapon master's skill, a learn spell or a riding tier.
+        if (spell.weaponMasterSkill || spell.learnSpells[0] || spell.learnRidingSkill) continue;
+        if (spell.passiveCanDualWield || spell.passiveCanParry || spell.proficiencySkill) {
+            const auto trainer = localClassTrainerLevel(spell.id, classId);
+            if (!trainer || trainer > level) continue;
+        }
         const auto* next = spell.supercededBySpell ? c.spell(spell.supercededBySpell) : nullptr;
         if (next && next->clientSpell && next->unsupportedReason.empty() && localSpellUnlockLevel(*next) <= level) continue;
         out.insert(spell.id);
@@ -341,8 +401,9 @@ void seeding() {
         save.assign(std::istreambuf_iterator<char>(f), {});
     }
     expect(save.size() > 5, "a realm save was written");
-    if (save.size() > 5) expect(save[4] == 31, "the save declares version 31, got " + std::to_string(save[4]));
-    expect(lan::GameplayVersion == 86, "the LAN gameplay version is 86");
+    // Pin the actual on-disk version and matching LAN revision.
+    if (save.size() > 5) expect(save[4] == 109, "the save declares version 109, got " + std::to_string(save[4]));
+    expect(lan::GameplayVersion == 276, "the LAN gameplay version is 276");
 
     // Read them back exactly as the character screen does.
     const auto listed = LocalRealm::savedCharacters(dir.string());

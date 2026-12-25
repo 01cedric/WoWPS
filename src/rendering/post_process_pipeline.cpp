@@ -596,7 +596,7 @@ MsaaChangeRequest PostProcessPipeline::setFSR2Enabled(bool enabled, Camera* came
     MsaaChangeRequest req;
 #ifdef WOWEE_PS4
     // FSR2's history handling issues a scaled vkCmdBlitImage, which the
-    // ps4_vulkan ICD rejects (docs/ps4.md); a saved setting must not turn it on.
+    // ps4_vulkan ICD rejects; a saved setting must not turn it on.
     if (enabled) {
         LOG_WARNING("FSR2 is not available on the PS4 renderer; staying off");
         enabled = false;
@@ -820,14 +820,14 @@ bool PostProcessPipeline::initFSRResources() {
     poolInfo.maxSets = 1;
     poolInfo.poolSizeCount = 1;
     poolInfo.pPoolSizes = &poolSize;
-    vkCreateDescriptorPool(device, &poolInfo, nullptr, &fsr_.descPool);
+    trackedVkCreateDescriptorPool(device, &poolInfo, nullptr, &fsr_.descPool);
 
     VkDescriptorSetAllocateInfo dsAllocInfo{};
     dsAllocInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
     dsAllocInfo.descriptorPool = fsr_.descPool;
     dsAllocInfo.descriptorSetCount = 1;
     dsAllocInfo.pSetLayouts = &fsr_.descSetLayout;
-    vkAllocateDescriptorSets(device, &dsAllocInfo, &fsr_.descSet);
+    trackedVkAllocateDescriptorSets(device, &dsAllocInfo, &fsr_.descSet);
 
     // Always bind the 1x sceneColor (FSR reads the resolved image)
     VkDescriptorImageInfo imgInfo{};
@@ -904,7 +904,7 @@ void PostProcessPipeline::destroyFSRResources() {
 
     destroy(device, fsr_.pipeline);
     destroy(device, fsr_.pipelineLayout);
-    if (fsr_.descPool) { vkDestroyDescriptorPool(device, fsr_.descPool, nullptr); fsr_.descPool = VK_NULL_HANDLE; fsr_.descSet = VK_NULL_HANDLE; }
+    if (fsr_.descPool) { trackedVkDestroyDescriptorPool(device, fsr_.descPool, nullptr); fsr_.descPool = VK_NULL_HANDLE; fsr_.descSet = VK_NULL_HANDLE; }
     destroy(device, fsr_.descSetLayout);
     if (fsr_.sceneFramebuffer) { vkDestroyFramebuffer(device, fsr_.sceneFramebuffer, nullptr); fsr_.sceneFramebuffer = VK_NULL_HANDLE; }
     fsr_.sceneSampler = VK_NULL_HANDLE; // Owned by VkContext sampler cache
@@ -939,12 +939,12 @@ void PostProcessPipeline::renderFSRUpscale() {
     fsrConst.con2 = glm::vec4(outW, outH, 1.0f / outW, 1.0f / outH);
     fsrConst.con3 = glm::vec4(fsr_.sharpness, 0.0f, 0.0f, 0.0f);
 
-    vkCmdBindPipeline(currentCmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, fsr_.pipeline);
-    vkCmdBindDescriptorSets(currentCmd_, VK_PIPELINE_BIND_POINT_GRAPHICS,
+    countedCmdBindPipeline(currentCmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, fsr_.pipeline);
+    countedCmdBindDescriptorSets(currentCmd_, VK_PIPELINE_BIND_POINT_GRAPHICS,
         fsr_.pipelineLayout, 0, 1, &fsr_.descSet, 0, nullptr);
     vkCmdPushConstants(currentCmd_, fsr_.pipelineLayout,
         VK_SHADER_STAGE_FRAGMENT_BIT, 0, 64, &fsrConst);
-    vkCmdDraw(currentCmd_, 3, 1, 0, 0);
+    countedCmdDraw(currentCmd_, 3, 1, 0, 0);
 }
 
 // ========================= FSR 2.2 Temporal Upscaling =========================
@@ -1192,13 +1192,13 @@ bool PostProcessPipeline::initFSR2Resources() {
         poolInfo.maxSets = 1;
         poolInfo.poolSizeCount = 2;
         poolInfo.pPoolSizes = poolSizes;
-        vkCreateDescriptorPool(device, &poolInfo, nullptr, &fsr2_.motionVecDescPool);
+        trackedVkCreateDescriptorPool(device, &poolInfo, nullptr, &fsr2_.motionVecDescPool);
 
         VkDescriptorSetAllocateInfo dsAI{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
         dsAI.descriptorPool = fsr2_.motionVecDescPool;
         dsAI.descriptorSetCount = 1;
         dsAI.pSetLayouts = &fsr2_.motionVecDescSetLayout;
-        vkAllocateDescriptorSets(device, &dsAI, &fsr2_.motionVecDescSet);
+        trackedVkAllocateDescriptorSets(device, &dsAI, &fsr2_.motionVecDescSet);
 
         // Write descriptors
         VkDescriptorImageInfo depthImgInfo{};
@@ -1286,7 +1286,7 @@ bool PostProcessPipeline::initFSR2Resources() {
         poolInfo.maxSets = 2;
         poolInfo.poolSizeCount = 2;
         poolInfo.pPoolSizes = poolSizes;
-        vkCreateDescriptorPool(device, &poolInfo, nullptr, &fsr2_.accumulateDescPool);
+        trackedVkCreateDescriptorPool(device, &poolInfo, nullptr, &fsr2_.accumulateDescPool);
 
         // Allocate 2 descriptor sets (one per ping-pong direction)
         VkDescriptorSetLayout layouts[2] = { fsr2_.accumulateDescSetLayout, fsr2_.accumulateDescSetLayout };
@@ -1294,7 +1294,7 @@ bool PostProcessPipeline::initFSR2Resources() {
         dsAI.descriptorPool = fsr2_.accumulateDescPool;
         dsAI.descriptorSetCount = 2;
         dsAI.pSetLayouts = layouts;
-        vkAllocateDescriptorSets(device, &dsAI, fsr2_.accumulateDescSets);
+        trackedVkAllocateDescriptorSets(device, &dsAI, fsr2_.accumulateDescSets);
 
         // Write descriptors for both ping-pong sets
         for (int pp = 0; pp < 2; pp++) {
@@ -1391,14 +1391,14 @@ bool PostProcessPipeline::initFSR2Resources() {
         poolInfo.maxSets = 2;
         poolInfo.poolSizeCount = 1;
         poolInfo.pPoolSizes = &poolSize;
-        vkCreateDescriptorPool(device, &poolInfo, nullptr, &fsr2_.sharpenDescPool);
+        trackedVkCreateDescriptorPool(device, &poolInfo, nullptr, &fsr2_.sharpenDescPool);
 
         VkDescriptorSetLayout layouts[2] = {fsr2_.sharpenDescSetLayout, fsr2_.sharpenDescSetLayout};
         VkDescriptorSetAllocateInfo dsAI{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
         dsAI.descriptorPool = fsr2_.sharpenDescPool;
         dsAI.descriptorSetCount = 2;
         dsAI.pSetLayouts = layouts;
-        vkAllocateDescriptorSets(device, &dsAI, fsr2_.sharpenDescSets);
+        trackedVkAllocateDescriptorSets(device, &dsAI, fsr2_.sharpenDescSets);
         // Descriptors updated dynamically each frame to point at the correct history buffer
     }
 
@@ -1440,17 +1440,17 @@ void PostProcessPipeline::destroyFSR2Resources() {
 
     destroy(device, fsr2_.sharpenPipeline);
     destroy(device, fsr2_.sharpenPipelineLayout);
-    if (fsr2_.sharpenDescPool) { vkDestroyDescriptorPool(device, fsr2_.sharpenDescPool, nullptr); fsr2_.sharpenDescPool = VK_NULL_HANDLE; fsr2_.sharpenDescSets[0] = fsr2_.sharpenDescSets[1] = VK_NULL_HANDLE; }
+    if (fsr2_.sharpenDescPool) { trackedVkDestroyDescriptorPool(device, fsr2_.sharpenDescPool, nullptr); fsr2_.sharpenDescPool = VK_NULL_HANDLE; fsr2_.sharpenDescSets[0] = fsr2_.sharpenDescSets[1] = VK_NULL_HANDLE; }
     destroy(device, fsr2_.sharpenDescSetLayout);
 
     destroy(device, fsr2_.accumulatePipeline);
     destroy(device, fsr2_.accumulatePipelineLayout);
-    if (fsr2_.accumulateDescPool) { vkDestroyDescriptorPool(device, fsr2_.accumulateDescPool, nullptr); fsr2_.accumulateDescPool = VK_NULL_HANDLE; fsr2_.accumulateDescSets[0] = fsr2_.accumulateDescSets[1] = VK_NULL_HANDLE; }
+    if (fsr2_.accumulateDescPool) { trackedVkDestroyDescriptorPool(device, fsr2_.accumulateDescPool, nullptr); fsr2_.accumulateDescPool = VK_NULL_HANDLE; fsr2_.accumulateDescSets[0] = fsr2_.accumulateDescSets[1] = VK_NULL_HANDLE; }
     destroy(device, fsr2_.accumulateDescSetLayout);
 
     destroy(device, fsr2_.motionVecPipeline);
     destroy(device, fsr2_.motionVecPipelineLayout);
-    if (fsr2_.motionVecDescPool) { vkDestroyDescriptorPool(device, fsr2_.motionVecDescPool, nullptr); fsr2_.motionVecDescPool = VK_NULL_HANDLE; fsr2_.motionVecDescSet = VK_NULL_HANDLE; }
+    if (fsr2_.motionVecDescPool) { trackedVkDestroyDescriptorPool(device, fsr2_.motionVecDescPool, nullptr); fsr2_.motionVecDescPool = VK_NULL_HANDLE; fsr2_.motionVecDescSet = VK_NULL_HANDLE; }
     destroy(device, fsr2_.motionVecDescSetLayout);
 
     if (fsr2_.sceneFramebuffer) { vkDestroyFramebuffer(device, fsr2_.sceneFramebuffer, nullptr); fsr2_.sceneFramebuffer = VK_NULL_HANDLE; }
@@ -1483,8 +1483,8 @@ void PostProcessPipeline::dispatchMotionVectors() {
         VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
-    vkCmdBindPipeline(currentCmd_, VK_PIPELINE_BIND_POINT_COMPUTE, fsr2_.motionVecPipeline);
-    vkCmdBindDescriptorSets(currentCmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
+    countedCmdBindPipeline(currentCmd_, VK_PIPELINE_BIND_POINT_COMPUTE, fsr2_.motionVecPipeline);
+    countedCmdBindDescriptorSets(currentCmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
         fsr2_.motionVecPipelineLayout, 0, 1, &fsr2_.motionVecDescSet, 0, nullptr);
 
     // Reprojection with jittered matrices:
@@ -1503,7 +1503,7 @@ void PostProcessPipeline::dispatchMotionVectors() {
 
     uint32_t gx = (fsr2_.internalWidth + 7) / 8;
     uint32_t gy = (fsr2_.internalHeight + 7) / 8;
-    vkCmdDispatch(currentCmd_, gx, gy, 1);
+    countedCmdDispatch(currentCmd_, gx, gy, 1);
 
     // Transition motion vectors: GENERAL → SHADER_READ_ONLY for accumulation
     transitionImageLayout(currentCmd_, fsr2_.motionVectors.image,
@@ -1721,15 +1721,15 @@ void PostProcessPipeline::renderFSR2Sharpen() {
     write.pImageInfo = &imgInfo;
     vkUpdateDescriptorSets(vkCtx_->getDevice(), 1, &write, 0, nullptr);
 
-    vkCmdBindPipeline(currentCmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, fsr2_.sharpenPipeline);
-    vkCmdBindDescriptorSets(currentCmd_, VK_PIPELINE_BIND_POINT_GRAPHICS,
+    countedCmdBindPipeline(currentCmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, fsr2_.sharpenPipeline);
+    countedCmdBindDescriptorSets(currentCmd_, VK_PIPELINE_BIND_POINT_GRAPHICS,
         fsr2_.sharpenPipelineLayout, 0, 1, &descSet, 0, nullptr);
 
     glm::vec4 params(1.0f / ext.width, 1.0f / ext.height, fsr2_.sharpness, 0.0f);
     vkCmdPushConstants(currentCmd_, fsr2_.sharpenPipelineLayout,
         VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(glm::vec4), &params);
 
-    vkCmdDraw(currentCmd_, 3, 1, 0, 0);
+    countedCmdDraw(currentCmd_, 3, 1, 0, 0);
 }
 
 // ========================= FXAA Post-Process =========================
@@ -1864,7 +1864,7 @@ bool PostProcessPipeline::initFXAAResources() {
     poolInfo.maxSets = setCount;
     poolInfo.poolSizeCount = 1;
     poolInfo.pPoolSizes = &poolSize;
-    if (vkCreateDescriptorPool(device, &poolInfo, nullptr, &fxaa_.descPool) != VK_SUCCESS) {
+    if (trackedVkCreateDescriptorPool(device, &poolInfo, nullptr, &fxaa_.descPool) != VK_SUCCESS) {
         destroyFXAAResources();
         return false;
     }
@@ -1876,7 +1876,7 @@ bool PostProcessPipeline::initFXAAResources() {
     dsAllocInfo.descriptorPool = fxaa_.descPool;
     dsAllocInfo.descriptorSetCount = setCount;
     dsAllocInfo.pSetLayouts = layouts;
-    if (vkAllocateDescriptorSets(device, &dsAllocInfo, fxaa_.descSet) != VK_SUCCESS) {
+    if (trackedVkAllocateDescriptorSets(device, &dsAllocInfo, fxaa_.descSet) != VK_SUCCESS) {
         destroyFXAAResources();
         return false;
     }
@@ -1962,7 +1962,7 @@ bool PostProcessPipeline::destroyFXAAResources() {
     destroyVolumetricResources();
     destroy(device, fxaa_.pipeline);
     destroy(device, fxaa_.pipelineLayout);
-    if (fxaa_.descPool)       { vkDestroyDescriptorPool(device, fxaa_.descPool, nullptr);       fxaa_.descPool = VK_NULL_HANDLE; for (auto& s : fxaa_.descSet) s = VK_NULL_HANDLE; }
+    if (fxaa_.descPool)       { trackedVkDestroyDescriptorPool(device, fxaa_.descPool, nullptr);       fxaa_.descPool = VK_NULL_HANDLE; for (auto& s : fxaa_.descSet) s = VK_NULL_HANDLE; }
     destroy(device, fxaa_.descSetLayout);
     if (fxaa_.sceneFramebuffer) { vkDestroyFramebuffer(device, fxaa_.sceneFramebuffer, nullptr); fxaa_.sceneFramebuffer = VK_NULL_HANDLE; }
     fxaa_.sceneSampler = VK_NULL_HANDLE; // Owned by VkContext sampler cache
@@ -1985,8 +1985,8 @@ void PostProcessPipeline::renderFXAAPass() {
     if (!ext.width || !ext.height) return;
 
     uint32_t fi = vkCtx_->getCurrentFrame();
-    vkCmdBindPipeline(currentCmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, fxaa_.pipeline);
-    vkCmdBindDescriptorSets(currentCmd_, VK_PIPELINE_BIND_POINT_GRAPHICS,
+    countedCmdBindPipeline(currentCmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, fxaa_.pipeline);
+    countedCmdBindDescriptorSets(currentCmd_, VK_PIPELINE_BIND_POINT_GRAPHICS,
                             fxaa_.pipelineLayout, 0, 1, &fxaa_.descSet[fi], 0, nullptr);
 
     // Pass rcpFrame + sharpness + effect flag (vec4, 16 bytes).
@@ -2005,7 +2005,7 @@ void PostProcessPipeline::renderFXAAPass() {
     vkCmdPushConstants(currentCmd_, fxaa_.pipelineLayout,
                        VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16, pc);
 
-    vkCmdDraw(currentCmd_, 3, 1, 0, 0);  // fullscreen triangle
+    countedCmdDraw(currentCmd_, 3, 1, 0, 0);  // fullscreen triangle
 }
 
 #include "post_process_volumetric.inc"

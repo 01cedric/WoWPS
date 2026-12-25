@@ -1,5 +1,11 @@
+#include "game/loot_display.hpp"
+#include "game/client_request_packets.hpp"
+#include "game/notice_packets.hpp"
+#include "game/session_packets.hpp"
 #include "game/inventory_handler.hpp"
+#include "game/language_skills.hpp"
 #include "game/local_realm.hpp"
+#include "game/local_item_pages.hpp"
 #include "addons/lua_api_registrations.hpp"
 #include "game/spell_classification.hpp"
 #include "game/item_text.hpp"
@@ -250,14 +256,8 @@ void InventoryHandler::registerOpcodes(DispatchTable& table) {
     table[Opcode::SMSG_LOOT_ROLL] = [this](network::Packet& packet) { handleLootRoll(packet); };
     table[Opcode::SMSG_LOOT_ROLL_WON] = [this](network::Packet& packet) { handleLootRollWon(packet); };
     table[Opcode::SMSG_LOOT_MASTER_LIST] = [this](network::Packet& packet) {
-        masterLootCandidates_.clear();
-        if (!packet.hasRemaining(1)) return;
-        uint8_t mlCount = packet.readUInt8();
-        masterLootCandidates_.reserve(mlCount);
-        for (uint8_t i = 0; i < mlCount; ++i) {
-            if (!packet.hasRemaining(8)) break;
-            masterLootCandidates_.push_back(packet.readUInt64());
-        }
+        // AC Group::MasterLoot: uint8 count, count x ObjectGuid (parseLootMasterList).
+        if (!parseLootMasterList(packet, masterLootCandidates_)) return;
         // The candidate list arrives because the master looter picked an item,
         // and the menu that assigns it is built from exactly this. Parsed and
         // stored already; nothing was told it had come, so the menu never
@@ -271,10 +271,8 @@ void InventoryHandler::registerOpcodes(DispatchTable& table) {
 
     // ---- Loot money / misc consume ----
     table[Opcode::SMSG_LOOT_MONEY_NOTIFY] = [this](network::Packet& packet) {
-        if (!packet.hasRemaining(4)) return;
-        uint32_t amount = packet.readUInt32();
-        if (packet.hasRemaining(1))
-            /*uint8_t soleLooter =*/ packet.readUInt8();
+        uint32_t amount = 0; uint8_t soleLooter = 0;   // 4.1894 AC HandleLootMoneyOpcode (parseLootMoneyNotify)
+        if (!parseLootMoneyNotify(packet, amount, soleLooter)) return;
         owner_.playerMoneyCopperRef() += amount;
         owner_.pendingMoneyDeltaRef() = amount;
         owner_.pendingMoneyDeltaTimerRef() = 2.0f;
@@ -285,13 +283,26 @@ void InventoryHandler::registerOpcodes(DispatchTable& table) {
         announceLootMoney(notifyGuid, amount);
         if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("PLAYER_MONEY", {});
     };
-    table[Opcode::SMSG_LOOT_CLEAR_MONEY] = [](network::Packet& /*packet*/) {};
+    // AzerothCore 4e80596 Player::SendNotifyLootMoneyRemoved (an empty packet, sent to everyone looking at the
+    // loot when one of them took the coin): the coin leaves the open window. It is the window's first display slot.
+    table[Opcode::SMSG_LOOT_CLEAR_MONEY] = [this](network::Packet& /*packet*/) {
+        if (!lootWindowOpen_ || currentLoot_.gold == 0) return;
+        currentLoot_.gold = 0;
+        if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("LOOT_SLOT_CLEARED", {"1"});
+        if (lootWindowOpen_ && currentLoot_.items.empty() && !currentLoot_.gold) closeLoot();
+    };
 
     // ---- Read item (books) (moved from GameHandler) ----
     table[Opcode::SMSG_READ_ITEM_OK] = [](network::Packet& packet) {
-        packet.skipAll();
+        // AC WorldSession::HandleReadItem: data << pItem->GetGUID() (parseGuidNotice) - the item may be read
+        // (Player::CanUseItem passed). The pages are already asked for: readItemBySlot / readItemInBag send
+        // CMSG_PAGE_TEXT_QUERY beside CMSG_READ_ITEM, and the ITEM_TEXT_* events follow those answers.
+        if (uint64_t itemGuid = 0; parseGuidNotice(packet, itemGuid))
+            LOG_DEBUG("SMSG_READ_ITEM_OK: item 0x", std::hex, itemGuid, std::dec);
     };
     table[Opcode::SMSG_READ_ITEM_FAILED] = [this](network::Packet& packet) {
+        // AC WorldSession::HandleReadItem: data << pItem->GetGUID() (parseGuidNotice).
+        if (uint64_t itemGuid = 0; parseGuidNotice(packet, itemGuid)) (void)itemGuid;
         owner_.addUIError("You cannot read this item.");
         owner_.raiseUiError("You cannot read this item.");
         packet.skipAll();
@@ -312,18 +323,23 @@ void InventoryHandler::registerOpcodes(DispatchTable& table) {
         // pre-WotLK realm sends the field, take it when the packet is long
         // enough to hold it.
         const bool hasMapId = isActiveExpansion("wotlk");
-        const size_t baseSz = hasMapId ? 33 : 29;
-        if (packet.getRemainingSize() < baseSz) return;
-        const bool hasItemCount = packet.getRemainingSize() >= baseSz + 4;
-        uint64_t objectGuid = packet.readUInt64();
-        if (hasMapId) packet.readUInt32(); // mapId
-        uint32_t lootSlot = packet.readUInt32();
-        uint32_t itemId   = packet.readUInt32();
-        /*uint32_t randSuffix =*/ packet.readUInt32();
-        (void)packet.readUInt32(); // random property
-        if (hasItemCount) (void)packet.readUInt32(); // items in stack
-        uint32_t countdown = packet.readUInt32();
-        uint8_t  voteMask  = packet.readUInt8();
+        uint64_t objectGuid = 0; uint32_t lootSlot = 0, itemId = 0, countdown = 0; uint8_t voteMask = 0;
+        if (hasMapId) {
+            LootStartRollData sr;   // 4.1894 AC Group::SendLootStartRoll (notice_packets.cpp)
+            if (!parseLootStartRoll(packet, sr)) return;
+            objectGuid = sr.guid; lootSlot = sr.slot; itemId = sr.itemId; countdown = sr.countdownMs; voteMask = sr.voteMask;
+        } else {
+            const size_t baseSz = 29;
+            if (packet.getRemainingSize() < baseSz) return;
+            const bool hasItemCount = packet.getRemainingSize() >= baseSz + 4;
+            objectGuid = packet.readUInt64();
+            lootSlot = packet.readUInt32();
+            itemId   = packet.readUInt32();
+            (void)packet.readUInt32(); (void)packet.readUInt32();
+            if (hasItemCount) (void)packet.readUInt32();
+            countdown = packet.readUInt32();
+            voteMask  = packet.readUInt8();
+        }
 
         // Resolve item name from cache
         owner_.ensureItemInfo(itemId);
@@ -359,12 +375,12 @@ void InventoryHandler::registerOpcodes(DispatchTable& table) {
 
     table[Opcode::SMSG_LOOT_ALL_PASSED] = [this](network::Packet& packet) {
         // objectGuid(8) + lootSlot(4) + itemId(4) + randSuffix(4) + randProp(4)
-        if (!packet.hasRemaining(24)) return;
-        const uint64_t passedGuid = packet.readUInt64();
-        const uint32_t passedSlot = packet.readUInt32();
-        uint32_t itemId     = packet.readUInt32();
-        /*uint32_t randSuffix =*/ packet.readUInt32();
-        (void)packet.readUInt32(); // random property
+        // AC Group::SendLootAllPassed writes the random property before the suffix (parseLootAllPassed).
+        LootAllPassedData ap;
+        if (!parseLootAllPassed(packet, ap)) return;
+        const uint64_t passedGuid = ap.guid;
+        const uint32_t passedSlot = ap.slot;
+        uint32_t itemId = ap.itemId;
         owner_.ensureItemInfo(itemId);
         auto* allPassInfo = owner_.getItemInfo(itemId);
         std::string allPassName = (allPassInfo && !allPassInfo->name.empty())
@@ -431,18 +447,13 @@ void InventoryHandler::registerOpcodes(DispatchTable& table) {
     table[Opcode::SMSG_ITEM_PUSH_RESULT] = [this](network::Packet& packet) {
         // WotLK 3.3.5a: guid(8)+received(4)+created(4)+displayInChat(4)+bagSlot(1)
         //   +slot(4)+itemId(4)+suffixFactor(4)+randomPropertyId(4)+count(4)+countInInventory(4)
-        if (!packet.hasRemaining(45)) return;
-        uint64_t guid = packet.readUInt64();
-        if (guid != owner_.getPlayerGuid()) { packet.skipAll(); return; }
-        /*uint32_t received      =*/ packet.readUInt32();
-        /*uint32_t created       =*/ packet.readUInt32();
-        /*uint32_t displayInChat =*/ packet.readUInt32();
-        const uint8_t bagSlot = packet.readUInt8();
-        /*uint32_t slot          =*/ packet.readUInt32();
-        uint32_t itemId = packet.readUInt32();
-        /*uint32_t suffixFactor  =*/ packet.readUInt32();
-        int32_t randomProp = static_cast<int32_t>(packet.readUInt32());
-        uint32_t count = packet.readUInt32();
+        ItemPushResultData ip;   // 4.1894 AC Player::SendNewItem (notice_packets.cpp), count in bags too
+        if (!parseItemPushResult(packet, ip)) return;
+        if (ip.playerGuid != owner_.getPlayerGuid()) return;
+        const uint8_t bagSlot = ip.bagSlot;
+        uint32_t itemId = ip.itemId;
+        int32_t randomProp = ip.randomPropertyId;
+        uint32_t count = ip.count;
 
         auto* info = owner_.getItemInfo(itemId);
         // Which bag button the item landed in, in the numbering the interface
@@ -500,10 +511,12 @@ void InventoryHandler::registerOpcodes(DispatchTable& table) {
 
     // ---- Sell / Buy / Inventory ----
     table[Opcode::SMSG_SELL_ITEM] = [this](network::Packet& packet) {
-        if ((packet.getRemainingSize()) >= 17) {
-            uint64_t vendorGuid = packet.readUInt64();
-            uint64_t itemGuid = packet.readUInt64();
-            uint8_t result = packet.readUInt8();
+        // AC Player::SendSellError puts a uint32 param before the result when it is non-zero;
+        // parseSellItemResult reads it (the old read took its low byte as the result).
+        if (VendorResultData sr; parseSellItemResult(packet, sr)) {
+            uint64_t vendorGuid = sr.vendor;
+            uint64_t itemGuid = sr.itemGuid;
+            uint8_t result = sr.msg;
             LOG_INFO("SMSG_SELL_ITEM: vendorGuid=0x", std::hex, vendorGuid,
                      " itemGuid=0x", itemGuid, std::dec,
                      " result=", static_cast<int>(result));
@@ -555,19 +568,14 @@ void InventoryHandler::registerOpcodes(DispatchTable& table) {
     };
 
     table[Opcode::SMSG_INVENTORY_CHANGE_FAILURE] = [this](network::Packet& packet) {
-        if (packet.getRemainingSize() < 1) return;
-        uint8_t error = packet.readUInt8();
+        // AC Player::SendEquipError (notice_packets.cpp): the level for 87 too, and the 81 / 84-89 tails.
+        InventoryChangeFailureData icf;
+        if (!parseInventoryChangeFailure(packet, icf)) return;
+        uint8_t error = icf.msg;
         if (error == 0) return;
 
         LOG_WARNING("SMSG_INVENTORY_CHANGE_FAILURE: error=", (int)error);
-        uint32_t requiredLevel = 0;
-        if (packet.hasRemaining(17)) {
-            packet.readUInt64();
-            packet.readUInt64();
-            packet.readUInt8();
-            if (error == 1 && packet.hasRemaining(4))
-                requiredLevel = packet.readUInt32();
-        }
+        uint32_t requiredLevel = icf.requiredLevel;
 
         // Level requirement has its own formatting
         if (error == 1) {
@@ -715,10 +723,11 @@ void InventoryHandler::registerOpcodes(DispatchTable& table) {
     };
 
     table[Opcode::SMSG_BUY_FAILED] = [this](network::Packet& packet) {
-        if (packet.hasRemaining(13)) {
-            uint64_t vendorGuid = packet.readUInt64();
-            uint32_t itemIdOrSlot = packet.readUInt32();
-            uint8_t errCode = packet.readUInt8();
+        // AC Player::SendBuyError: vendor, item, a uint32 param when non-zero, then the result.
+        if (VendorResultData bf; parseBuyFailed(packet, bf)) {
+            uint64_t vendorGuid = bf.vendor;
+            uint32_t itemIdOrSlot = bf.item;
+            uint8_t errCode = bf.msg;
             LOG_INFO("SMSG_BUY_FAILED: vendorGuid=0x", std::hex, vendorGuid, std::dec,
                      " item/slot=", itemIdOrSlot,
                      " err=", static_cast<int>(errCode),
@@ -771,11 +780,11 @@ void InventoryHandler::registerOpcodes(DispatchTable& table) {
     };
 
     table[Opcode::SMSG_BUY_ITEM] = [this](network::Packet& packet) {
-        if (packet.hasRemaining(20)) {
-            /*uint64_t vendorGuid =*/ packet.readUInt64();
-            const uint32_t vendorSlot = packet.readUInt32();   // 1-based, as the list numbers them
-            const uint32_t newCount   = packet.readUInt32();   // 0xFFFFFFFF for an unlimited item
-            uint32_t itemCount  = packet.readUInt32();
+        // AC Player::_StoreOrEquipNewItem (parseBuyItem).
+        if (BuyItemData bi; parseBuyItem(packet, bi)) {
+            const uint32_t vendorSlot = bi.vendorSlot;   // 1-based, as the list numbers them
+            const uint32_t newCount   = bi.newCount;     // 0xFFFFFFFF for an unlimited item
+            uint32_t itemCount  = bi.count;
 
             // The stock left, said now rather than at the next reopen.
             //
@@ -866,12 +875,31 @@ void InventoryHandler::registerOpcodes(DispatchTable& table) {
 
     // ---- Guild Bank ----
     table[Opcode::SMSG_GUILD_BANK_LIST] = [this](network::Packet& packet) { handleGuildBankList(packet); };
+    // AzerothCore 4e80596 Guild::SendMoneyInfo (GuildBankRemainingWithdrawMoney::Write: int32 remaining gold,
+    // -1 unlimited) and Guild::SendPermissions (GuildPermissionsQueryResults::Write), the latter also pushed unasked
+    // after a tab purchase ("Hack to force client to update permissions").
+    table[Opcode::MSG_GUILD_BANK_MONEY_WITHDRAWN] = [this](network::Packet& packet) {
+        int32_t remaining = 0;
+        if (!wotlk_misc::parseInt32(packet, remaining)) return;
+        guildBankRemainingMoney_ = remaining;
+        if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("GUILDBANK_UPDATE_WITHDRAWMONEY", {});
+    };
+    table[Opcode::MSG_GUILD_PERMISSIONS] = [this](network::Packet& packet) {
+        wotlk_misc::GuildPermissions perms;
+        if (!wotlk_misc::parseGuildPermissions(packet, perms)) return;
+        guildPermissions_ = perms;
+        guildPermissionsKnown_ = true;
+        if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("GUILDBANK_UPDATE_TABS", {});
+    };
     // The reply shares its opcode with the request: a tab id and its text.
     table[Opcode::MSG_QUERY_GUILD_BANK_TEXT] = [this](network::Packet& packet) {
-        if (!packet.hasRemaining(1)) return;
-        const uint8_t tabId = packet.readUInt8();
-        std::string text = packet.readString();
+        uint8_t tabId = 0; std::string text;   // 4.1894 AC GuildBankTextQueryResult::Write (parseGuildBankText)
+        if (!parseGuildBankText(packet, tabId, text)) return;
         if (tabId < guildBankTabText_.size()) guildBankTabText_[tabId] = std::move(text);
+        // Blizzard_GuildBankUI's GUILDBANK_UPDATE_TEXT (tab, 1-based as GetCurrentGuildBankTab) redraws the info
+        // tab from GetGuildBankText; AC's Guild::SetBankTabText sends this reply to the whole guild after a change.
+        if (tabId < guildBankTabText_.size() && owner_.addonEventCallbackRef())
+            owner_.addonEventCallbackRef()("GUILDBANK_UPDATE_TEXT", {std::to_string(tabId + 1)});
     };
 
     // ---- Auction House ----
@@ -896,12 +924,9 @@ void InventoryHandler::registerOpcodes(DispatchTable& table) {
         // one word, not three words. Written out properly here so the next
         // person to add a field does not count from a layout that is not the
         // one on the wire.
-        if (packet.hasRemaining(24)) {
-            /*uint32_t auctionId =*/ packet.readUInt32();
-            /*uint32_t bid       =*/ packet.readUInt32();
-            /*uint32_t unk       =*/ packet.readUInt32();
-            /*uint64_t unkGuid   =*/ packet.readUInt64();
-            uint32_t itemEntry = packet.readUInt32();
+        // read by parseAuctionOwnerNotification (session_packets.cpp), checked against AC there.
+        if (AuctionOwnerNotificationData n; parseAuctionOwnerNotification(packet, n)) {
+            const uint32_t itemEntry = n.itemEntry;
             owner_.ensureItemInfo(itemEntry);
             auto* info = owner_.getItemInfo(itemEntry);
             std::string rawName = info && !info->name.empty() ? info->name : ("Item #" + std::to_string(itemEntry));
@@ -917,14 +942,11 @@ void InventoryHandler::registerOpcodes(DispatchTable& table) {
         // bidAmount(4) + outbidAmount(4) + itemEntry(4) + randomPropertyId(4) = 32 bytes.
         // Previously read auctionHouseId as auctionId and auctionId as itemEntry,
         // so outbid messages always referenced the wrong item.
-        if (!packet.hasRemaining(32)) { packet.skipAll(); return; }
-        /*uint32_t auctionHouseId =*/ packet.readUInt32();
-        /*uint32_t auctionId      =*/ packet.readUInt32();
-        /*uint64_t bidderGuid     =*/ packet.readUInt64();
-        /*uint32_t bidAmount      =*/ packet.readUInt32();
-        /*uint32_t outbidAmount   =*/ packet.readUInt32();
-        uint32_t itemEntry = packet.readUInt32();
-        int32_t bidRandProp = static_cast<int32_t>(packet.readUInt32());
+        // read by parseAuctionBidderNotification (session_packets.cpp), checked against AC there.
+        AuctionBidderNotificationData n;
+        if (!parseAuctionBidderNotification(packet, n)) { packet.skipAll(); return; }
+        const uint32_t itemEntry = n.itemEntry;
+        const int32_t bidRandProp = n.randomProperty;
         owner_.ensureItemInfo(itemEntry);
         auto* info = owner_.getItemInfo(itemEntry);
         std::string rawName = info && !info->name.empty() ? info->name : ("Item #" + std::to_string(itemEntry));
@@ -974,9 +996,9 @@ void InventoryHandler::registerOpcodes(DispatchTable& table) {
         // The old guard wanted twelve bytes for a packet whose shortest valid
         // form is five, so an all-zero guid was dropped rather than read.
         std::string setName;
-        if (packet.hasRemaining(5)) {
-            uint32_t setIndex = packet.readUInt32();
-            uint64_t setGuid  = packet.readPackedGuid();
+        // AC Player::SetEquipmentSet: uint32 index, appendPackGUID (parseEquipmentSetSaved).
+        uint32_t setIndex = 0; uint64_t setGuid = 0;
+        if (parseEquipmentSetSaved(packet, setIndex, setGuid)) {
             bool found = false;
             for (auto& es : equipmentSets_) {
                 if (es.setGuid == setGuid || es.setId == setIndex) {
@@ -1025,8 +1047,7 @@ void InventoryHandler::registerOpcodes(DispatchTable& table) {
     };
 
     table[Opcode::SMSG_EQUIPMENT_SET_USE_RESULT] = [this](network::Packet& packet) {
-        if (packet.hasRemaining(1)) {
-            uint8_t result = packet.readUInt8();
+        if (uint8_t result = 0; parseUInt8Notice(packet, result)) {   // 4.1892 WorldSession::HandleEquipmentSetUse
             if (result != 0) { owner_.addUIError("Failed to equip item set."); owner_.addSystemChatMessage("Failed to equip item set."); }
         }
     };
@@ -1056,7 +1077,16 @@ void InventoryHandler::lootTarget(uint64_t targetGuid) {
 }
 
 void InventoryHandler::lootItem(uint8_t slotIndex, bool confirmed) {
-    if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
+    // a LOOT_SLOT_TYPE_MASTER slot of the local master loot: the click opens the candidate menu
+    // (OPEN_MASTER_LOOT_LIST), as SMSG_LOOT_MASTER_LIST does on a server; nothing is taken.
+    if (localMasterLoot_) {
+        if (slotIndex < localMasterLootIds_.size() && !masterLootCandidates_.empty() && owner_.addonEventCallbackRef()) {
+            owner_.addonEventCallbackRef()("OPEN_MASTER_LOOT_LIST", {});
+            owner_.addonEventCallbackRef()("UPDATE_MASTER_LOOT_LIST", {});
+        }
+        return;
+    }
+    if (!owner_.localServiceRealm() && (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket())) return; // P20 LAN269 the local realm
 
     if (!confirmed) {
         // Bind-on-pickup, and the warning neither interface gave. The slot the
@@ -1064,9 +1094,8 @@ void InventoryHandler::lootItem(uint8_t slotIndex, bool confirmed) {
         // answers it with GetLootSlotInfo, which counts the coin as a slot of
         // its own and the items after it.
         const auto& loot = owner_.getCurrentLoot();
-        int display = (loot.gold > 0) ? 1 : 0;
+        const int display = lootDisplaySlot(getLootLayout(),slotIndex);
         for (const auto& item : loot.items) {
-            ++display;
             if (item.slotIndex != slotIndex) continue;
             const auto* info = owner_.getItemInfo(item.itemId);
             if (info && info->valid && info->bindType == 1) {
@@ -1082,6 +1111,7 @@ void InventoryHandler::lootItem(uint8_t slotIndex, bool confirmed) {
     }
 
     pendingLootActive_ = false;
+    if (auto* realm = owner_.localServiceRealm()) { realm->lootSlot(slotIndex); return; } // P20 LAN269 CMSG_AUTOSTORE_LOOT_ITEM
     auto packet = AutostoreLootItemPacket::build(slotIndex);
     owner_.getSocket()->send(packet);
 }
@@ -1094,25 +1124,31 @@ void InventoryHandler::confirmPendingLoot() {
 }
 
 void InventoryHandler::lootMoney() {
+    if (auto* realm = owner_.localServiceRealm()) { realm->lootMoney(); return; } // P20 LAN269 CMSG_LOOT_MONEY
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
     auto packet = LootMoneyPacket::build();
     owner_.getSocket()->send(packet);
 }
 
 void InventoryHandler::cancelTempEnchantment(uint8_t handIndex) {
+    if (auto* realm = owner_.localServiceRealm()) { if (handIndex <= 1) realm->cancelTempEnchant(handIndex); return; } // 4.1024
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
     if (handIndex > 1) return;      // only the two weapon hands carry one
     const uint16_t wireOp = wireOpcode(Opcode::CMSG_CANCEL_TEMP_ENCHANTMENT);
     if (wireOp == 0xFFFF) return;
-    network::Packet packet(wireOp);
-    packet.writeUInt32(handIndex);
+    network::Packet packet = request::cancelTempEnchantment(handIndex);
     owner_.getSocket()->send(packet);
 }
 
 void InventoryHandler::closeLoot() {
     if (!lootWindowOpen_) return;
     const uint64_t lootGuid = currentLoot_.lootGuid;
-    if (owner_.getState() == WorldState::IN_WORLD && owner_.getSocket()) {
+    // the local master loot has no server loot to release: the held items stay on the corpse.
+    if (localMasterLoot_) {
+        localMasterLoot_ = false; localMasterLootIds_.clear(); masterLootCandidates_.clear();
+    } else if (auto* realm = owner_.localServiceRealm()) {
+        if (realm->lootWindow().npc == lootGuid) realm->releaseLoot(); // P20 LAN269 CMSG_LOOT_RELEASE
+    } else if (owner_.getState() == WorldState::IN_WORLD && owner_.getSocket()) {
         auto packet = LootReleasePacket::build(lootGuid);
         owner_.getSocket()->send(packet);
     }
@@ -1128,12 +1164,56 @@ void InventoryHandler::closeLoot() {
 }
 
 void InventoryHandler::lootMasterGive(uint8_t lootSlot, uint64_t targetGuid) {
+    // CMSG_LOOT_MASTER_GIVE to the local realm: the held item behind the slot.
+    if (localMasterLoot_) {
+        if (auto* realm = owner_.localServiceRealm(); realm && lootSlot < localMasterLootIds_.size())
+            realm->giveMasterLoot(localMasterLootIds_[lootSlot], targetGuid);
+        return;
+    }
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
-    network::Packet pkt(wireOpcode(Opcode::CMSG_LOOT_MASTER_GIVE));
-    pkt.writeUInt64(currentLoot_.lootGuid);
-    pkt.writeUInt8(lootSlot);
-    pkt.writeUInt64(targetGuid);
+    network::Packet pkt = request::lootMasterGive(currentLoot_.lootGuid, lootSlot, targetGuid);
     owner_.getSocket()->send(pkt);
+}
+
+// Group::MasterLoot in the local realm. A newly opened corpse (its open serial) shows the loot window with
+// the held items as LOOT_SLOT_TYPE_MASTER slots and the candidates SMSG_LOOT_MASTER_LIST would carry; while it is
+// open, a given item clears its slot and the last one closes the window.
+void InventoryHandler::syncLocalMasterLoot(const LocalMasterLootView& view) {
+    constexpr uint8_t kLootSlotTypeMaster = 2;
+    auto event = [&](const char* name, std::vector<std::string> args = {}) {
+        if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()(name, args);
+    };
+    if (view.openSerial && view.openSerial != localMasterLootSerial_ && !view.items.empty() && (!lootWindowOpen_ || localMasterLoot_)) {
+        localMasterLootSerial_ = view.openSerial;
+        currentLoot_ = LootResponseData{};
+        currentLoot_.lootGuid = view.npc;
+        localMasterLootIds_.clear();
+        for (const auto& held : view.items) {
+            LootItem item; item.slotIndex = static_cast<uint8_t>(localMasterLootIds_.size());
+            item.itemId = held.itemId; item.count = held.count; item.lootSlotType = kLootSlotTypeMaster;
+            currentLoot_.items.push_back(item);
+            localMasterLootIds_.push_back(held.id);
+            owner_.queryItemInfo(held.itemId, 0);
+        }
+        masterLootCandidates_ = view.candidates;
+        localMasterLoot_ = true; lootWindowOpen_ = true;
+        if (owner_.lootWindowCallbackRef()) owner_.lootWindowCallbackRef()(true);
+        event("LOOT_OPENED", {"0"});
+        event("LOOT_READY");
+        return;
+    }
+    if (!localMasterLoot_ || !lootWindowOpen_) return;
+    if (view.npc != currentLoot_.lootGuid) { closeLoot(); return; }
+    masterLootCandidates_ = view.candidates;
+    for (auto it = currentLoot_.items.begin(); it != currentLoot_.items.end();) {
+        const uint32_t id = it->slotIndex < localMasterLootIds_.size() ? localMasterLootIds_[it->slotIndex] : 0;
+        const bool held = std::any_of(view.items.begin(), view.items.end(), [&](const auto& v) { return v.id == id; });
+        if (held) { ++it; continue; }
+        const uint8_t slot = it->slotIndex;
+        it = currentLoot_.items.erase(it);
+        event("LOOT_SLOT_CLEARED", {std::to_string(slot + 1)});
+    }
+    if (currentLoot_.items.empty()) closeLoot();
 }
 
 void InventoryHandler::handleLootResponse(network::Packet& packet) {
@@ -1151,6 +1231,9 @@ void InventoryHandler::handleLootResponse(network::Packet& packet) {
         LOG_DEBUG("Ignoring empty SMSG_LOOT_RESPONSE during pending gather/open");
         return;
     }
+    const auto openedGuid = currentLoot_.lootGuid;
+    localLootState_.clear();
+    localLootState_[openedGuid].data = currentLoot_;
     lootWindowOpen_ = true;
     if (owner_.lootWindowCallbackRef()) owner_.lootWindowCallbackRef()(true);
     if (owner_.addonEventCallbackRef()) {
@@ -1162,19 +1245,21 @@ void InventoryHandler::handleLootResponse(network::Packet& packet) {
         owner_.addonEventCallbackRef()("LOOT_OPENED", {autoLoot_ ? "1" : "0"});
         owner_.addonEventCallbackRef()("LOOT_READY", {});
     }
+    if (!lootWindowOpen_ || currentLoot_.lootGuid != openedGuid) return;
+    auto& localLoot = localLootState_[openedGuid];
     if (currentLoot_.lootGuid == lastInteractedGoGuid) {
         lastInteractedGoGuid = 0;
     }
     owner_.clearPendingGameObjectLootOpen(currentLoot_.lootGuid);
-    auto& localLoot = localLootState_[currentLoot_.lootGuid];
-    localLoot.data = currentLoot_;
 
     for (const auto& item : currentLoot_.items) {
         owner_.queryItemInfo(item.itemId, 0);
     }
 
-    if (currentLoot_.gold > 0) {
-        if (owner_.getState() == WorldState::IN_WORLD && owner_.getSocket()) {
+    if (currentLoot_.gold > 0 && (autoLoot_ || isLastInteractedGoLoot || !owner_.localServiceRealm())) {
+        // P20 LAN269 the local realm: CMSG_LOOT_MONEY, answered by its SMSG_LOOT_MONEY_NOTIFY notice and SMSG_LOOT_CLEAR_MONEY.
+        if (auto* realm = owner_.localServiceRealm()) { realm->lootMoney(); }
+        else if (owner_.getState() == WorldState::IN_WORLD && owner_.getSocket()) {
             bool suppressFallback = false;
             auto cooldownIt = recentLootMoneyAnnounceCooldowns_.find(currentLoot_.lootGuid);
             if (cooldownIt != recentLootMoneyAnnounceCooldowns_.end() && cooldownIt->second > 0.0f) {
@@ -1193,6 +1278,10 @@ void InventoryHandler::handleLootResponse(network::Packet& packet) {
     // Autostore their returned items even when general creature auto-loot is off;
     // otherwise right-click opens server loot but never grants the objective item.
     const bool autoStoreGameObjectLoot = isLastInteractedGoLoot;
+    if ((autoLoot_ || autoStoreGameObjectLoot) && owner_.localServiceRealm() && !localLoot.itemAutoLootSent) {
+        for (const auto& item : currentLoot_.items) owner_.localServiceRealm()->lootSlot(item.slotIndex); // P20 LAN269
+        localLoot.itemAutoLootSent = true;
+    }
     if ((autoLoot_ || autoStoreGameObjectLoot) &&
         owner_.getState() == WorldState::IN_WORLD && owner_.getSocket() &&
         !localLoot.itemAutoLootSent) {
@@ -1218,7 +1307,8 @@ void InventoryHandler::handleLootResponse(network::Packet& packet) {
 }
 
 void InventoryHandler::handleLootReleaseResponse(network::Packet& packet) {
-    (void)packet;
+    // AC Player::SendLootRelease: data << guid << uint8(1), read now (parseGuidByteNotice).
+    { uint64_t releasedGuid = 0; uint8_t one = 0; (void)parseGuidByteNotice(packet, releasedGuid, one); }
     const uint64_t lootGuid = currentLoot_.lootGuid;
     localLootState_.erase(lootGuid);
     lootWindowOpen_ = false;
@@ -1231,16 +1321,18 @@ void InventoryHandler::handleLootReleaseResponse(network::Packet& packet) {
 }
 
 void InventoryHandler::handleLootRemoved(network::Packet& packet) {
-    uint8_t slotIndex = packet.readUInt8();
+    uint8_t slotIndex = 0;   // 4.1918 Player::SendNotifyLootItemRemoved: uint8 loot slot (parseU8Notice)
+    if (!parseU8Notice(packet, slotIndex)) return;
     for (auto it = currentLoot_.items.begin(); it != currentLoot_.items.end(); ++it) {
         if (it->slotIndex == slotIndex) {
             // SMSG_ITEM_PUSH_RESULT is the authoritative inventory receipt and
             // emits the single "Received item" notification. Slot removal only
             // updates the open loot window; announcing here duplicated chat and
             // the loot sound for the same item.
+            const int display = lootDisplaySlot(getLootLayout(),slotIndex);
             currentLoot_.items.erase(it);
-            if (owner_.addonEventCallbackRef())
-                owner_.addonEventCallbackRef()("LOOT_SLOT_CLEARED", {std::to_string(slotIndex + 1)});
+            if (display && owner_.addonEventCallbackRef())
+                owner_.addonEventCallbackRef()("LOOT_SLOT_CLEARED", {std::to_string(display)});
             break;
         }
     }
@@ -1314,12 +1406,40 @@ void InventoryHandler::endLootRoll(uint64_t objectGuid, uint32_t slot) {
     }
 }
 
+// the local realm's roll start, as SMSG_LOOT_START_ROLL's handler draws one (`slot` the realm's roll id).
+void InventoryHandler::startLocalLootRoll(uint64_t objectGuid, uint32_t slot, uint32_t itemId, uint32_t countdown, uint8_t voteMask) {
+    owner_.ensureItemInfo(itemId);
+    auto* info = owner_.getItemInfo(itemId);
+    const std::string itemName = (info && !info->name.empty()) ? info->name : ("Item #" + std::to_string(itemId));
+    const uint8_t quality = info ? static_cast<uint8_t>(info->quality) : 1;
+    LootRollEntry& roll = beginLootRoll(objectGuid, slot);
+    roll.itemId = itemId; roll.itemName = itemName; roll.itemQuality = quality;
+    roll.rollCountdownMs = countdown; roll.voteMask = voteMask; roll.rollStartedAt = std::chrono::steady_clock::now();
+    owner_.addSystemChatMessage("Loot roll started for " + buildItemLink(itemId, quality, itemName) + ".");
+    if (owner_.addonEventCallbackRef())
+        owner_.addonEventCallbackRef()("START_LOOT_ROLL", {std::to_string(roll.rollId), std::to_string(countdown)});
+}
+
+// its end: SMSG_LOOT_ROLL_WON's / SMSG_LOOT_ALL_PASSED's line and the window down.
+void InventoryHandler::finishLocalLootRoll(uint64_t objectGuid, uint32_t slot, uint32_t itemId, const std::string& winner,
+                                           uint8_t rollType, uint8_t rollNumber) {
+    owner_.ensureItemInfo(itemId);
+    auto* info = owner_.getItemInfo(itemId);
+    const std::string itemName = (info && !info->name.empty()) ? info->name : ("Item #" + std::to_string(itemId));
+    const std::string link = buildItemLink(itemId, info ? info->quality : 1u, itemName);
+    if (winner.empty()) owner_.addSystemChatMessage("Everyone passed on " + link + ".");
+    else owner_.addSystemChatMessage(winner + " won: " + link + " (" + (rollType == 1 ? "Need" : rollType == 3 ? "Disenchant" : "Greed") + " - " + std::to_string(rollNumber) + ")");
+    endLootRoll(objectGuid, slot);
+}
+
 void InventoryHandler::sendLootRoll(uint64_t objectGuid, uint32_t slot, uint8_t rollType) {
+    if (owner_.isLocalExploration()) { // 4.862 the realm's roll id is the slot
+        owner_.localLootRollVote(slot, rollType);
+        endLootRoll(objectGuid, slot);
+        return;
+    }
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
-    network::Packet pkt(wireOpcode(Opcode::CMSG_LOOT_ROLL));
-    pkt.writeUInt64(objectGuid);
-    pkt.writeUInt32(slot);
-    pkt.writeUInt8(rollType);
+    network::Packet pkt = request::lootRoll(objectGuid, slot, rollType);
     owner_.getSocket()->send(pkt);
     // Once we've sent any choice (pass/need/greed/disenchant), close the dialog
     // - this roll's, and only this roll's.
@@ -1329,16 +1449,13 @@ void InventoryHandler::sendLootRoll(uint64_t objectGuid, uint32_t slot, uint8_t 
 void InventoryHandler::handleLootRoll(network::Packet& packet) {
     // objectGuid(8) + lootSlot(4) + playerGuid(8) + itemId(4) + itemRandSuffix(4) +
     // itemRandProp(4) + rollNumber(1) + rollType(1) + autoPass(1)
-    if (!packet.hasRemaining(35)) return;
-    uint64_t objectGuid = packet.readUInt64();
-    uint32_t lootSlot   = packet.readUInt32();
-    uint64_t playerGuid = packet.readUInt64();
-    /*uint32_t itemId     =*/ packet.readUInt32();
-    /*uint32_t randSuffix =*/ packet.readUInt32();
-    (void)packet.readUInt32(); // random property
-    uint8_t rollNumber  = packet.readUInt8();
-    uint8_t rollType    = packet.readUInt8();
-    /*uint8_t autoPass   =*/ packet.readUInt8();
+    LootRollData lr;   // 4.1894 AC Group::SendLootRoll (notice_packets.cpp)
+    if (!parseLootRoll(packet, lr)) return;
+    uint64_t objectGuid = lr.guid;
+    uint32_t lootSlot   = lr.slot;
+    uint64_t playerGuid = lr.player;
+    uint8_t rollNumber  = lr.rollNumber;
+    uint8_t rollType    = lr.rollType;
 
     // Resolve player name
     std::string playerName;
@@ -1368,15 +1485,15 @@ void InventoryHandler::handleLootRoll(network::Packet& packet) {
 
 void InventoryHandler::handleLootRollWon(network::Packet& packet) {
     // objectGuid(8) + lootSlot(4) + itemId(4) + itemSuffix(4) + itemProp(4) + playerGuid(8) + rollNumber(1) + rollType(1)
-    if (!packet.hasRemaining(34)) return;
-    const uint64_t wonGuid = packet.readUInt64();
-    const uint32_t wonSlot = packet.readUInt32();
-    uint32_t itemId     = packet.readUInt32();
-    /*uint32_t randSuffix =*/ packet.readUInt32();
-    int32_t wonRandProp = static_cast<int32_t>(packet.readUInt32());
-    uint64_t winnerGuid = packet.readUInt64();
-    uint8_t rollNumber  = packet.readUInt8();
-    uint8_t rollType    = packet.readUInt8();
+    LootRollWonData rw;   // 4.1894 AC Group::SendLootRollWon (notice_packets.cpp)
+    if (!parseLootRollWon(packet, rw)) return;
+    const uint64_t wonGuid = rw.guid;
+    const uint32_t wonSlot = rw.slot;
+    uint32_t itemId     = rw.itemId;
+    int32_t wonRandProp = static_cast<int32_t>(rw.randomPropertyId);
+    uint64_t winnerGuid = rw.winner;
+    uint8_t rollNumber  = rw.rollNumber;
+    uint8_t rollType    = rw.rollType;
 
     std::string winnerName;
     auto nit = owner_.getPlayerNameCache().find(winnerGuid);
@@ -1624,10 +1741,7 @@ void InventoryHandler::repairItem(uint64_t vendorGuid, uint64_t itemGuid) {
         return;
     }
 
-    network::Packet packet(wireOpcode(Opcode::CMSG_REPAIR_ITEM));
-    packet.writeUInt64(vendorGuid);
-    packet.writeUInt64(itemGuid);
-    if (!isClassicLikeExpansion()) packet.writeUInt8(0);
+    network::Packet packet = request::repairItem(vendorGuid, itemGuid, false, !isClassicLikeExpansion());
     owner_.getSocket()->send(packet);
 
     // Only do optimistic update if we verified the player can afford it
@@ -1652,10 +1766,7 @@ void InventoryHandler::repairAll(uint64_t vendorGuid, bool useGuildBank) {
         return;
     }
 
-    network::Packet packet(wireOpcode(Opcode::CMSG_REPAIR_ITEM));
-    packet.writeUInt64(vendorGuid);
-    packet.writeUInt64(0);
-    if (!isClassicLikeExpansion()) packet.writeUInt8(useGuildBank ? 1 : 0);
+    network::Packet packet = request::repairItem(vendorGuid, 0, useGuildBank, !isClassicLikeExpansion());
     owner_.getSocket()->send(packet);
 
     // Only do optimistic update for the player-funded path: we verified the
@@ -1767,12 +1878,19 @@ void InventoryHandler::equipPendingItem() {
     const PendingEquip pending = pendingEquip_;
     pendingEquip_ = PendingEquip{};
     if (!pending.active) return;
+    if (pending.swap) { swapContainerItems(pending.srcBag, pending.srcSlot, 0xFF, pending.dstSlot); return; }
     if (pending.fromBag) autoEquipItemInBag(pending.bag, pending.slot, true);
     else                 autoEquipItemBySlot(pending.slot, true);
 }
 
 void InventoryHandler::cancelPendingEquip() {
     pendingEquip_ = PendingEquip{};
+}
+
+void InventoryHandler::setPendingEquipSwap(uint8_t srcBag, uint8_t srcSlot, uint8_t dstSlot) {
+    pendingEquip_ = PendingEquip{};
+    pendingEquip_.active = true; pendingEquip_.swap = true;
+    pendingEquip_.srcBag = srcBag; pendingEquip_.srcSlot = srcSlot; pendingEquip_.dstSlot = dstSlot;
 }
 
 // Dispatches CMSG_USE_ITEM for an item already located at (wowBag, wowSlot).
@@ -1809,6 +1927,15 @@ void InventoryHandler::dispatchUseItem(uint8_t wowBag, uint8_t wowSlot, uint64_t
     }
 
     const auto* itemInfo = owner_.getItemInfo(item.itemId);
+    // a guild or arena charter (ITEM_FLAG_PETITION, 0x2000) carries no use spell: using it asks for its
+    // signatures, CMSG_PETITION_SHOW_SIGNATURES with the item's guid (AC HandlePetitionShowSignOpcode), which
+    // AzerothCore answers with the signature list the charter window opens on. Nothing asked before, so the
+    // owner could not open their own charter.
+    if (itemInfo && (itemInfo->itemFlags & 0x00002000u)) {
+        network::Packet pkt = request::petitionShowSignatures(itemGuid);
+        owner_.getSocket()->send(pkt);
+        return;
+    }
     uint32_t useSpellId = 0;
     if (itemInfo) {
         for (const auto& sp : itemInfo->spells) {
@@ -1964,6 +2091,15 @@ void InventoryHandler::beginSpellItemTargeting(uint32_t spellId, const std::stri
     owner_.addSystemChatMessage("Choose an item to use " + spellName + " on.");
 }
 
+void InventoryHandler::beginWrapItemTargeting(uint32_t paperId, const std::string& paperName) {
+    PendingItemTarget pending;
+    pending.itemId = paperId;
+    pending.itemName = paperName;
+    pending.wrapper = true;
+    pendingItemTarget_ = pending;
+    owner_.addSystemChatMessage("Choose an item to wrap in " + paperName + ".");
+}
+
 void InventoryHandler::replaceEnchant() {
     const PendingEnchant pending = pendingEnchant_;
     pendingEnchant_ = PendingEnchant{};
@@ -1978,6 +2114,31 @@ void InventoryHandler::completeItemUseOnItem(uint64_t targetItemGuid, bool confi
     if (!isAwaitingItemTarget()) return;
     const PendingItemTarget pending = *pendingItemTarget_;
 
+    // P13 a wrapping paper (ITEM_FLAG_IS_WRAPPER, 0x200): the client wraps instead of using (CMSG_WRAP_ITEM: the paper's bag and
+    // slot, then the item's - WorldSession::HandleWrapItemOpcode); no enchant warning applies. The local realm takes it as its
+    // wrap command (LocalRealm::wrapItem, LocalAction::WrapItem).
+    if (pending.wrapper || [&] { const auto* info = pending.itemId ? owner_.getItemInfo(pending.itemId) : nullptr;
+                                 return !pending.fromSpell && info && info->valid && (info->itemFlags & 0x200u); }()) {
+        pendingItemTarget_.reset();
+        if (targetItemGuid == 0 || targetItemGuid == pending.itemGuid) { owner_.raiseUiError("That is not a valid target."); return; }
+        if (auto* realm = owner_.localServiceRealm()) {
+            const uint32_t entry = owner_.getItemEntryByGuid(targetItemGuid);
+            if (!entry || !realm->wrapItem(pending.itemId, entry)) owner_.raiseUiError(entry ? realm->actionStatus() : std::string("Item not found"));
+            return;
+        }
+        if (!owner_.getSocket()) return;
+        // The item's wire place: the backpack (255, 23-38) or a bag (19-22), as the trade window's sends name them.
+        uint8_t itemBag = 0, itemSlot = 0; bool found = false;
+        const auto& backpack = owner_.backpackSlotGuidsRef();
+        for (size_t i = 0; i < backpack.size() && !found; ++i)
+            if (backpack[i] == targetItemGuid) { itemBag = 0xFF; itemSlot = uint8_t(Inventory::NUM_EQUIP_SLOTS + i); found = true; }
+        for (int bag = 0; bag < owner_.inventoryRef().NUM_BAG_SLOTS && !found; ++bag)
+            for (int s = 0; s < owner_.inventoryRef().getBagSize(bag) && !found; ++s)
+                if (owner_.getBagItemGuid(bag, s) == targetItemGuid) { itemBag = uint8_t(Inventory::FIRST_BAG_EQUIP_SLOT + bag); itemSlot = uint8_t(s); found = true; }
+        if (!found) { owner_.raiseUiError("That is not a valid target."); return; }
+        owner_.sendWrapItem(pending.bag, pending.slot, itemBag, itemSlot);
+        return;
+    }
     if (targetItemGuid == 0 || !owner_.getSocket()) {
         pendingItemTarget_.reset();
         owner_.raiseUiError("That is not a valid target.");
@@ -2049,6 +2210,19 @@ void InventoryHandler::completeItemUseOnItem(uint64_t targetItemGuid, bool confi
     // than an enchanter, and naming a permanent enchant that is not being
     // replaced would be a warning about the wrong thing.
     if (!confirmed && !destroysTarget) {
+        // a permanent enchant makes a bind-on-pickup item still tradeable to the raid untradeable (AC
+        // Spell::EffectEnchantItemPerm -> ClearSoulboundTradeable, SpellEffects.cpp:2918), and the 3.3.5a client treats
+        // a refundable item the same way (AC itself ends a refund only on trade, mail or time). The client asks first:
+        // UIParent's END_REFUND / END_BOUND_TRADEABLE show the popup whose OK is EndRefund / EndBoundTradeable, which
+        // applies the held enchant (ITEM_FIELD_FLAG_REFUNDABLE 0x1000, _BOP_TRADEABLE 0x100, AC ItemTemplate.h:117-121).
+        const uint32_t instanceFlags = owner_.getItemInstanceFlags(targetItemGuid);
+        const char* endsFlag = (instanceFlags & 0x1000u) ? "END_REFUND" : (instanceFlags & 0x100u) ? "END_BOUND_TRADEABLE" : nullptr;
+        if (endsFlag) {
+            pendingItemTarget_.reset();
+            pendingEnchant_ = PendingEnchant{.active = true, .targetItemGuid = targetItemGuid, .request = pending};
+            if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()(endsFlag, {"1"});
+            return;
+        }
         // Enchanting an unbound item binds it. Same family as the equip, use
         // and loot warnings, and the one of the five that was missed: the
         // interface has raised BIND_ENCHANT for it all along and nothing ever
@@ -2083,6 +2257,12 @@ void InventoryHandler::completeItemUseOnItem(uint64_t targetItemGuid, bool confi
     pendingItemTarget_.reset();
 
     if (pending.fromSpell) {
+        // the local realm's Disenchant / Prospecting / Milling of the chosen backpack item.
+        if (auto* realm = owner_.localServiceRealm()) {
+            const uint32_t entry = owner_.getItemEntryByGuid(targetItemGuid);
+            if (!entry || !realm->salvageItem(pending.spellId, entry)) owner_.raiseUiError(entry ? realm->actionStatus() : std::string("Item not found"));
+            return;
+        }
         auto packet = owner_.getPacketParsers()
             ? owner_.getPacketParsers()->buildCastSpellOnItem(pending.spellId, targetItemGuid)
             : CastSpellPacket::buildItemTarget(pending.spellId, targetItemGuid, 0);
@@ -2098,6 +2278,43 @@ void InventoryHandler::completeItemUseOnItem(uint64_t targetItemGuid, bool confi
     }
 
     sendUseItem(pending.bag, pending.slot, pending.itemGuid, pending.spellId, 0, targetItemGuid);
+}
+
+bool InventoryHandler::castOnTradeTargetItem(bool confirmed) {
+    if (!isAwaitingItemTarget() || !isTradeOpen() || !owner_.getSocket()) return false;
+    const PendingItemTarget pending = *pendingItemTarget_;
+    pendingItemTarget_.reset();
+    // An item's own spell may not reach into the trade window: AzerothCore answers it
+    // SPELL_FAILED_ITEM_ENCHANT_TRADE_WINDOW (Spell::CheckCast, Spell.cpp:6825-6826), and so does the stock client.
+    if (!pending.fromSpell) {
+        owner_.raiseUiError("Item cannot be enchanted in trade");
+        return true;
+    }
+    const auto& target = peerTradeSlots_[TRADE_SLOT_NONTRADED];
+    if (target.itemId == 0) {
+        owner_.raiseUiError("That is not a valid target.");
+        return true;
+    }
+    // A permanent enchantment already on it: UIParent's TRADE_REPLACE_ENCHANT(existing, new) asks, as
+    // REPLACE_ENCHANT does for an item of the player's own; ReplaceTradeEnchant is its Yes.
+    if (!confirmed && target.permEnchant != 0) {
+        pendingTradeEnchant_ = pending;
+        const std::string existing = owner_.getEnchantName(target.permEnchant);
+        if (owner_.addonEventCallbackRef())
+            owner_.addonEventCallbackRef()("TRADE_REPLACE_ENCHANT",
+                {existing.empty() ? std::string("an enchantment") : existing, pending.itemName});
+        return true;
+    }
+    owner_.getSocket()->send(CastSpellPacket::buildTradeItemTarget(pending.spellId, 0));
+    LOG_INFO("Casting ", pending.itemName, " (spell ", pending.spellId, ") on the trade partner's untraded item");
+    return true;
+}
+
+void InventoryHandler::replaceTradeEnchant() {
+    if (!pendingTradeEnchant_) return;
+    pendingItemTarget_ = *pendingTradeEnchant_;
+    pendingTradeEnchant_.reset();
+    castOnTradeTargetItem(true);
 }
 
 void InventoryHandler::useItemBySlot(int backpackIndex, bool confirmed,
@@ -2170,6 +2387,27 @@ void InventoryHandler::useItemInBag(int bagIndex, int slotIndex, bool confirmed,
 
 void InventoryHandler::placeGlyphFromBag(uint8_t wireBag, uint8_t wireSlot,
                                          uint32_t socketIndex) {
+    // 2.89: the local realm takes the glyph item by id; the wire slot names it.
+    if (auto* realm = owner_.localServiceRealm()) {
+        if (socketIndex >= 6) return;
+        const auto& inv = owner_.inventoryRef();
+        uint32_t itemId = 0;
+        if (wireBag == 0xFF && wireSlot >= Inventory::NUM_EQUIP_SLOTS &&
+            wireSlot < Inventory::NUM_EQUIP_SLOTS + inv.getBackpackSize()) {
+            const auto& slot = inv.getBackpackSlot(wireSlot - Inventory::NUM_EQUIP_SLOTS);
+            if (!slot.empty()) itemId = slot.item.itemId;
+        } else if (wireBag >= Inventory::FIRST_BAG_EQUIP_SLOT &&
+                   wireBag < Inventory::FIRST_BAG_EQUIP_SLOT + Inventory::NUM_BAG_SLOTS) {
+            const int bag = wireBag - Inventory::FIRST_BAG_EQUIP_SLOT;
+            if (wireSlot < inv.getBagSize(bag)) {
+                const auto& slot = inv.getBagSlot(bag, wireSlot);
+                if (!slot.empty()) itemId = slot.item.itemId;
+            }
+        }
+        if (!itemId || !realm->applyGlyph(itemId, static_cast<uint8_t>(socketIndex)))
+            owner_.raiseUiError(itemId ? realm->actionStatus() : std::string("That item is not a glyph"));
+        return;
+    }
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
     // The server refuses the whole use when the index is past the last socket,
     // so a bad one loses the item use as well as the placement.
@@ -2203,10 +2441,35 @@ void InventoryHandler::openItemInBag(int bagIndex, int slotIndex) {
     owner_.getSocket()->send(packet);
 }
 
+// a local realm's HandleReadItem: the item's page_text chain from the generated table, opened as a book.
+bool InventoryHandler::readLocalItem(uint32_t itemId) {
+    if (!owner_.localServiceRealm()) return false;
+    const auto* start = game::localItemPageStart(itemId);
+    if (!start) return true;
+    const auto* info = owner_.getItemInfo(itemId);
+    std::string playerName;
+    if (auto entity = owner_.getEntityManager().getEntity(owner_.getPlayerGuid()))
+        if (auto unit = std::dynamic_pointer_cast<Unit>(entity)) playerName = unit->getName();
+    owner_.bookPagesRef().clear();
+    owner_.setBookTitle(info ? info->name : std::string());
+    owner_.setBookMaterial(start->material);
+    for (uint32_t page = start->page; page && owner_.bookPagesRef().size() < 64;) {
+        const auto* row = game::localItemPage(page);
+        if (!row || std::any_of(owner_.bookPagesRef().begin(), owner_.bookPagesRef().end(), [&](const auto& bp) { return bp.pageId == page; })) break;
+        owner_.bookPagesRef().push_back({.pageId = row->id, .text = normalizeWowTextTokens(row->text, playerName)});
+        page = row->next;
+    }
+    owner_.fireAddonEvent("ITEM_TEXT_BEGIN", {});
+    fireItemTextTranslationForLanguage(start->language);
+    owner_.fireAddonEvent("ITEM_TEXT_READY", {});
+    return true;
+}
+
 void InventoryHandler::readItemBySlot(int backpackIndex) {
     if (backpackIndex < 0 || backpackIndex >= owner_.inventoryRef().getBackpackSize()) return;
     const auto& slot = owner_.inventoryRef().getBackpackSlot(backpackIndex);
     if (slot.empty()) return;
+    if (readLocalItem(slot.item.itemId)) return;
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
 
     const auto* info = owner_.getItemInfo(slot.item.itemId);
@@ -2230,6 +2493,7 @@ void InventoryHandler::readItemBySlot(int backpackIndex) {
     owner_.bookPagesRef().clear();
     owner_.setBookTitle(info ? info->name : std::string());
     owner_.setBookMaterial(info ? info->pageMaterial : 0u);
+    if (info) fireItemTextTranslationForLanguage(info->languageId);
     auto readPacket = ReadItemPacket::build(0xFF, static_cast<uint8_t>(Inventory::NUM_EQUIP_SLOTS + backpackIndex));
     owner_.getSocket()->send(readPacket);
     auto pagePacket = PageTextQueryPacket::build(pageTextId, itemGuid != 0 ? itemGuid : owner_.getPlayerGuid());
@@ -2243,6 +2507,7 @@ void InventoryHandler::readItemInBag(int bagIndex, int slotIndex) {
     if (slotIndex < 0 || slotIndex >= owner_.inventoryRef().getBagSize(bagIndex)) return;
     const auto& slot = owner_.inventoryRef().getBagSlot(bagIndex, slotIndex);
     if (slot.empty()) return;
+    if (readLocalItem(slot.item.itemId)) return;
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
 
     const auto* info = owner_.getItemInfo(slot.item.itemId);
@@ -2268,6 +2533,7 @@ void InventoryHandler::readItemInBag(int bagIndex, int slotIndex) {
     owner_.bookPagesRef().clear();
     owner_.setBookTitle(info ? info->name : std::string());
     owner_.setBookMaterial(info ? info->pageMaterial : 0u);
+    if (info) fireItemTextTranslationForLanguage(info->languageId);
     auto readPacket = ReadItemPacket::build(wowBag, static_cast<uint8_t>(slotIndex));
     owner_.getSocket()->send(readPacket);
     auto pagePacket = PageTextQueryPacket::build(pageTextId, itemGuid != 0 ? itemGuid : owner_.getPlayerGuid());
@@ -2283,13 +2549,10 @@ void InventoryHandler::destroyItem(uint8_t bag, uint8_t slot, uint8_t count) {
     // many, no count destroys the slot. Coercing it away left no way to say
     // "all of them" - which is what the confirmation prompt is asking about,
     // and the only thing a stack larger than 255 could be told to do.
-    constexpr uint16_t kCmsgDestroyItem = 0x111;
-    network::Packet packet(kCmsgDestroyItem);
-    packet.writeUInt8(bag);
-    packet.writeUInt8(slot);
-    packet.writeUInt32(static_cast<uint32_t>(count));
-    LOG_DEBUG("Destroy item request: bag=", (int)bag, " slot=", (int)slot,
-              " count=", (int)count, " wire=0x", std::hex, kCmsgDestroyItem, std::dec);
+    // request::destroyItem writes DestroyItem::Read's six bytes under the table's opcode (it was a
+    // hard-coded 0x111 and a uint32 count, the same bytes on a little-endian wire).
+    network::Packet packet = request::destroyItem(bag, slot, count);
+    LOG_DEBUG("Destroy item request: bag=", (int)bag, " slot=", (int)slot, " count=", (int)count);
     owner_.getSocket()->send(packet);
 }
 
@@ -2790,6 +3053,17 @@ void InventoryHandler::categorizeTrainerSpells() {
 // Item socketing
 // ============================================================
 
+// the local realm's socketing of a worn item: the session names the equipment slot in a local guid.
+void InventoryHandler::openLocalSocketing(int equipSlot, uint32_t itemId) {
+    if (equipSlot < 0 || equipSlot > 18 || !itemId) return;
+    socketSession_ = SocketSession{};
+    socketSession_.open = true;
+    socketSession_.itemGuid = kLocalSocketItemGuidBase | uint64_t(equipSlot);
+    socketSession_.itemId = itemId;
+    owner_.ensureItemInfo(itemId);
+    if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("SOCKET_INFO_UPDATE", {});
+}
+
 void InventoryHandler::openSocketing(uint64_t itemGuid) {
     if (itemGuid == 0) return;
     socketSession_ = SocketSession{};
@@ -2837,6 +3111,15 @@ bool InventoryHandler::setSocketGem(int index, uint64_t gemGuid, uint32_t gemIte
 
 void InventoryHandler::acceptSockets() {
     if (!socketSession_.open || socketSession_.itemGuid == 0) return;
+    if (owner_.isLocalExploration()) { // 4.863
+        if ((socketSession_.itemGuid & ~uint64_t(0xFF)) != kLocalSocketItemGuidBase) return;
+        if (!socketSession_.newGemItemId[0] && !socketSession_.newGemItemId[1] && !socketSession_.newGemItemId[2]) return;
+        owner_.localSocketGems(int(socketSession_.itemGuid & 0xFF), socketSession_.newGemItemId);
+        socketSession_.newGemGuid = {};
+        socketSession_.newGemItemId = {};
+        if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("SOCKET_INFO_UPDATE", {});
+        return;
+    }
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
 
     const bool anyPending = socketSession_.newGemGuid[0] || socketSession_.newGemGuid[1] ||
@@ -2876,8 +3159,9 @@ void InventoryHandler::openMailbox(uint64_t guid) {
     showMailCompose_ = false;
     clearMailAttachments();
     if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("MAIL_SHOW", {});
+    if (!mailboxOpen_) return;
     selectDefaultStationery();
-    refreshMailList();
+    if (mailboxOpen_) refreshMailList();
 }
 
 void InventoryHandler::selectDefaultStationery() {
@@ -2897,6 +3181,9 @@ void InventoryHandler::selectDefaultStationery() {
 }
 
 void InventoryHandler::closeMailbox() {
+    // MailFrame.OnHide can call CloseMail again inside MAIL_CLOSED.
+    if (!mailboxOpen_) return;
+    selectedMailIndex_ = -1;
     localMailLootQueue_.clear();
     mailboxOpen_ = false;
     mailboxGuid_ = 0;
@@ -3142,7 +3429,9 @@ void InventoryHandler::mailTakeItem(uint32_t mailId, uint32_t itemGuidLow) {
 void InventoryHandler::mailReturnToSender(uint32_t mailId) {
     if(owner_.localServiceRealm()){localMailAction(uint8_t(LocalAction::MailReturn),mailId);return;}
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket() || mailboxGuid_ == 0) return;
-    auto packet = MailReturnToSenderPacket::build(mailboxGuid_, mailId);
+    uint64_t senderGuid = 0;   // 4.1878: AC skips this uint64 (original sender); the client sends the real one
+    for (const auto& m : mailInbox_) if (m.messageId == mailId) { senderGuid = m.senderGuid; break; }
+    auto packet = MailReturnToSenderPacket::build(mailboxGuid_, mailId, senderGuid);
     owner_.getSocket()->send(packet);
     // Same as deleting: the letter being read is this one, and the view over it
     // hides when told which mail closed.
@@ -3205,13 +3494,14 @@ void InventoryHandler::mailMarkAsRead(uint32_t mailId) {
 }
 
 void InventoryHandler::handleShowMailbox(network::Packet& packet) {
-    if (!packet.hasRemaining(8)) return;
-    mailboxGuid_ = packet.readUInt64();
+    // AC WorldSession::SendShowMailBox: data << guid (parseGuidNotice).
+    if (!parseGuidNotice(packet, mailboxGuid_)) return;
     mailboxOpen_ = true;
     selectedMailIndex_ = -1;
     if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("MAIL_SHOW", {});
+    if (!mailboxOpen_) return;
     selectDefaultStationery();
-    refreshMailList();
+    if (mailboxOpen_) refreshMailList();
 }
 
 void InventoryHandler::handleMailListResult(network::Packet& packet) {
@@ -3238,10 +3528,10 @@ void InventoryHandler::handleMailListResult(network::Packet& packet) {
 }
 
 void InventoryHandler::handleSendMailResult(network::Packet& packet) {
-    if (!packet.hasRemaining(12)) return;
-    uint32_t mailId = packet.readUInt32();
-    uint32_t action = packet.readUInt32();
-    uint32_t error  = packet.readUInt32();
+    // parseSendMailResult (session_packets.cpp) reads the equip error and the taken item's tail too.
+    SendMailResultData r;
+    if (!parseSendMailResult(packet, r)) return;
+    const uint32_t mailId = r.mailId, action = r.action, error = r.error;
     // WotLK MailResponseType values from SharedDefines.h.
     constexpr uint32_t MAIL_SEND = 0;
     constexpr uint32_t MAIL_MONEY_TAKEN = 1;
@@ -3316,7 +3606,8 @@ void InventoryHandler::handleSendMailResult(network::Packet& packet) {
 }
 
 void InventoryHandler::handleReceivedMail(network::Packet& packet) {
-    (void)packet;
+    // AC Player::SendNewMail writes `(uint32) 0` alone (parseUInt32Notice).
+    if (uint32_t unused = 0; parseUInt32Notice(packet, unused)) (void)unused;
     setHasNewMail(true);
 }
 
@@ -3409,14 +3700,14 @@ void InventoryHandler::withdrawItem(uint8_t srcBag, uint8_t srcSlot) {
 }
 
 void InventoryHandler::handleShowBank(network::Packet& packet) {
-    if (!packet.hasRemaining(8)) return;
-    uint64_t guid = packet.readUInt64();
+    uint64_t guid = 0;   // 4.1894 AC WorldPackets::Bank::ShowBank::Write: Banker (parseGuidNotice)
+    if (!parseGuidNotice(packet, guid)) return;
     openBank(guid);
 }
 
 void InventoryHandler::handleBuyBankSlotResult(network::Packet& packet) {
-    if (!packet.hasRemaining(4)) return;
-    uint32_t result = packet.readUInt32();
+    uint32_t result = 0;   // 4.1894 AC WorldPackets::Bank::BuyBankSlotResult::Write: uint32 Result
+    if (!parseU32Notice(packet, result)) return;
     if (result == 0) {
         owner_.addSystemChatMessage("Bank slot purchased.");
         if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("PLAYERBANKBAGSLOTS_CHANGED", {});
@@ -3450,6 +3741,13 @@ void InventoryHandler::openGuildBank(uint64_t guid) {
     if (owner_.getState() == WorldState::IN_WORLD && owner_.getSocket() && guid != 0) {
         auto activate = GuildBankerActivatePacket::build(guid);
         owner_.getSocket()->send(activate);
+        // today's gold allowance and the rank's bank rights: AzerothCore answers these two queries, which carry
+        // no payload (GuildBankRemainingWithdrawMoneyQuery / GuildPermissionsQuery ::Read are empty), with
+        // Guild::SendMoneyInfo and Guild::SendPermissions. The bank list's withdrawal figure is item slots, not gold.
+        for (const auto op : { Opcode::MSG_GUILD_BANK_MONEY_WITHDRAWN, Opcode::MSG_GUILD_PERMISSIONS }) {
+            const uint32_t wire = wireOpcode(op);
+            if (wire != 0xFFFF) owner_.getSocket()->send(wotlk_misc::buildEmpty(static_cast<uint16_t>(wire)));
+        }
     }
     queryGuildBankTab(0);
 }
@@ -3461,6 +3759,14 @@ void InventoryHandler::closeGuildBank() {
 }
 
 void InventoryHandler::queryGuildBankTab(uint8_t tabId) {
+    // the local realm's bank is already here whole: the asked tab becomes the one shown.
+    if (owner_.isLocalExploration()) {
+        if (!guildBankOpen_ || tabId >= guildBankData_.tabs.size()) return;
+        guildBankActiveTab_ = guildBankData_.tabId = tabId;
+        guildBankData_.tabItems = guildBankData_.tabs[tabId].items;
+        if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("GUILDBANKBAGSLOTS_CHANGED", {});
+        return;
+    }
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket() || guildBankerGuid_ == 0) return;
     // Asking for the full tab, not a slot refresh. The byte reaches
     // SendBankList as "with content" on the cores that read it, so a false here
@@ -3471,7 +3777,26 @@ void InventoryHandler::queryGuildBankTab(uint8_t tabId) {
     owner_.getSocket()->send(packet);
 }
 
+// the local realm's guild bank, as SMSG_GUILD_BANK_LIST's data and the events handleGuildBankList fires.
+void InventoryHandler::applyLocalGuildBank(GuildBankData data) {
+    if (!guildBankOpen_) return;
+    const bool tabsChanged = data.tabs.size() != guildBankData_.tabs.size() ||
+        !std::equal(data.tabs.begin(), data.tabs.end(), guildBankData_.tabs.begin(),
+                    [](const GuildBankTab& a, const GuildBankTab& b) { return a.tabName == b.tabName && a.tabIcon == b.tabIcon; });
+    data.tabId = data.tabs.empty() ? 0 : std::min<uint8_t>(guildBankActiveTab_, uint8_t(data.tabs.size() - 1));
+    data.tabItems = data.tabs.empty() ? std::vector<GuildBankItemSlot>{} : data.tabs[data.tabId].items; // 4.861
+    for (const auto& tab : data.tabs) for (const auto& item : tab.items) if (item.itemEntry) owner_.ensureItemInfo(item.itemEntry);
+    guildBankData_ = std::move(data);
+    guildBankActiveTab_ = guildBankData_.tabId;
+    if (!owner_.addonEventCallbackRef()) return;
+    if (tabsChanged || guildBankData_.tabsIncluded) owner_.addonEventCallbackRef()("GUILDBANK_UPDATE_TABS", {});
+    owner_.addonEventCallbackRef()("GUILDBANKBAGSLOTS_CHANGED", {});
+    owner_.addonEventCallbackRef()("GUILDBANK_UPDATE_MONEY", {});
+    owner_.addonEventCallbackRef()("GUILDBANK_UPDATE_WITHDRAWMONEY", {});
+}
+
 void InventoryHandler::buyGuildBankTab() {
+    if (owner_.isLocalExploration()) { owner_.localGuildBankCommand(0, guildBankerGuid_, 0, {}); return; } // 4.860
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket() || guildBankerGuid_ == 0) return;
     uint8_t nextTab = static_cast<uint8_t>(guildBankData_.tabs.size());
     auto packet = GuildBankBuyTabPacket::build(guildBankerGuid_, nextTab);
@@ -3479,12 +3804,14 @@ void InventoryHandler::buyGuildBankTab() {
 }
 
 void InventoryHandler::depositGuildBankMoney(uint32_t amount) {
+    if (owner_.isLocalExploration()) { owner_.localGuildBankCommand(1, guildBankerGuid_, amount, {}); return; } // 4.860
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket() || guildBankerGuid_ == 0) return;
     auto packet = GuildBankDepositMoneyPacket::build(guildBankerGuid_, amount);
     owner_.getSocket()->send(packet);
 }
 
 void InventoryHandler::withdrawGuildBankMoney(uint32_t amount) {
+    if (owner_.isLocalExploration()) { owner_.localGuildBankCommand(2, guildBankerGuid_, amount, {}); return; } // 4.860
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket() || guildBankerGuid_ == 0) return;
     auto packet = GuildBankWithdrawMoneyPacket::build(guildBankerGuid_, amount);
     owner_.getSocket()->send(packet);
@@ -3492,6 +3819,13 @@ void InventoryHandler::withdrawGuildBankMoney(uint32_t amount) {
 
 void InventoryHandler::guildBankWithdrawItem(uint8_t tabId, uint8_t bankSlot, uint8_t destBag,
                                              uint8_t destSlot, uint32_t splitCount) {
+    if (owner_.isLocalExploration()) { // 4.861 stored where it fits
+        if (tabId >= guildBankData_.tabs.size()) return;
+        for (const auto& item : guildBankData_.tabs[tabId].items)
+            if (item.slotId == bankSlot && item.itemEntry)
+                owner_.localGuildBankItem(false, tabId, bankSlot, 0, item.itemEntry, splitCount);
+        return;
+    }
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket() || guildBankerGuid_ == 0) return;
     auto packet = GuildBankSwapItemsPacket::buildBankToInventory(guildBankerGuid_, tabId, bankSlot,
                                                                  destBag, destSlot, splitCount);
@@ -3500,8 +3834,7 @@ void InventoryHandler::guildBankWithdrawItem(uint8_t tabId, uint8_t bankSlot, ui
 
 void InventoryHandler::queryGuildBankText(uint8_t tabId) {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
-    network::Packet p(wireOpcode(Opcode::MSG_QUERY_GUILD_BANK_TEXT));
-    p.writeUInt8(tabId);
+    network::Packet p = request::queryGuildBankText(tabId);
     owner_.getSocket()->send(p);
 }
 
@@ -3512,28 +3845,33 @@ const std::string& InventoryHandler::getGuildBankTabText(uint8_t tabId) const {
 
 void InventoryHandler::setGuildBankTabInfo(uint8_t tabId, const std::string& name,
                                            const std::string& icon) {
+    if (owner_.isLocalExploration()) { // 4.860
+        if (!name.empty() && !icon.empty() && tabId < 10)
+            owner_.localGuildBankCommand(3, guildBankerGuid_, 0, std::string(1, char('0' + tabId)) + "\n" + name + "\n" + icon);
+        return;
+    }
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
     if (guildBankerGuid_ == 0) return;
     // Both or neither: the server tests them before it does anything, so a
     // half-filled request is a packet that changes nothing and says nothing.
     if (name.empty() || icon.empty()) return;
-    network::Packet p(wireOpcode(Opcode::CMSG_GUILD_BANK_UPDATE_TAB));
-    p.writeUInt64(guildBankerGuid_);
-    p.writeUInt8(tabId);
-    p.writeString(name);
-    p.writeString(icon);
+    network::Packet p = request::guildBankUpdateTab(guildBankerGuid_, tabId, name, icon);
     owner_.getSocket()->send(p);
 }
 
 void InventoryHandler::guildBankDepositItem(uint8_t tabId, uint8_t bankSlot, uint8_t srcBag, uint8_t srcSlot) {
+    if (owner_.isLocalExploration()) { // 4.861 a backpack cell's whole stack
+        if (srcBag == 0xFF && srcSlot >= 23 && srcSlot < 39) owner_.localGuildBankItem(true, tabId, bankSlot, uint8_t(srcSlot - 23), 0, 0);
+        return;
+    }
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket() || guildBankerGuid_ == 0) return;
     auto packet = GuildBankSwapItemsPacket::buildInventoryToBank(guildBankerGuid_, tabId, bankSlot, srcBag, srcSlot);
     owner_.getSocket()->send(packet);
 }
 
 void InventoryHandler::guildBankDepositFromInventory(uint8_t srcBag, uint8_t srcSlot) {
-    if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket() ||
-        guildBankerGuid_ == 0 || !guildBankOpen_) return;
+    if (!owner_.isLocalExploration() && (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket())) return; // 4.861
+    if (guildBankerGuid_ == 0 || !guildBankOpen_) return;
     // CMSG_GUILD_BANK_SWAP_ITEMS has no server-side auto-store for the deposit
     // direction (that path forces bank→character), so the client picks the
     // target slot - the first empty one in the tab the player is viewing, which
@@ -3556,7 +3894,7 @@ void InventoryHandler::guildBankDepositFromInventory(uint8_t srcBag, uint8_t src
 }
 
 void InventoryHandler::handleGuildBankList(network::Packet& packet) {
-    if (!GuildBankListParser::parse(packet, guildBankData_)) return;
+    if (!GuildBankListParser::parse(packet, guildBankData_, isActiveExpansion("wotlk"))) return;
     // Receiving the bank list means the banker accepted us - make sure the
     // window is shown even if the open path didn't (e.g. a server-initiated
     // refresh, or the banker guid arrived only with the list).
@@ -3607,6 +3945,7 @@ void InventoryHandler::openAuctionHouse(uint64_t guid) {
 }
 
 void InventoryHandler::closeAuctionHouse() {
+    cancelAuctionMultisell();   // 4.1930 the rest of a multisell goes with the window
     auctionOpen_ = false;
     auctioneerGuid_ = 0;
     if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("AUCTION_HOUSE_CLOSED", {});
@@ -3668,6 +4007,19 @@ void InventoryHandler::auctionSellItemByGuid(uint64_t itemGuid, uint32_t stackCo
     owner_.getSocket()->send(packet);
 }
 
+void InventoryHandler::auctionMultisell(uint64_t itemGuid, uint32_t itemId, uint32_t stackCount, uint32_t numStacks,
+                                        uint32_t bid, uint32_t buyout, uint32_t duration) {
+    if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket() || auctioneerGuid_ == 0 || itemGuid == 0) return;
+    multisell_.start(itemId, stackCount, numStacks, bid, buyout, duration);
+    if (multisell_.active && owner_.addonEventCallbackRef())
+        owner_.addonEventCallbackRef()("AUCTION_MULTISELL_START", {std::to_string(numStacks)});
+    auctionSellItemByGuid(itemGuid, stackCount, bid, buyout, duration);
+}
+
+void InventoryHandler::cancelAuctionMultisell() {
+    if (multisell_.abort() && owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("AUCTION_MULTISELL_FAILURE", {});
+}
+
 void InventoryHandler::auctionPlaceBid(uint32_t auctionId, uint32_t amount) {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket() || auctioneerGuid_ == 0) return;
     auto packet = AuctionPlaceBidPacket::build(auctioneerGuid_, auctionId, amount);
@@ -3691,6 +4043,8 @@ void InventoryHandler::auctionListOwnerItems(uint32_t offset) {
     pendingAuctionTarget_ = AuctionResultTarget::OWNER;
     auto packet = AuctionListOwnerItemsPacket::build(auctioneerGuid_, offset);
     owner_.getSocket()->send(packet);
+    // the owner's pending sales with the owner list (SMSG_AUCTION_LIST_PENDING_SALES keeps their count).
+    owner_.getSocket()->send(request::auctionListPendingSales(auctioneerGuid_));
 }
 
 void InventoryHandler::auctionListBidderItems(uint32_t offset) {
@@ -3776,6 +4130,24 @@ void InventoryHandler::handleAuctionCommandResult(network::Packet& packet) {
     uint32_t error  = packet.readUInt32();
     (void)auctionId;
 
+    // the multisell's next post, or its end (auction_multisell.hpp).
+    switch (multisell_.onResult(action, error)) {
+        case AuctionMultisell::Step::PostNext:
+        case AuctionMultisell::Step::Done:
+            if (owner_.addonEventCallbackRef())
+                owner_.addonEventCallbackRef()("AUCTION_MULTISELL_UPDATE",
+                    {std::to_string(multisell_.created), std::to_string(multisell_.total)});
+            if (multisell_.active) {
+                const uint64_t next = owner_.resolveOnlineItemGuid(multisell_.itemId);
+                if (next == 0) cancelAuctionMultisell();   // no stack of it left to post
+                else auctionSellItemByGuid(next, multisell_.stackSize, multisell_.bid, multisell_.buyout, multisell_.duration);
+            }
+            break;
+        case AuctionMultisell::Step::Failed:
+            if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("AUCTION_MULTISELL_FAILURE", {});
+            break;
+        case AuctionMultisell::Step::Ignore: break;
+    }
     const char* actionNames[] = {"sell", "cancel", "bid/buyout"};
     const char* actionStr = (action < 3) ? actionNames[action] : "unknown";
 
@@ -3816,8 +4188,7 @@ void InventoryHandler::handleAuctionCommandResult(network::Packet& packet) {
 
 void InventoryHandler::queryItemText(uint64_t itemGuid) {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
-    network::Packet pkt(wireOpcode(Opcode::CMSG_ITEM_TEXT_QUERY));
-    pkt.writeUInt64(itemGuid);
+    network::Packet pkt = request::itemTextQuery(itemGuid);
     owner_.getSocket()->send(pkt);
     // The read has started. The frame answers this by clearing the page and
     // picking the material's text colour, before any words have arrived -
@@ -3837,7 +4208,19 @@ void InventoryHandler::closeItemText() {
 
 void InventoryHandler::handleItemTextQueryResponse(network::Packet& packet) {
     if (!packet.hasRemaining(1)) return;
-    std::string text = packet.readString();
+    // 4.1644: WotLK (AC ItemHandler HandleItemTextQuery) leads with uint8
+    // (0 = has text, 1 = none) and the full uint64 item guid before the
+    // string; reading the string at offset 0 returned "" (the 0 byte) and
+    // the text never opened. Pre-WotLK keeps the bare-string read.
+    std::string text;
+    if (!isPreWotlk()) {
+        // parseItemTextQueryResponse (session_packets.cpp), checked against AC there.
+        ItemTextQueryData q;
+        if (!parseItemTextQueryResponse(packet, q) || !q.hasText) { packet.skipAll(); return; }
+        text = std::move(q.text);
+    } else {
+        text = packet.readString();
+    }
     if (!text.empty()) {
         itemText_ = std::move(text);
         itemTextOpen_ = true;
@@ -3846,6 +4229,24 @@ void InventoryHandler::handleItemTextQueryResponse(network::Packet& packet) {
         // stored, and only this client's own window ever showed it.
         owner_.fireAddonEvent("ITEM_TEXT_READY", {});
     }
+}
+
+// GERATEN: ITEM_TEXT_TRANSLATION (delay seconds) is raised by the 3.3.5a client for texts in a language the
+// reader cannot read while it translates (ItemTextFrame shows the countdown). The language is item_template.
+// LanguageID (now carried by the item query and the generated local page table); the delay length is not
+// documented anywhere, so a fixed 2 s stands in for the client's own value.
+void InventoryHandler::fireItemTextTranslationForLanguage(uint32_t languageId) {
+    if (languageId == 0) return;                               // universal text
+    for (const auto& l : kLanguageSkills) {
+        if (l.languageId != languageId) continue;
+        if (owner_.getPlayerSkills().count(l.skillLine)) return; // reader knows the language
+        break;
+    }
+    fireItemTextTranslation(2);
+}
+
+void InventoryHandler::fireItemTextTranslation(uint32_t delaySeconds) {
+    owner_.fireAddonEvent("ITEM_TEXT_TRANSLATION", {std::to_string(delaySeconds)});
 }
 
 // ============================================================
@@ -3920,6 +4321,14 @@ void InventoryHandler::setTradeItem(uint8_t tradeSlot, uint8_t srcBag, uint8_t s
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
     auto packet = SetTradeItemPacket::build(tradeSlot, srcBag, srcSlot);
     owner_.getSocket()->send(packet);
+    // the item's guid, for TRADE_POTENTIAL_BIND_ENCHANT's soulbound test: the backpack (255, 23-38) or a bag
+    // (19-22) - the wire spaces this send uses.
+    if (tradeSlot < TRADE_SLOT_COUNT) {
+        uint64_t guid = 0;
+        if (srcBag == 0xFF && srcSlot >= 23 && srcSlot < 23 + 16) guid = owner_.backpackSlotGuidsRef()[srcSlot - 23];
+        else if (srcBag >= 19 && srcBag <= 22) guid = owner_.getBagItemGuid(srcBag - 19, srcSlot);
+        myTradeItemGuids_[tradeSlot] = guid;
+    }
 }
 
 void InventoryHandler::clearTradeItem(uint8_t tradeSlot) {
@@ -3927,6 +4336,7 @@ void InventoryHandler::clearTradeItem(uint8_t tradeSlot) {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
     auto packet = ClearTradeItemPacket::build(tradeSlot);
     owner_.getSocket()->send(packet);
+    if (tradeSlot < TRADE_SLOT_COUNT) myTradeItemGuids_[tradeSlot] = 0;   // 4.1945
 }
 
 void InventoryHandler::setTradeGold(uint64_t amount) {
@@ -3937,6 +4347,9 @@ void InventoryHandler::setTradeGold(uint64_t amount) {
 }
 
 void InventoryHandler::resetTradeState() {
+    myTradeSpell_ = peerTradeSpell_ = 0;   // 4.1945
+    myTradeItemGuids_ = {};
+    pendingTradeEnchant_.reset();
     tradeStatus_ = TradeStatus::None;
     tradePeerGuid_ = 0;
     tradePeerName_.clear();
@@ -3967,8 +4380,16 @@ void InventoryHandler::handleTradeStatus(network::Packet& packet) {
             owner_.addSystemChatMessage("Trade failed: player is busy.");
             break;
         case 1: { // BEGIN_TRADE - someone is asking
-            if (packet.hasRemaining(8))
-                tradePeerGuid_ = packet.readUInt64();
+            uint64_t asker = 0;
+            if (packet.hasRemaining(8)) asker = packet.readUInt64();
+            // the 3.3.5a client answers a request it can't take itself: CMSG_IGNORE_TRADE when the asker is on
+            // the ignore list (AzerothCore: TRADE_STATUS_IGNORE_YOU for the asker), CMSG_BUSY_TRADE while a trade is
+            // already pending or open (TRADE_STATUS_BUSY). The trade in progress is left as it is.
+            if (asker != 0 && !owner_.isLocalExploration()) {
+                if (owner_.ignoreListGuidsRef().count(asker)) { owner_.sendIgnoreTrade(); break; }
+                if (tradeStatus_ != TradeStatus::None && asker != tradePeerGuid_) { owner_.sendBusyTrade(); break; }
+            }
+            tradePeerGuid_ = asker ? asker : tradePeerGuid_;
             tradeStatus_ = TradeStatus::PendingIncoming;
             // Resolve name
             auto nit = owner_.getPlayerNameCache().find(tradePeerGuid_);
@@ -3995,11 +4416,18 @@ void InventoryHandler::handleTradeStatus(network::Packet& packet) {
             owner_.addSystemChatMessage("Trade opened.");
             if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("TRADE_SHOW", {});
             break;
-        case 3:   // TRADE_CANCELED
+        case 3: { // TRADE_CANCELED
+            // a request withdrawn before the window opened (AC TradeCancel on the asker's CMSG_CANCEL_TRADE):
+            // UIParent's TRADE_REQUEST_CANCEL takes down the TRADE popup the request put up.
+            const bool requestPending = tradeStatus_ == TradeStatus::PendingIncoming;
             resetTradeState();
             owner_.addSystemChatMessage("Trade cancelled.");
-            if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("TRADE_CLOSED", {});
+            if (owner_.addonEventCallbackRef()) {
+                if (requestPending) owner_.addonEventCallbackRef()("TRADE_REQUEST_CANCEL", {});
+                owner_.addonEventCallbackRef()("TRADE_CLOSED", {});
+            }
             break;
+        }
         case 4:   // TRADE_ACCEPT - the other side pressed accept
             tradeStatus_ = TradeStatus::Accepted;
             tradePartnerAccepted_ = true;
@@ -4118,14 +4546,23 @@ void InventoryHandler::handleTradeStatusExtended(network::Packet& packet) {
     const uint32_t slotCount = packet.readUInt32();
     /*uint32_t slotCount2 =*/ packet.readUInt32();
     const uint32_t gold = packet.readUInt32();
-    /*uint32_t spell     =*/ packet.readUInt32();
+    const uint32_t spell = packet.readUInt32();
 
     // Zero is this player's own offer, which is the side myTradeSlots_ holds.
     const bool ownSide = (traderData == 0);
+    // the own view's spell is the one this player set on the partner's item; the trader view's, the partner's
+    // on this player's. A new one from the partner on a bind-on-equip item still unbound is
+    // TRADE_POTENTIAL_BIND_ENCHANT - TradeFrame.lua:41 holds the trade button behind "Having this item enchanted will
+    // bind it to you" - and its withdrawal the same event with no argument, which hides it. Bind-on-equip and unbound
+    // is the test BIND_ENCHANT uses for an enchant of the player's own.
+    uint32_t& tradeSpell = ownSide ? myTradeSpell_ : peerTradeSpell_;
+    const bool spellChanged = tradeSpell != spell;
+    tradeSpell = spell;
     auto& slots = ownSide ? myTradeSlots_ : peerTradeSlots_;
 
     uint32_t count = slotCount;
     if (count > TRADE_SLOT_COUNT) count = TRADE_SLOT_COUNT;
+    std::vector<uint8_t> changedSlots;   // 4.1911 TRADE_PLAYER_ITEM_CHANGED / TRADE_TARGET_ITEM_CHANGED
     LOG_DEBUG("SMSG_TRADE_STATUS_EXTENDED: ", ownSide ? "own" : "trader",
               " slots=", count, " gold=", gold);
 
@@ -4137,7 +4574,7 @@ void InventoryHandler::handleTradeStatusExtended(network::Packet& packet) {
         const uint32_t stackCnt  = packet.readUInt32();
         /*uint32_t wrapped     =*/ packet.readUInt32();
         /*uint64_t giftCreator =*/ packet.readUInt64();
-        /*uint32_t permEnchant =*/ packet.readUInt32();
+        const uint32_t permEnchant = packet.readUInt32();
         for (int g = 0; g < 3; ++g) packet.readUInt32();   // socket enchants
         /*uint64_t creator     =*/ packet.readUInt64();
         /*uint32_t charges     =*/ packet.readUInt32();
@@ -4148,9 +4585,11 @@ void InventoryHandler::handleTradeStatusExtended(network::Packet& packet) {
         /*uint32_t durability  =*/ packet.readUInt32();
 
         if (slotNum < TRADE_SLOT_COUNT) {
+            if (slots[slotNum].itemId != itemId || slots[slotNum].stackCount != stackCnt) changedSlots.push_back(slotNum);
             slots[slotNum].itemId = itemId;
             slots[slotNum].displayId = displayId;
             slots[slotNum].stackCount = stackCnt;
+            slots[slotNum].permEnchant = permEnchant;
         }
         if (itemId != 0) owner_.ensureItemInfo(itemId);
     }
@@ -4161,7 +4600,24 @@ void InventoryHandler::handleTradeStatusExtended(network::Packet& packet) {
     side = gold;
 
     if (owner_.addonEventCallbackRef()) {
+        if (spellChanged && !ownSide) {
+            const uint32_t mine = myTradeSlots_[TRADE_SLOT_NONTRADED].itemId;
+            const auto* info = mine ? owner_.getItemInfo(mine) : nullptr;
+            const uint64_t guid = myTradeItemGuids_[TRADE_SLOT_NONTRADED];
+            const bool binds = spell && info && info->bindType == 2 && !(guid && owner_.isItemSoulbound(guid));
+            owner_.addonEventCallbackRef()("TRADE_POTENTIAL_BIND_ENCHANT",
+                                           binds ? std::vector<std::string>{"1"} : std::vector<std::string>{});
+        }
+        // The enchantment line of slot 7 changed with the spell (GetTrade*ItemInfo's sixth/fifth answer).
+        if (spellChanged)
+            owner_.addonEventCallbackRef()(ownSide ? "TRADE_TARGET_ITEM_CHANGED" : "TRADE_PLAYER_ITEM_CHANGED",
+                                           {std::to_string(TRADE_SLOT_NONTRADED + 1)});
         owner_.addonEventCallbackRef()("TRADE_UPDATE", {});
+        // TradeFrame's per-slot redraw (TradeFrame_UpdatePlayerItem / _UpdateTargetItem), slot 1-based, for each
+        // slot whose item or count the update changed.
+        for (const uint8_t slot : changedSlots)
+            owner_.addonEventCallbackRef()(ownSide ? "TRADE_PLAYER_ITEM_CHANGED" : "TRADE_TARGET_ITEM_CHANGED",
+                                           {std::to_string(slot + 1)});
         // The trade window's own refresh redraws the item slots and nothing
         // else; the two money frames listen for this and only this. Without it
         // the gold on the table stays at whatever it read when the window
@@ -4185,10 +4641,30 @@ void InventoryHandler::handleTradeStatusExtended(network::Packet& packet) {
 // ============================================================
 
 bool InventoryHandler::supportsEquipmentSets() const {
-    return isActiveExpansion("wotlk");
+    return owner_.isLocalExploration() || isActiveExpansion("wotlk");
+}
+
+// the local realm's sets: set id the index, set guid 0x4C0E.. | index + 1, each item a guid of its item id.
+void InventoryHandler::applyLocalEquipmentSets(const std::vector<LocalEquipmentSet>& sets) {
+    equipmentSets_.clear();
+    equipmentSetInfo_.clear();
+    for (size_t i = 0; i < sets.size(); ++i) {
+        EquipmentSet es;
+        es.setGuid = 0x4C0E000000000000ULL | uint64_t(i + 1);
+        es.setId = uint32_t(i);
+        es.name = sets[i].name;
+        es.iconName = sets[i].icon;
+        es.ignoreSlotMask = sets[i].ignoreMask;
+        for (size_t slot = 0; slot < es.itemGuids.size() && slot < sets[i].items.size(); ++slot)
+            es.itemGuids[slot] = sets[i].items[slot] ? (0x4C0A000000000000ULL | sets[i].items[slot]) : 0;
+        equipmentSetInfo_.push_back({es.setGuid, es.setId, es.name, es.iconName});
+        equipmentSets_.push_back(std::move(es));
+    }
+    if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("EQUIPMENT_SETS_CHANGED", {});
 }
 
 void InventoryHandler::useEquipmentSet(uint32_t setId) {
+    if (owner_.isLocalExploration()) { owner_.localEquipmentSetCommand(2, setId); return; } // 4.864
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
     uint16_t wire = wireOpcode(Opcode::CMSG_EQUIPMENT_SET_USE);
     if (wire == 0xFFFF) { owner_.addUIError("Equipment sets not supported."); return; }
@@ -4200,10 +4676,9 @@ void InventoryHandler::useEquipmentSet(uint32_t setId) {
         owner_.addSystemChatMessage("Equipment set not found.");
         return;
     }
-    network::Packet pkt(wire);
+    std::array<request::EquipmentSetUseSlot, 19> useSlots{};
     for (int slot = 0; slot < 19; ++slot) {
         uint64_t itemGuid = es->itemGuids[slot];
-        pkt.writePackedGuid(itemGuid);
         uint8_t srcBag = 0xFF;
         uint8_t srcSlot = 0;
         if (itemGuid != 0) {
@@ -4233,14 +4708,21 @@ void InventoryHandler::useEquipmentSet(uint32_t setId) {
                 }
             }
         }
-        pkt.writeUInt8(srcBag);
-        pkt.writeUInt8(srcSlot);
+        useSlots[slot] = {itemGuid, srcBag, srcSlot};
     }
+    network::Packet pkt = request::equipmentSetUse(useSlots);
     owner_.getSocket()->send(pkt);
 }
 
 void InventoryHandler::saveEquipmentSet(const std::string& name, const std::string& iconName,
                                          uint64_t existingGuid, uint32_t setIndex) {
+    if (owner_.isLocalExploration()) { // 4.864 an existing set by its local guid, else a new one
+        uint32_t index = uint32_t(equipmentSets_.size());
+        if ((existingGuid & 0xFFFF000000000000ULL) == 0x4C0E000000000000ULL && (existingGuid & 0xFFFF)) index = uint32_t((existingGuid & 0xFFFF) - 1);
+        else for (const auto& es : equipmentSets_) if (es.name == name) index = es.setId;
+        owner_.localEquipmentSetCommand(0, index, name, iconName.empty() ? std::string("INV_Misc_QuestionMark") : iconName);
+        return;
+    }
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
     uint16_t wire = wireOpcode(Opcode::CMSG_EQUIPMENT_SET_SAVE);
     if (wire == 0xFFFF) { owner_.addUIError("Equipment sets not supported."); return; }
@@ -4252,29 +4734,27 @@ void InventoryHandler::saveEquipmentSet(const std::string& name, const std::stri
             if (es.setId >= setIndex) setIndex = es.setId + 1;
         }
     }
-    network::Packet pkt(wire);
     // Packed, like everything guid-shaped in this family.
     // HandleEquipmentSetSave opens with readPackGUID, so a fixed eight bytes
     // here left seven behind: the server read the index out of the padding,
     // the name out of what was left of it, and the nineteen item guids from
     // wherever it had got to. Saving a set has never worked.
-    pkt.writePackedGuid(existingGuid);
-    pkt.writeUInt32(setIndex);
-    pkt.writeString(name);
-    pkt.writeString(iconName);
-    for (int i = 0; i < 19; ++i) {
-        pkt.writePackedGuid(owner_.getEquipSlotGuid(i));
-    }
+    std::array<uint64_t, 19> equipped{};
+    for (int i = 0; i < 19; ++i) equipped[i] = owner_.getEquipSlotGuid(i);
+    network::Packet pkt = request::equipmentSetSave(existingGuid, setIndex, name, iconName, equipped);
     owner_.getSocket()->send(pkt);
 }
 
 void InventoryHandler::deleteEquipmentSet(uint64_t setGuid) {
+    if (owner_.isLocalExploration()) { // 4.864
+        if ((setGuid & 0xFFFF000000000000ULL) == 0x4C0E000000000000ULL && (setGuid & 0xFFFF)) owner_.localEquipmentSetCommand(1, uint32_t((setGuid & 0xFFFF) - 1));
+        return;
+    }
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
     uint16_t wire = wireOpcode(Opcode::CMSG_DELETEEQUIPMENT_SET);
     if (wire == 0xFFFF) { owner_.addUIError("Equipment sets not supported."); return; }
-    network::Packet pkt(wire);
     // HandleEquipmentSetDelete reads this packed too.
-    pkt.writePackedGuid(setGuid);
+    network::Packet pkt = request::equipmentSetDelete(setGuid);
     owner_.getSocket()->send(pkt);
     equipmentSets_.erase(
         std::remove_if(equipmentSets_.begin(), equipmentSets_.end(),
@@ -4287,45 +4767,27 @@ void InventoryHandler::deleteEquipmentSet(uint64_t setGuid) {
 }
 
 void InventoryHandler::handleEquipmentSetList(network::Packet& packet) {
-    if (!packet.hasRemaining(4)) return;
-    uint32_t count = packet.readUInt32();
-    if (count > 10) {
-        LOG_WARNING("SMSG_EQUIPMENT_SET_LIST: unexpected count ", count, ", ignoring");
-        packet.skipAll();
+    // Every guid in this message is packed - a mask byte and then only the
+    // non-zero bytes - and an ignored slot is an item guid of literal one; there
+    // is no ignore mask on the wire. 4.1888 parsed by parseEquipmentSetList
+    // (session_packets.cpp), checked against AzerothCore's
+    // Player::SendEquipmentSetList in wotlk_server_packets_ac_test.
+    std::vector<EquipmentSetRecord> records;
+    if (!parseEquipmentSetList(packet, records)) {
+        if (!records.empty() || packet.getSize() >= 4)
+            LOG_WARNING("SMSG_EQUIPMENT_SET_LIST: unexpected count, ignoring");
         return;
     }
     equipmentSets_.clear();
-    equipmentSets_.reserve(count);
-    for (uint32_t i = 0; i < count; ++i) {
-        // Every guid in this message is packed - a mask byte and then only the
-        // non-zero bytes - and all twenty were read as fixed eight-byte values.
-        // A set guid of one is two bytes on the wire, so the first read ate the
-        // set id and the front of the name, and with more than one set the loop
-        // lost its place entirely. SendEquipmentSetList writes each of these
-        // with appendPackGUID.
-        if (!packet.hasRemaining(2)) break;
+    equipmentSets_.reserve(records.size());
+    for (auto& r : records) {
         EquipmentSet es;
-        es.setGuid  = packet.readPackedGuid();
-        if (!packet.hasRemaining(4)) break;
-        es.setId    = packet.readUInt32();
-        es.name     = packet.readString();
-        es.iconName = packet.readString();
-        // No ignore mask on the wire. A uint32 was being read for one here and
-        // the server never sends it: an ignored slot is written as an item guid
-        // of literal one, which is the mask. Reading a word that is not there
-        // took the first four bytes of the slot list every time.
-        es.ignoreSlotMask = 0;
-        for (int slot = 0; slot < 19; ++slot) {
-            if (!packet.hasRemaining(1)) break;
-            const uint64_t itemGuid = packet.readPackedGuid();
-            if (itemGuid == 1) {
-                // "Ignore this slot" - the set leaves whatever is worn there.
-                es.ignoreSlotMask |= (1u << slot);
-                es.itemGuids[slot] = 0;
-            } else {
-                es.itemGuids[slot] = itemGuid;
-            }
-        }
+        es.setGuid  = r.setGuid;
+        es.setId    = r.setId;
+        es.name     = std::move(r.name);
+        es.iconName = std::move(r.iconName);
+        es.ignoreSlotMask = r.ignoreSlotMask;
+        for (int slot = 0; slot < 19; ++slot) es.itemGuids[slot] = r.itemGuids[slot];
         equipmentSets_.push_back(std::move(es));
     }
     equipmentSetInfo_.clear();
@@ -5704,8 +6166,8 @@ void InventoryHandler::emitAllOtherPlayerEquipment() {
 // ============================================================
 
 void InventoryHandler::handleTrainerBuySucceeded(network::Packet& packet) {
-    /*uint64_t guid =*/ packet.readUInt64();
-    uint32_t spellId = packet.readUInt32();
+    uint64_t trainerGuid = 0; uint32_t spellId = 0;   // 4.1894 AC TrainerBuySucceeded::Write (parseGuidU32Notice)
+    if (!parseGuidU32Notice(packet, trainerGuid, spellId)) return;
     if (owner_.getSpellHandler() && !owner_.getSpellHandler()->hasKnownSpell(spellId)) {
         owner_.getSpellHandler()->addKnownSpell(spellId);
     }
@@ -5721,11 +6183,8 @@ void InventoryHandler::handleTrainerBuySucceeded(network::Packet& packet) {
 }
 
 void InventoryHandler::handleTrainerBuyFailed(network::Packet& packet) {
-    /*uint64_t trainerGuid =*/ packet.readUInt64();
-    uint32_t spellId = packet.readUInt32();
-    uint32_t errorCode = 0;
-    if (packet.hasRemaining(4))
-        errorCode = packet.readUInt32();
+    uint64_t trainerGuid = 0; uint32_t spellId = 0, errorCode = 0;   // 4.1894 AC TrainerBuyFailed::Write
+    if (!parseTrainerBuyFailed(packet, trainerGuid, spellId, errorCode)) return;
     const std::string& spellName = owner_.getSpellName(spellId);
     std::string msg = "Cannot learn ";
     if (!spellName.empty()) msg += spellName;

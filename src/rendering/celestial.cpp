@@ -127,8 +127,8 @@ void Celestial::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet,
     (void)gameTime;
 
     // Bind pipeline and per-frame descriptor set once - reused for all draws
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_,
+    countedCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_);
+    countedCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_,
         0, 1, &perFrameSet, 0, nullptr);
 
     // Bind the shared quad buffers
@@ -177,7 +177,7 @@ void Celestial::renderSun(VkCommandBuffer cmd, VkDescriptorSet /*perFrameSet*/,
         VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
         0, sizeof(push), &push);
 
-    vkCmdDrawIndexed(cmd, 6, 1, 0, 0, 0);
+    countedCmdDrawIndexed(cmd, 6, 1, 0, 0, 0);
 }
 
 void Celestial::renderMoon(VkCommandBuffer cmd, VkDescriptorSet /*perFrameSet*/,
@@ -209,7 +209,7 @@ void Celestial::renderMoon(VkCommandBuffer cmd, VkDescriptorSet /*perFrameSet*/,
         VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
         0, sizeof(push), &push);
 
-    vkCmdDrawIndexed(cmd, 6, 1, 0, 0, 0);
+    countedCmdDrawIndexed(cmd, 6, 1, 0, 0, 0);
 }
 
 void Celestial::renderBlueChild(VkCommandBuffer cmd, VkDescriptorSet /*perFrameSet*/,
@@ -241,7 +241,7 @@ void Celestial::renderBlueChild(VkCommandBuffer cmd, VkDescriptorSet /*perFrameS
         VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
         0, sizeof(push), &push);
 
-    vkCmdDrawIndexed(cmd, 6, 1, 0, 0, 0);
+    countedCmdDrawIndexed(cmd, 6, 1, 0, 0, 0);
 }
 
 // ---------------------------------------------------------------------------

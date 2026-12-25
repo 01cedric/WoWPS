@@ -56,6 +56,11 @@ inline LocalProcChanceModifiers localProcChanceModifiersForCaster(
         for(const auto& mod:talent->passiveCastModifiers)
             localAccumulateProcChanceModifier(mod,aura,result);
     }
+    // 2.89: the active group's glyph auras are spell modifiers of the caster too.
+    forEachLocalGlyphPassive(*caster,content,[&](const LocalSpellDefinition& glyph){
+        if(glyph.spellFamily!=aura.spellFamily)return;
+        for(const auto& mod:glyph.passiveCastModifiers)localAccumulateProcChanceModifier(mod,aura,result);
+    });
     // A timed aura the caster carries is an equally real modifier source. It is
     // bounded by kLocalMaxStatAuras and must be the caster's own application in
     // the caster's own map and instance.

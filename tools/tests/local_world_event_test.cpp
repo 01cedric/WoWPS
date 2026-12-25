@@ -1,4 +1,6 @@
 #include "game/local_bots.hpp"
+#include <chrono>
+#include <random>
 #define private public
 #include "game/local_realm.hpp"
 #undef private
@@ -26,8 +28,13 @@ static std::vector<std::vector<uint8_t>> drain(socket_t socket) {
     return packets;
 }
 static Message deliver(LocalRealm::Impl& guest,const std::vector<uint8_t>& bytes) {
-    Reader r(bytes.data(),bytes.size());assert(r.u32()==WireMagic&&r.u8()==Version);const auto type=Message(r.u8());
+    Reader r(bytes.data(),bytes.size());assert(r.u32()==WireMagic&&r.u8()==WireByte);const auto type=Message(r.u8());
     assert(r.u16()==bytes.size());const auto seq=r.u32();const auto token=r.u64();guest.handleClient(type,r,guest.host,token,seq);return type;
+}
+/// 3.32: quest 2's giver as the realm lists the event guide's quests (none: ~0).
+static uint32_t eventQuestGiver(const LocalRealm& realm) {
+    for(const auto& q:realm.questsForNpc(51))if(q.id==2)return q.giverEntry;
+    return ~0u;
 }
 static LocalRealmPlayer player(LocalGameplay& game,uint64_t guid,const char* name) {
     LocalRealmPlayer p;p.guid=guid;p.name=name;game.initializePlayer(p,true);return p;
@@ -52,6 +59,38 @@ int main(int argc,char** argv) {
     darkmoonEvent.holidayId=374;darkmoonEvent.holidayStage=2;darkmoonEvent.activePhaseMask=4;
     assert(localHolidayEventActive(darkmoonEvent,{darkmoon},{2026,6,8,12,0,0},resolved)&&resolved);
     assert(!localHolidayEventActive(darkmoonEvent,{darkmoon},{2026,6,7,12,0,0},resolved)&&resolved);
+    // 2.84: Noblegarden from Easter Monday (2026: Easter April 5; 2027:
+    // March 28) for Holidays.dbc's 168 h.
+    LocalHolidayDefinition noblegarden;noblegarden.id=181;noblegarden.durationHours[0]=168;
+    LocalWorldEventSchedule noblegardenEvent;noblegardenEvent.id=4;noblegardenEvent.name="Noblegarden";noblegardenEvent.clock=LocalWorldEventClock::Holiday;
+    noblegardenEvent.holidayId=181;noblegardenEvent.holidayStage=1;noblegardenEvent.activePhaseMask=8;
+    assert(localHolidayEventActive(noblegardenEvent,{noblegarden},{2026,4,6,12,0,0},resolved)&&resolved);
+    assert(!localHolidayEventActive(noblegardenEvent,{noblegarden},{2026,4,5,12,0,0},resolved)&&resolved);
+    assert(!localHolidayEventActive(noblegardenEvent,{noblegarden},{2026,4,13,12,0,0},resolved)&&resolved);
+    assert(localHolidayEventActive(noblegardenEvent,{noblegarden},{2027,3,29,0,30,0},resolved)&&resolved);
+    assert(!localHolidayEventActive(noblegardenEvent,{noblegarden},{2027,4,5,12,0,0},resolved)&&resolved);
+    LocalHolidayDefinition lunar;lunar.id=327;lunar.durationHours[0]=504;
+    LocalWorldEventSchedule lunarEvent;lunarEvent.id=5;lunarEvent.name="Lunar";lunarEvent.clock=LocalWorldEventClock::Holiday;
+    lunarEvent.holidayId=327;lunarEvent.holidayStage=1;lunarEvent.activePhaseMask=16;
+    // 4.923 the Lunar Festival begins the day before Chinese New Year (2027-02-06): February 5 to 26.
+    assert(localHolidayEventActive(lunarEvent,{lunar},{2027,2,5,12,0,0},resolved)&&resolved);
+    assert(localHolidayEventActive(lunarEvent,{lunar},{2027,2,25,23,0,0},resolved)&&resolved);
+    assert(!localHolidayEventActive(lunarEvent,{lunar},{2027,2,26,12,0,0},resolved)&&resolved);
+    assert(!localHolidayEventActive(lunarEvent,{lunar},{2027,2,4,12,0,0},resolved)&&resolved);
+    // 2.88: the Darkmoon Faire in Mulgore (375) opens two days after its
+    // build on the first Sunday of October 2026 (Oct 2 + 48 h = Oct 4); Love
+    // is in the Air from February 7.
+    LocalHolidayDefinition mulgore;mulgore.id=375;mulgore.durationHours[0]=48;mulgore.durationHours[1]=168;
+    LocalWorldEventSchedule mulgoreEvent;mulgoreEvent.id=6;mulgoreEvent.name="Mulgore";mulgoreEvent.clock=LocalWorldEventClock::Holiday;
+    mulgoreEvent.holidayId=375;mulgoreEvent.holidayStage=2;
+    assert(localHolidayEventActive(mulgoreEvent,{mulgore},{2026,10,5,12,0,0},resolved)&&resolved);
+    assert(!localHolidayEventActive(mulgoreEvent,{mulgore},{2026,10,3,12,0,0},resolved)&&resolved);
+    LocalHolidayDefinition love;love.id=423;love.durationHours[0]=336;
+    LocalWorldEventSchedule loveEvent;loveEvent.id=7;loveEvent.name="Love";loveEvent.clock=LocalWorldEventClock::Holiday;
+    loveEvent.holidayId=423;loveEvent.holidayStage=1;
+    // 4.923 the first Monday on or after February 3 (2027-02-08), fourteen days.
+    assert(localHolidayEventActive(loveEvent,{love},{2027,2,21,12,0,0},resolved)&&!localHolidayEventActive(loveEvent,{love},{2027,2,22,12,0,0},resolved));
+    assert(!localHolidayEventActive(loveEvent,{love},{2027,2,7,12,0,0},resolved));
     std::cout<<"PASS recurring holiday calendar and Holiday.dbc stage offsets resolve deterministically\n";
 
     LocalWorldEventSchedule unit;unit.id=1;unit.name="unit";unit.activeDurationMs=100;unit.cooldownMs=100;unit.repeat=true;
@@ -74,10 +113,13 @@ int main(int argc,char** argv) {
     h.self=player(h.gameplay,1,"Host");h.saved={{{1,11},h.self}};h.resetWorldEventsFromContent();
     assert(h.worldEvents.size()==1&&h.worldEvents[0].remainingMs==50);
     assert(h.tickWorldEvents(0)&&h.self.phaseMask==5&&h.self.positionRevision==1);
+    assert(eventQuestGiver(authority)==0); // 3.32: before the event only its ender lists the quest
     assert(h.tickAuthoritySimulation(.05f)&&h.worldEvents[0].active&&h.worldEvents[0].cycle==1&&h.worldEvents[0].revision==2);
+    assert(eventQuestGiver(authority)==51); // the event's starter offers it
     assert(h.self.phaseMask==3&&h.self.positionRevision==2&&scriptedActor(h.gameplay,100));
     assert(h.gameplay.scriptDialogues().size()==1&&h.gameplay.scriptDialogues()[0].text=="The shared event has begun.");
     assert(h.tickAuthoritySimulation(.20f)&&!h.worldEvents[0].active&&h.worldEvents[0].remainingMs==100);
+    assert(eventQuestGiver(authority)==0);
     assert(h.tickAuthoritySimulation(.101f));
     assert(h.worldEvents[0].active&&h.worldEvents[0].cycle==2&&h.worldEvents[0].remainingMs==199);
     assert(h.self.phaseMask==3&&scriptedActor(h.gameplay,100));
@@ -118,7 +160,42 @@ int main(int argc,char** argv) {
     const size_t eventTail=1+h.worldEvents.size()*WorldEventWireBytes;
     constexpr size_t PendingKillWireBytes=8+4+8+4;
     const size_t pendingTail=2+h.gameplay.pendingScriptKills().size()*PendingKillWireBytes;
-    auto legacy=good;legacy.erase(legacy.end()-4-eventTail-pendingTail,legacy.end()-4);legacy[4]=41;rewriteChecksum(legacy);
+    auto legacy=good;legacy.erase(legacy.end()-4-eventTail-pendingTail,legacy.end()-4);
+    // 2.85 Save46 ends each character with its daily/weekly quest records;
+    // a Save41 character block has none.
+    {assert(h.saved.size()==1);const auto& saved=h.saved[0].player;Writer block;
+     writePlayer(block,saved);writeProgress(block,saved);writeAppearance(block,saved);
+     block.u32(uint32_t(saved.completedQuestIds.size()));for(auto id:saved.completedQuestIds)block.u32(id);
+     block.u8(saved.introSeen?1:0);writeBuyback(block,saved.buybackSerial,saved.buyback);
+     const size_t timedAt=4+1+8+2+16+block.bytes.size();assert(legacy[timedAt]==0);legacy.erase(legacy.begin()+timedAt);
+     // 4.72 Save69 then the temporary enchantment times (two empty counts).
+     assert(legacy[timedAt]==0&&legacy[timedAt+1]==0);legacy.erase(legacy.begin()+timedAt,legacy.begin()+timedAt+2);
+     // 2.89 Save47 ends the progress block with the talent groups and glyph
+     // sockets; a Save41 progress block has none.
+     Writer head,progress47,progress41;writePlayer(head,saved);writeProgress(progress47,saved);writeProgress(progress41,saved,41);
+     const size_t dualSpecAt=4+1+8+2+16+head.bytes.size()+progress41.bytes.size();
+     const size_t dualSpecBytes=progress47.bytes.size()-progress41.bytes.size();
+     legacy.erase(legacy.begin()+dualSpecAt,legacy.begin()+dualSpecAt+dualSpecBytes);
+     // 2.96 Save48: each instance record ends with its encounter mask, and
+     // the instance respawns follow the records; Save41 has neither.
+     const size_t instancesAt=timedAt-dualSpecBytes;const size_t instanceCount=legacy[instancesAt];
+     // 2.98 Save50: then its boss states (a count, one byte each); 3.00
+     // Save51: then its reset day and permanent binds (a count, eight bytes each).
+     for(size_t i=0;i<instanceCount;++i){const size_t maskAt=instancesAt+1+i*16+16;const size_t bosses=legacy[maskAt+4];
+         const size_t binds=legacy[maskAt+5+bosses+4];
+         // 3.01 Save52: then its data values (a count, eight bytes each).
+         const size_t values=legacy[maskAt+5+bosses+5+binds*8];
+         legacy.erase(legacy.begin()+maskAt,legacy.begin()+maskAt+5+bosses+5+binds*8+1+values*8);}
+     const size_t respawnsAt=instancesAt+1+instanceCount*16;
+     const size_t respawnCount=legacy[respawnsAt]|(size_t(legacy[respawnsAt+1])<<8);
+     legacy.erase(legacy.begin()+respawnsAt,legacy.begin()+respawnsAt+2+respawnCount*12);
+     // 2.97 Save49: the instance objects' states follow the respawns.
+     const size_t objectCount=legacy[respawnsAt]|(size_t(legacy[respawnsAt+1])<<8);
+     legacy.erase(legacy.begin()+respawnsAt,legacy.begin()+respawnsAt+2+objectCount*22);
+     // 3.00 Save51: the instance entry times follow the objects.
+     const size_t entryCount=legacy[respawnsAt]|(size_t(legacy[respawnsAt+1])<<8);
+     legacy.erase(legacy.begin()+respawnsAt,legacy.begin()+respawnsAt+2+entryCount*16);}
+    legacy[4]=41;rewriteChecksum(legacy);
     const auto legacyPath=std::string(temp)+"/legacy41.wprs";assert(atomicWrite(legacyPath,legacy,false));
     LocalRealm::Impl migrated;migrated.gameplay.useContent(content);assert(migrated.parseSave(legacyPath));
     assert(migrated.worldEvents.size()==1&&migrated.worldEvents[0].id==700&&migrated.worldEvents[0].revision==1&&
@@ -136,7 +213,7 @@ int main(int argc,char** argv) {
     badRemaining[tailStart+11]=0xff;badRemaining[tailStart+12]=0xff;rewriteChecksum(badRemaining);
     const auto badRemainingPath=std::string(temp)+"/bad-remaining.wprs";assert(atomicWrite(badRemainingPath,badRemaining,false));
     assert(!reloaded.parseSave(badRemainingPath)&&reloaded.worldEvents==preserved);
-    std::cout<<"PASS Save41 migration, content-free roster scan and malformed reject-before-mutation Save45 validation\n";
+    std::cout<<"PASS Save41 migration, content-free roster scan and malformed reject-before-mutation Save46 validation\n";
 
     // A pre-existing actor makes the whole start batch fail. The boundary and
     // its dialogue remain uncommitted until the actor is removed and tick(0)
@@ -175,6 +252,7 @@ int main(int argc,char** argv) {
     assert(guest.gameplay.npcs().empty());
     host.worldEventDeck(host.peers[0],1);auto packets=drain(guest.socket);assert(packets.size()==1&&deliver(guest,packets[0])==Message::WorldEvents);
     assert(guest.worldEventsReady&&guest.worldEvents.size()==1&&guest.worldEvents[0].active&&guest.worldEventSequence==1);
+    assert(eventQuestGiver(guestRealm)==51); // 3.32: a guest reads its world event deck
     auto& remote=host.saved[1].player;std::vector<LocalRealmPlayer*> remoteScope{&remote};
     for(unsigned i=0;i<5;++i)assert(host.gameplay.executeScriptActions({103},remoteScope,error));
     host.dialogueDeck(host.peers[0],2);packets=drain(guest.socket);assert(packets.size()==2);
@@ -208,7 +286,7 @@ int main(int argc,char** argv) {
     typedPage(5,kLocalChatMonsterSay);packets=drain(guest.socket);assert(packets.size()==1);deliver(guest,packets[0]);
     assert(guest.dialogueSequence==5&&guestRealm.scriptDialogues().size()==1&&guestRealm.scriptDialogues()[0].chatType==kLocalChatMonsterSay);
 
-    // LAN100's single cast deck is 841 bytes at capacity. Exercise a real UDP
+    // LAN265's single cast deck is 969 bytes at capacity (58 a cast). Exercise a real UDP
     // cast against vehicle content, then prove a local revision change hides it.
     LocalGameplay vehicleContentLoader;const auto vehiclePath=(std::filesystem::path(argv[1]).parent_path()/"vehicle_effects_world.json").string();
     assert(vehicleContentLoader.loadContent(vehiclePath,error));const auto vehicleContent=vehicleContentLoader.sharedContent();

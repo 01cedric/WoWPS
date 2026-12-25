@@ -1,6 +1,8 @@
+#include "game/loot_display.hpp"
 // lua_inventory_api.cpp - Items, containers, merchant, loot, equipment, trading, auction, and mail Lua API bindings.
 // Extracted from lua_engine.cpp as part of §5.1 (Tame LuaEngine).
 #include "game/item_text.hpp"
+#include <climits>
 #include "addons/lua_api_helpers.hpp"
 #include "addons/lua_engine.hpp"
 #include "game/inventory_slots.hpp"
@@ -8,6 +10,8 @@
 #include "game/auction_filters.hpp"
 #include "ui/framexml_takeover.hpp"
 #include "core/logger.hpp"
+#include "pipeline/asset_manager.hpp"
+#include "pipeline/dbc_layout.hpp"
 #include "core/config_paths.hpp"
 #include <array>
 #include <cmath>
@@ -839,10 +843,10 @@ static int lua_GetContainerItemPurchaseItem(lua_State* L) {
 // currency store to read, which is why this is assembled here rather than
 // tracked in the handler.
 //
-// Only currencies the player actually holds are listed. The real client lists
-// every one ever earned, from PLAYER_FIELD_KNOWN_CURRENCIES, which is not
-// parsed here - showing what is held is the subset that can be stated
-// truthfully, and the tab was completely empty before.
+// Off a local realm only currencies the player actually holds are listed: the
+// real client lists every one ever earned, from PLAYER_FIELD_KNOWN_CURRENCIES,
+// which is not parsed here. 4.1887: a local realm keeps that field, and the
+// tab lists from it (buildCurrencyList).
 namespace {
 /// The guild bank item sitting in a tab and slot, or nullptr for an empty one.
 ///
@@ -875,12 +879,13 @@ struct CurrencyRow {
     uint32_t    currencyId = 0;
     uint32_t    count = 0;
     std::string icon;
+    bool        isHeader = false;  // 4.1887 a CurrencyCategory.dbc header
 };
 
 uint32_t countItemInBags(game::GameHandler* gh, uint32_t itemId) {
     if (gh->isLocalExploration()) {
         uint32_t count=0;
-        for (int i=0;i<24;++i) if (const auto* s=gh->localBagSlot(i); s && s->item.itemId==itemId) count+=s->item.stackCount;
+        for (int i=0;i<192;++i) if (const auto* s=gh->localBagSlot(i); s && s->item.itemId==itemId) count+=s->item.stackCount; // 4.1004 the bags' cells too (4.1007 the keyring)
         return count;
     }
     return gh->getInventory().countItem(itemId);
@@ -889,26 +894,37 @@ uint32_t countItemInBags(game::GameHandler* gh, uint32_t itemId) {
 // Rebuilt per call rather than cached: the tab is opened rarely and the counts
 // change with every loot, so a cache here would be one more thing to
 // invalidate.
-std::vector<CurrencyRow> buildCurrencyList(lua_State* L) {
-    std::vector<CurrencyRow> rows;
+// the held currencies, refreshed into the tab's TokenList (game/token_list.hpp): the items
+// in the bags plus honor and arena points, which are player fields rather than items.
+game::TokenList* refreshTokenList(lua_State* L) {
     auto* gh = getGameHandler(L);
-    if (!gh) return rows;
+    if (!gh) return nullptr;
+    std::vector<game::TokenList::Source> sources;
+    // the local realm keeps PLAYER_FIELD_KNOWN_CURRENCIES (AC): a currency ever held stays listed at 0.
+    const bool local = gh->isLocalExploration();
+    const uint64_t known = local ? gh->localKnownCurrencies() : 0;
     for (const auto& c : gh->getCurrencyTypes()) {
-        const uint32_t count = countItemInBags(gh, c.itemId);
-        if (count == 0) continue;
-        CurrencyRow r;
-        r.currencyId = c.id;
-        r.itemId     = c.itemId;
-        r.count      = count;
-        if (const auto* info = gh->getItemInfo(c.itemId)) r.name = info->name;
-        if (r.name.empty()) r.name = "Item #" + std::to_string(c.itemId);
-        rows.push_back(std::move(r));
+        game::TokenList::Source src;
+        src.currencyId = c.id;
+        src.itemId = c.itemId;
+        src.categoryId = c.categoryId;
+        const bool points = c.itemId == game::TokenList::kHonorPointsItem || c.itemId == game::TokenList::kArenaPointsItem;
+        src.count = local && points ? gh->localCurrencyPoints(c.itemId)
+                  : c.itemId == game::TokenList::kHonorPointsItem ? gh->getHonorPoints()
+                  : c.itemId == game::TokenList::kArenaPointsItem ? gh->getArenaPoints()
+                  : countItemInBags(gh, c.itemId);
+        const bool isKnown = local && c.bitIndex >= 1 && c.bitIndex <= 64 && (known & (uint64_t(1) << (c.bitIndex - 1)));
+        if (src.count == 0 && !isKnown) continue;
+        const auto* info = gh->getItemInfo(c.itemId);
+        if (info) src.name = info->name;
+        if (src.name.empty()) src.name = "Item #" + std::to_string(c.itemId);
+        src.icon = (info && info->displayInfoId) ? gh->getItemIconPath(info->displayInfoId) : std::string();
+        if (src.icon.empty()) src.icon = "Interface\\Icons\\INV_Misc_QuestionMark";
+        sources.push_back(std::move(src));
     }
-    std::sort(rows.begin(), rows.end(), [](const CurrencyRow& a, const CurrencyRow& b) {
-        if (a.name != b.name) return a.name < b.name;
-        return a.currencyId < b.currencyId;   // a total order, not just a tie-break
-    });
-    return rows;
+    auto& list = gh->tokenList();
+    list.setSources(std::move(sources));
+    return &list;
 }
 
 }  // namespace
@@ -958,9 +974,9 @@ constexpr uint8_t kGuildBankMoneyTab = 6;
 }  // namespace
 
 uint32_t currencyListItemId(lua_State* L, int index) {
-    const auto rows = buildCurrencyList(L);
-    if (index < 1 || index > static_cast<int>(rows.size())) return 0;
-    return rows[static_cast<size_t>(index) - 1].itemId;
+    auto* list = refreshTokenList(L);
+    const auto* r = list ? list->row(index) : nullptr;
+    return r && !r->header ? r->itemId : 0;
 }
 
 static int lua_GetItemCount(lua_State* L) {
@@ -1271,13 +1287,18 @@ static int lua_CloseMail(lua_State* L) {
 /// being fixed - a dialog whose Accept silently does nothing - for anyone whose
 /// money had not finished syncing.
 static int lua_SetSendMailMoney(lua_State* L) {
+    const auto before = s_sendMailMoney;
     s_sendMailMoney = copperArg(L, 1);
+    // the SEND_MAIL money frame (MoneyFrame.lua) redraws on SEND_MAIL_MONEY_CHANGED / _COD_CHANGED.
+    if (s_sendMailMoney != before) if (auto* gh = getGameHandler(L)) gh->fireAddonEvent("SEND_MAIL_MONEY_CHANGED", {});
     lua_pushboolean(L, 1);
     return 1;
 }
 
 static int lua_SetSendMailCOD(lua_State* L) {
+    const auto before = s_sendMailCOD;
     s_sendMailCOD = copperArg(L, 1);
+    if (s_sendMailCOD != before) if (auto* gh = getGameHandler(L)) gh->fireAddonEvent("SEND_MAIL_COD_CHANGED", {});
     return 0;
 }
 
@@ -1508,6 +1529,9 @@ static int lua_UseEquipmentSet(lua_State* L) {
     auto* gh = getGameHandler(L);
     const auto* set = equipmentSetByName(gh, luaL_optstring(L, 1, ""));
     if (!gh || !set) { lua_pushboolean(L, 0); return 1; }
+    // GERATEN: 3.3.5a raises EQUIPMENT_SWAP_PENDING (set name) as the swap is queued, before the
+    // FINISHED below; GearManagerDialog uses it to grey the set buttons while items move.
+    gh->fireAddonEvent("EQUIPMENT_SWAP_PENDING", {set->name});
     gh->useEquipmentSet(set->setId);
     // The manager waits on this before refreshing and clearing the slots it was
     // told to ignore.
@@ -1888,6 +1912,14 @@ static int lua_UseContainerItem(lua_State* L) {
         return 0;
     }
 
+    // ammunition (item class 6, Projectile) is made the ammo by a right-click: CMSG_SET_AMMO with its item id,
+    // which AzerothCore's HandleSetAmmoOpcode checks (CanUseAmmo) and keeps in PLAYER_AMMO_ID. External realm; the local
+    // realm keeps its own path below.
+    if (info && info->valid && info->itemClass == 6 && !gh->isLocalExploration()) {
+        gh->sendSetAmmo(itemSlot->item.itemId);
+        return 0;
+    }
+
     // Something with an equip slot is equipped by a right-click, not used.
     // That is a different message - CMSG_AUTOEQUIP_ITEM rather than
     // CMSG_USE_ITEM - and this only ever sent the second, so right-clicking
@@ -1926,12 +1958,21 @@ static int lua_UseContainerItem(lua_State* L) {
         const int idx = slot - 1;
         if (readable)         gh->readItemBySlot(idx);
         else if (equippable)  gh->autoEquipItemBySlot(idx);
-        else if (openable)    gh->openItemBySlot(idx);
+        else if (openable) {
+            // GERATEN: 3.3.5a raises BAG_OPEN (container id) as an openable container's contents are opened
+            // (ContainerFrame_OnEvent shows the frame with that id); the id is the container holding the item.
+            gh->fireAddonEvent("BAG_OPEN", {std::to_string(bag)});
+            gh->openItemBySlot(idx);
+        }
         else                  gh->useItemBySlot(idx, false, usedOnUnit(L, 3));
     } else {
         if (readable)         gh->readItemInBag(bag - 1, slot - 1);
         else if (equippable)  gh->autoEquipItemInBag(bag - 1, slot - 1);
-        else if (openable)    gh->openItemInBag(bag - 1, slot - 1);
+        else if (openable) {
+            // GERATEN: see BAG_OPEN above.
+            gh->fireAddonEvent("BAG_OPEN", {std::to_string(bag)});
+            gh->openItemInBag(bag - 1, slot - 1);
+        }
         else                  gh->useItemInBag(bag - 1, slot - 1, false,
                                              usedOnUnit(L, 3));
     }
@@ -2243,18 +2284,8 @@ static int lua_GetLatestThreeSenders(lua_State* L) {
     return 3;
 }
 
-/// PickupEquipmentSetByName(name) - drag a gear set onto the cursor.
-///
-/// Defined and does nothing, deliberately. The cursor here holds items and
-/// spells; there is no state for it to hold a set, and inventing one to be
-/// dropped on an action bar is a feature rather than a binding.
-///
-/// Defined all the same because it is reachable: it hangs off OnDragStart of a
-/// set button, guarded only by the set having a name, and equipment sets do
-/// exist here - GetNumEquipmentSets answers from a real list. Undefined, the
-/// first drag of a saved set would raise. The set still equips from its
-/// button, which is the operation; only the drag is lost.
-static int lua_PickupEquipmentSetByName(lua_State* L) { (void)L; return 0; }
+// PickupEquipmentSetByName lives with the cursor in lua_action_api.cpp now: a set can be held and dropped on
+// an action bar.
 
 // What this client does not keep per bag slot: durability and gem sockets.
 //
@@ -2908,6 +2939,18 @@ static int lua_PutItemInBag(lua_State* L) {
         lua_pushboolean(L, 1);
         return 1;
     }
+    // the 3.3.5a client leaves the slot to the server: CMSG_AUTOSTORE_BAG_ITEM (source bag/slot + the target
+    // bag); AzerothCore's HandleAutoStoreBagItemOpcode merges into stacks first and refuses a full bag with its own
+    // inventory error. The local realm keeps the free-slot move below.
+    if (!gh->isLocalExploration()) {
+        const int container = isWorn ? game::slots::wornBagContainer(bagIndex)
+                                     : game::slots::bankBagContainer(bagIndex);
+        gh->sendAutoStoreBagItem(srcBag, srcSlot, static_cast<uint8_t>(container));
+        cursorItemSlot() = {};
+        wowee::ui::frameXmlSetCursorItem(std::string());
+        lua_pushboolean(L, 1);
+        return 1;
+    }
     for (int i = 0; i < size; ++i) {
         const auto& target = isWorn ? inv.getBagSlot(bagIndex, i)
                                     : inv.getBankBagSlot(bagIndex, i);
@@ -2985,10 +3028,7 @@ static bool lootHasCoin(game::GameHandler* gh) {
 /// the end.
 static const game::LootItem* lootItemAtSlot(game::GameHandler* gh, int slot) {
     if (!gh || !gh->isLootWindowOpen() || slot < 1) return nullptr;
-    const auto& loot = gh->getCurrentLoot();
-    const int itemIndex = lootHasCoin(gh) ? slot - 1 : slot;   // 1-based already
-    if (itemIndex < 1 || itemIndex > static_cast<int>(loot.items.size())) return nullptr;
-    return &loot.items[itemIndex - 1];
+    return game::lootDisplayItem(gh->getLootLayout(),gh->getCurrentLoot(),slot);
 }
 
 // LootSlotIsCoin(slot) → whether this slot is the money
@@ -3020,7 +3060,8 @@ static int lua_GetNumLootItems(lua_State* L) {
     auto* gh = getGameHandler(L);
     if (!gh || !gh->isLootWindowOpen()) { return luaReturnZero(L); }
     // Coin counts as a slot, which is what the loot frame iterates over.
-    lua_pushnumber(L, gh->getCurrentLoot().items.size() + (lootHasCoin(gh) ? 1 : 0));
+    const auto& layout = gh->getLootLayout();
+    lua_pushnumber(L, layout.items.size() + (layout.gold ? 1 : 0));
     return 1;
 }
 
@@ -3251,6 +3292,15 @@ static int lua_RollOnLoot(lua_State* L) {
             return 0;
         }
     }
+    // a disenchant roll asks too, in its own words: UIParent's CONFIRM_DISENCHANT_ROLL shows the same popup
+    // with LOOT_NO_DROP_DISENCHANT, whose OK is ConfirmLootRoll(id, 3).
+    if (type == 3) {
+        const auto* info = gh->getItemInfo(roll->itemId);
+        if (info && info->valid && info->bindType == 1) {
+            gh->fireAddonEvent("CONFIRM_DISENCHANT_ROLL", {std::to_string(rollId), std::to_string(type)});
+            return 0;
+        }
+    }
 
     gh->sendLootRoll(roll->objectGuid, roll->slot, static_cast<uint8_t>(type));
     return 0;
@@ -3381,9 +3431,92 @@ static int lua_GetItemLink(lua_State* L) {
 
 // GetSpellLink(spellIdOrName) → "|cFFxxxxxx|Hspell:ID|h[Name]|h|r"
 
+// _WoweeItemSetInfo(itemId) -> {name, equipped, total, pieces = {{name, equipped}...},
+//                                bonuses = {{threshold, text, active}...}} or nil.
+//
+// the set block of the 3.3.5a item tooltip: the set's name with how many of its pieces are worn, each piece's
+// name (worn ones bright), then each bonus - "Set: ..." once its threshold is reached, "(n) Set: ..." before. From
+// ItemSet.dbc (AC DBCfmt ItemSetEntryfmt: items 18..27, spells 35..42, thresholds 43..50); a piece the item cache does
+// not know yet is named through GameHandler::itemSetPieceName (CMSG_ITEM_NAME_QUERY on the external realm).
+static int lua_WoweeItemSetInfo(lua_State* L) {
+    auto* gh = getGameHandler(L);
+    const uint32_t itemId = static_cast<uint32_t>(luaL_optnumber(L, 1, 0));
+    const auto* info = gh && itemId ? gh->getItemInfo(itemId) : nullptr;
+    if (!info || info->itemSetId == 0) return luaReturnNil(L);
+    struct SetRow { std::string name; std::array<uint32_t, 10> items{}; std::array<uint32_t, 8> spells{}, thresholds{}; };
+    static std::unordered_map<uint32_t, SetRow> rows;
+    static bool loaded = false;
+    if (!loaded) {
+        auto* am = gh->services().assetManager;
+        if (!am || !am->isInitialized()) return luaReturnNil(L);
+        loaded = true;
+        auto dbc = am->loadDBC("ItemSet.dbc");
+        const auto* layout = pipeline::getActiveDBCLayout() ? pipeline::getActiveDBCLayout()->getLayout("ItemSet") : nullptr;
+        if (dbc && dbc->isLoaded() && layout) {
+            for (uint32_t r = 0; r < dbc->getRecordCount(); ++r) {
+                SetRow row;
+                row.name = dbc->getString(r, (*layout)["Name"]);
+                for (int i = 0; i < 10; ++i) row.items[size_t(i)] = dbc->getUInt32(r, (*layout)["Item" + std::to_string(i)]);
+                for (int i = 0; i < 8; ++i) {
+                    row.spells[size_t(i)] = dbc->getUInt32(r, (*layout)["Spell" + std::to_string(i)]);
+                    row.thresholds[size_t(i)] = dbc->getUInt32(r, (*layout)["Threshold" + std::to_string(i)]);
+                }
+                rows[dbc->getUInt32(r, (*layout)["ID"])] = std::move(row);
+            }
+        }
+    }
+    const auto it = rows.find(info->itemSetId);
+    if (it == rows.end()) return luaReturnNil(L);
+    const SetRow& set = it->second;
+    const auto& inv = gh->getInventory();
+    auto worn = [&](uint32_t id) {
+        for (int s = 0; s < game::Inventory::NUM_EQUIP_SLOTS; ++s) {
+            const auto& slot = inv.getEquipSlot(static_cast<game::EquipSlot>(s));
+            if (!slot.empty() && slot.item.itemId == id) return true;
+        }
+        return false;
+    };
+    lua_newtable(L);
+    lua_pushstring(L, set.name.c_str()); lua_setfield(L, -2, "name");
+    int equipped = 0, total = 0;
+    lua_newtable(L);
+    for (uint32_t id : set.items) {
+        if (id == 0) continue;
+        const bool on = worn(id);
+        equipped += on ? 1 : 0;
+        ++total;
+        lua_newtable(L);
+        lua_pushstring(L, gh->itemSetPieceName(id).c_str()); lua_setfield(L, -2, "name");
+        lua_pushboolean(L, on ? 1 : 0); lua_setfield(L, -2, "equipped");
+        lua_rawseti(L, -2, total);
+    }
+    lua_setfield(L, -2, "pieces");
+    lua_pushnumber(L, equipped); lua_setfield(L, -2, "equipped");
+    lua_pushnumber(L, total); lua_setfield(L, -2, "total");
+    // In threshold order, as the client lists them.
+    std::array<int, 8> order{0, 1, 2, 3, 4, 5, 6, 7};
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return set.thresholds[size_t(a)] < set.thresholds[size_t(b)]; });
+    lua_newtable(L);
+    int n = 0;
+    for (int i : order) {
+        const uint32_t spell = set.spells[size_t(i)], threshold = set.thresholds[size_t(i)];
+        if (spell == 0 || threshold == 0) continue;
+        std::string text = gh->formatSpellDescription(spell, gh->getSpellDescription(spell));
+        if (text.empty()) text = gh->getSpellName(spell);
+        lua_newtable(L);
+        lua_pushnumber(L, threshold); lua_setfield(L, -2, "threshold");
+        lua_pushstring(L, text.c_str()); lua_setfield(L, -2, "text");
+        lua_pushboolean(L, equipped >= int(threshold) ? 1 : 0); lua_setfield(L, -2, "active");
+        lua_rawseti(L, -2, ++n);
+    }
+    lua_setfield(L, -2, "bonuses");
+    return 1;
+}
+
 void registerInventoryLuaAPI(lua_State* L) {
     static const struct { const char* name; lua_CFunction func; } api[] = {
                 {"GetMoney",      lua_GetMoney},
+                {"_WoweeItemSetInfo", lua_WoweeItemSetInfo},  // 4.1968 the tooltip's set block
                 // The money cursor. A drag of money is routed entirely by the
                 // interface - the frame it lands on reads the amount, puts it
                 // where it belongs, and clears the cursor - so the client's
@@ -3555,49 +3688,57 @@ void registerInventoryLuaAPI(lua_State* L) {
                 {"PickupSendMailCOD",       lua_MoneyCursorNoop},
                 {"PickupGuildBankMoney",    lua_MoneyCursorNoop},
                 {"AddTradeMoney",           lua_AddTradeMoney},
+                // Blizzard_TokenUI over game::TokenList: headers by
+                // CurrencyCategory, collapse, "Unused" and three backpack watches.
                 {"GetCurrencyListSize", [](lua_State* L) -> int {
-            lua_pushnumber(L, static_cast<lua_Number>(buildCurrencyList(L).size()));
+            auto* list = refreshTokenList(L);
+            lua_pushnumber(L, list ? static_cast<lua_Number>(list->size()) : 0);
             return 1;
         }},
-                // GetCurrencyListInfo(index) → name, isHeader, isExpanded,
+                // GetCurrencyListInfo(index) -> name, isHeader, isExpanded,
                 //   isUnused, isWatched, count, extraCurrencyType, icon, itemID
                 {"GetCurrencyListInfo", [](lua_State* L) -> int {
-            auto* gh = getGameHandler(L);
-            const int idx = static_cast<int>(luaL_optnumber(L, 1, 0));
-            const auto rows = buildCurrencyList(L);
-            if (idx < 1 || idx > static_cast<int>(rows.size())) return luaReturnNil(L);
-            const auto& r = rows[static_cast<size_t>(idx) - 1];
-            lua_pushstring(L, r.name.c_str());   // 1: name
-            lua_pushboolean(L, 0);               // 2: isHeader - the list is flat
-            lua_pushboolean(L, 0);               // 3: isExpanded
-            lua_pushboolean(L, 0);               // 4: isUnused
-            lua_pushboolean(L, 0);               // 5: isWatched
-            lua_pushnumber(L, r.count);          // 6: count
-            lua_pushnumber(L, 0);                // 7: extraCurrencyType
-            // A nil texture is an empty slot to the interface, and
-            // TokenFrame_Update draws the row's icon from this - so every
-            // currency was listed with a blank square beside its name. The
-            // icon is the item's, which is where a currency's art lives.
-            const auto* info = gh ? gh->getItemInfo(r.itemId) : nullptr;
-            const std::string icon = (info && info->displayInfoId)
-                ? gh->getItemIconPath(info->displayInfoId) : std::string();
-            if (icon.empty()) lua_pushstring(L, "Interface\\Icons\\INV_Misc_QuestionMark");
-            else              lua_pushstring(L, icon.c_str());   // 8: icon
-            lua_pushnumber(L, r.itemId);         // 9: itemID
+            auto* list = refreshTokenList(L);
+            const auto* r = list ? list->row(static_cast<int>(luaL_optnumber(L, 1, 0))) : nullptr;
+            if (!r) return luaReturnNil(L);
+            lua_pushstring(L, r->name.c_str());
+            lua_pushboolean(L, r->header);
+            lua_pushboolean(L, r->expanded);
+            lua_pushboolean(L, r->unused);
+            lua_pushboolean(L, r->watched);
+            lua_pushnumber(L, r->count);
+            lua_pushnumber(L, r->extraCurrencyType);
+            if (r->header) lua_pushnil(L); else lua_pushstring(L, r->icon.c_str());
+            lua_pushnumber(L, r->itemId);
             return 9;
         }},
-                // GetBackpackCurrencyInfo(index) → name, count, icon, currencyTypesID
-                //
-                // Nothing is pinned to the backpack: that is a saved choice the
-                // client does not keep, and answering with the whole list would
-                // put every currency under the bags.
-                {"GetBackpackCurrencyInfo", [](lua_State* L) -> int { return luaReturnNil(L); }},
-                // The three that change how the list is displayed. Each is a
-                // saved preference with nowhere to be saved, so they are
-                // accepted and forgotten rather than left to raise.
-                {"ExpandCurrencyList",  [](lua_State* L) -> int { (void)L; return 0; }},
-                {"SetCurrencyBackpack", [](lua_State* L) -> int { (void)L; return 0; }},
-                {"SetCurrencyUnused",   [](lua_State* L) -> int { (void)L; return 0; }},
+                // GetBackpackCurrencyInfo(index) -> name, count, extraCurrencyType, icon, itemID
+                {"GetBackpackCurrencyInfo", [](lua_State* L) -> int {
+            auto* list = refreshTokenList(L);
+            const auto* r = list ? list->backpack(static_cast<int>(luaL_optnumber(L, 1, 0))) : nullptr;
+            if (!r) return luaReturnNil(L);
+            lua_pushstring(L, r->name.c_str());
+            lua_pushnumber(L, r->count);
+            lua_pushnumber(L, r->extraCurrencyType);
+            lua_pushstring(L, r->icon.c_str());
+            lua_pushnumber(L, r->itemId);
+            return 5;
+        }},
+                {"ExpandCurrencyList",  [](lua_State* L) -> int {
+            if (auto* list = refreshTokenList(L))
+                list->expand(static_cast<int>(luaL_checknumber(L, 1)), luaL_optnumber(L, 2, 1) != 0);
+            return 0;
+        }},
+                {"SetCurrencyBackpack", [](lua_State* L) -> int {
+            if (auto* list = refreshTokenList(L))
+                list->setBackpack(static_cast<int>(luaL_checknumber(L, 1)), luaL_optnumber(L, 2, 1) != 0);
+            return 0;
+        }},
+                {"SetCurrencyUnused",   [](lua_State* L) -> int {
+            if (auto* list = refreshTokenList(L))
+                list->setUnused(static_cast<int>(luaL_checknumber(L, 1)), luaL_optnumber(L, 2, 1) != 0);
+            return 0;
+        }},
                 {"GetItemCount",      lua_GetItemCount},
                 {"GetItemFamily",     lua_GetItemFamily},
                 {"UseContainerItem",  lua_UseContainerItem},
@@ -3639,7 +3780,6 @@ void registerInventoryLuaAPI(lua_State* L) {
                 {"GetContainerItemID",    lua_GetContainerItemID},
                 {"GetContainerFreeSlots", lua_GetContainerFreeSlots},
                 {"GetLatestThreeSenders", lua_GetLatestThreeSenders},
-                {"PickupEquipmentSetByName", lua_PickupEquipmentSetByName},
                 {"GetContainerItemDurability", lua_GetContainerItemDurability},
                 {"GetContainerItemGems",  lua_ItemGemsNone},
                 {"GetInventoryItemGems",  lua_ItemGemsNone},
@@ -3707,6 +3847,15 @@ void registerInventoryLuaAPI(lua_State* L) {
             return 0;
         }},
                 {"ReplaceEnchant", [](lua_State* L) -> int {
+            if (auto* gh = getGameHandler(L)) gh->replaceEnchant();
+            return 0;
+        }},
+                // the OK of END_REFUND / END_BOUND_TRADEABLE: apply the enchant that was held back for it.
+                {"EndRefund", [](lua_State* L) -> int {
+            if (auto* gh = getGameHandler(L)) gh->replaceEnchant();
+            return 0;
+        }},
+                {"EndBoundTradeable", [](lua_State* L) -> int {
             if (auto* gh = getGameHandler(L)) gh->replaceEnchant();
             return 0;
         }},
@@ -3874,13 +4023,17 @@ void registerInventoryLuaAPI(lua_State* L) {
             // -1 is the server saying "no limit", and the panel reads that as
             // a number to compare against - a large one keeps the comparison
             // true without pretending to a figure.
-            const int32_t w = gh ? gh->getGuildBankData().withdrawAmount : 0;
+            // the gold figure is MSG_GUILD_BANK_MONEY_WITHDRAWN's (Guild::SendMoneyInfo); the bank list's
+            // withdrawal count is item slots, so it is only the fallback until the server has answered.
+            const int32_t money = gh ? gh->getGuildBankRemainingMoney() : INT32_MIN;
+            const int32_t w = money != INT32_MIN ? money : (gh ? gh->getGuildBankData().withdrawAmount : 0);
             lua_pushnumber(L, w < 0 ? 100000000.0 : static_cast<double>(w));
             return 1;
         }},
                 {"CanWithdrawGuildBankMoney", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
-            const int32_t w = gh ? gh->getGuildBankData().withdrawAmount : 0;
+            const int32_t money = gh ? gh->getGuildBankRemainingMoney() : INT32_MIN;
+            const int32_t w = money != INT32_MIN ? money : (gh ? gh->getGuildBankData().withdrawAmount : 0);
             lua_pushboolean(L, (w != 0) ? 1 : 0);
             return 1;
         }},
@@ -3969,7 +4122,8 @@ void registerInventoryLuaAPI(lua_State* L) {
             lua_pushstring(L, icon.empty()
                 ? "Interface\\Icons\\INV_Misc_QuestionMark" : icon.c_str());
             lua_pushnumber(L, it.stackCount);
-            lua_pushboolean(L, 0);   // locked
+            // locked while this slot's item is on the cursor
+            lua_pushboolean(L, guildBankLockedSlot() == std::pair<int, int>{tab, slot} ? 1 : 0);
             return 3;
         }},
                 // GetGuildBankItemLink(tab, slot) → hyperlink
@@ -4161,7 +4315,12 @@ void registerInventoryLuaAPI(lua_State* L) {
                 {"GetGuildTabardFileNames", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
             if (!gh) return 0;
-            const auto& g = gh->getGuildQueryData();
+            auto g = gh->getGuildQueryData();
+            // the local realm's guild emblem (Guild::m_emblemInfo).
+            if (std::array<uint8_t,5> emblem{}; gh->localGuildEmblem(emblem)) {
+                g.guildId = 1; g.emblemStyle = emblem[0]; g.emblemColor = emblem[1]; g.borderStyle = emblem[2];
+                g.borderColor = emblem[3]; g.backgroundColor = emblem[4];
+            }
             if (g.guildId == 0) return 0;
             const uint32_t kBorderColors = (g.borderStyle <= 5) ? 16u : 3u;
             if (g.backgroundColor > 50 || g.emblemStyle > 169 ||
@@ -4389,7 +4548,11 @@ void registerInventoryLuaAPI(lua_State* L) {
                 fireAuctionSellUpdate(gh);
                 return 0;
             }
-            gh->auctionSellItemByGuid(guid, stack, bid, buy, dur);
+            // several stacks: posted one after another as the server answers each (auction_multisell.hpp).
+            const double stacks = luaL_optnumber(L, 5, 1);
+            if (std::isfinite(stacks) && stacks > 1 && stacks <= 24 && std::floor(stacks) == stacks)
+                gh->auctionMultisell(guid, item->item.itemId, stack, static_cast<uint32_t>(stacks), bid, buy, dur);
+            else gh->auctionSellItemByGuid(guid, stack, bid, buy, dur);
             auctionSellSlot() = AuctionSellSlot{};
             fireAuctionSellUpdate(gh);
             return 0;
@@ -4428,6 +4591,7 @@ void registerInventoryLuaAPI(lua_State* L) {
             return 0;
         }},
                 {"CancelSell", [](lua_State* L) -> int {
+            if (auto* gh = getGameHandler(L)) gh->cancelAuctionMultisell();   // 4.1930 the multisell's remaining posts
             auctionSellSlot() = AuctionSellSlot{};
             fireAuctionSellUpdate(getGameHandler(L));
             return 0;

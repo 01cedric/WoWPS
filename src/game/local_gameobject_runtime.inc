@@ -8,6 +8,11 @@ const LocalGameObjectState* LocalGameplay::gameObjectState(uint32_t id) const {
     const auto it=std::lower_bound(rows.begin(),rows.end(),id,[](const auto& row,uint32_t key){return row.id<key;});
     return it!=rows.end() && it->id==id?&*it:nullptr;
 }
+std::vector<LocalGameObjectAnimation> LocalGameplay::takeGameObjectAnimations() {
+    std::vector<LocalGameObjectAnimation> out;
+    out.swap(impl_->pendingGameObjectAnimations);
+    return out;
+}
 bool LocalGameplay::validateGameObjectStates(const std::vector<LocalGameObjectState>& rows) const {
     if(rows.size()>kLocalMaxGameObjects)return false;
     const auto& c=*impl_->content;
@@ -44,12 +49,34 @@ bool LocalGameplay::restoreGameObjectStates(const std::vector<LocalGameObjectSta
 const LocalGameObject* LocalGameplay::nearbyGameObject(const LocalRealmPlayer& player) const {
     const LocalGameObject* best=nullptr;float nearest=std::numeric_limits<float>::infinity();
     for(const auto& object:content().gameObjects) {
-        if(!localGameObjectUsable(object,player,content()))continue;
+        if(object.instanceObject||!localGameObjectUsable(object,player,content()))continue;
         if(localGameObjectStateful(object.kind)) {
             const auto* state=gameObjectState(object.id);if(!state || state->status==kLocalGameObjectDepleted || state->status==kLocalGameObjectDormant)continue;
         }
         const float distance=distance2(object.x,object.y,object.z,player.x,player.y,player.z);
         if(distance<nearest){best=&object;nearest=distance;}
     }
+    // 2.97: the doors and buttons of the character's instance it may use.
+    if(player.instanceId)for(const auto* object:content().instanceObjectsNear(player.mapId,player.x,player.y,20.f)) {
+        if((object->kind!=LocalGameObjectKind::Door&&object->kind!=LocalGameObjectKind::Button&&
+            object->kind!=LocalGameObjectKind::QuestGiver)||!object->playerUsable||
+           !localGameObjectUsable(*object,player,content(),impl_->objectPhaseMask(player.instanceId,*object)))continue;
+        const auto state=impl_->instanceObjectState(player.instanceId,*object);
+        if(state.activated||(state.flags&(kLocalGoFlagLocked|kLocalGoFlagInteractCond|kLocalGoFlagNotSelectable)))continue;
+        const float distance=distance2(object->x,object->y,object->z,player.x,player.y,player.z);
+        if(distance<nearest){best=object;nearest=distance;}
+    }
+    // 2.71: the catalog quest chests this character has not emptied.
+    if(!player.instanceId)for(const auto* object:content().questObjectsNear(player.mapId,player.x,player.y,20.f)) {
+        if(!localGameObjectUsable(*object,player,content()) || questObjectDepleted(player.guid,object->id) || !questObjectPresent(*object))continue;
+        const float distance=distance2(object->x,object->y,object->z,player.x,player.y,player.z);
+        if(distance<nearest){best=object;nearest=distance;}
+    }
     return best;
+}
+bool LocalGameplay::worldEventActive(uint32_t eventId) const {
+    return std::binary_search(impl_->activeWorldEvents.begin(),impl_->activeWorldEvents.end(),eventId);
+}
+bool LocalGameplay::questObjectDepleted(uint64_t playerGuid,uint32_t id) const {
+    return impl_->questObjectDepletion.count({playerGuid,id})!=0;
 }

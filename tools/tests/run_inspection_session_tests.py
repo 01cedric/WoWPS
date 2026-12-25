@@ -50,6 +50,8 @@ static void toLowerInPlace(std::string& text) {
     for (char& c : text) c = std::tolower(static_cast<unsigned char>(c));
 }
 static void saveStoredCVars();
+// 4.72 the production flag loadStoredCVars sets (declared beside it in lua_system_api.cpp).
+static bool g_storedCVarsLoaded = false;
 ''' + functions + '\nstruct Panel {\n' + member + r'''
 };
 static void readSettingsDebug(Panel& settingsPanel_, const std::string& val) {
@@ -67,8 +69,9 @@ int main(int argc, char** argv) {
     assert(argc == 2); testPath = argv[1];
     int cases = 0;
     for (const char* legacy : {"0", "1", "2", "3", "4", "-99", "999", "bad", ""}) {
-        // Simulate first launch of the new build with legacy files in place.
-        cvarStore().clear();
+        // Simulate first launch of the new build with legacy files in place
+        // (a new process: the store and the loaded flag start empty).
+        cvarStore().clear(); g_storedCVarsLoaded = false;
         { std::ofstream out(testPath);
           out << "ExtVolumetricDebug=" << legacy << "\nextvolumetricquality=2\n"
               << "wowps_interface_layout_version=99\n"; }
@@ -99,7 +102,7 @@ int main(int argc, char** argv) {
             ++cases;
         }
         // Restart drops only diagnostic state, retaining normal quality settings.
-        cvarStore().clear();
+        cvarStore().clear(); g_storedCVarsLoaded = false;
         loadStoredCVars();
         assert(storedCVarValue("extVolumetricDebug", "4") == "0");
         assert(storedCVarValue("extVolumetricQuality", "1") == "2");

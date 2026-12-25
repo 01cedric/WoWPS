@@ -1,6 +1,7 @@
 #include "local_group_rewards_fixture.hpp"
 #include "game/local_spell_import.hpp"
 #include "game/local_spell_critical.hpp"
+#include "game/local_item_spell_shapes.hpp"
 #include "game/local_melee.hpp"
 #include "game/local_services.hpp"
 #include "game/local_proc_talents.hpp"
@@ -215,6 +216,209 @@ int main(int argc,char** argv) {
     unsigned ordinary=0;for(unsigned i=0;i<128;++i)for(const auto& e:foreign.cast(60043,foreign.n.guid,false))
         if(e.kind==LocalCombatEventKind::SpellDamage&&e.source==foreign.p.guid&&e.outcome==LocalMeleeOutcome::Hit)++ordinary;
     assert(ordinary);
+    // 4.1895 a worn item's ITEM_SPELLTRIGGER_CHANCE_ON_HIT spell of DmgClass MELEE (49296's 69209, SCHOOL_DAMAGE at the
+    // struck unit): Player::CastItemCombatSpell casts it triggered and Unit::SpellHitResult still sends a MELEE class
+    // spell to MeleeSpellHitResult, so a proc can be missed, dodged or parried and crits at 2x. The importer marks the
+    // child itemChanceOnHitChild (local_spell_import.hpp, 4.1870 block); before, the triggered child always landed.
+    unsigned onHitProcs=0,onHitAvoided=0,onHitCrit=0;
+    {
+        Fixture m;m.p.classId=1;
+        auto child=decode(69209,0x5ffu);child.triggeredChild=true;
+        assert(child.sourceDamageClass==2&&child.damage&&!child.weaponStrike&&!child.areaKind);
+        child.triggeredOnly=true;child.itemChanceOnHitChild=true;assert(localMeleeClassSpellRoll(child));
+        const uint32_t base=child.damage,top=std::max(child.damage,child.damageMax);
+        m.c->spells.push_back(child);
+        LocalItemDefinition sword;sword.id=49296;sword.name="Chance-on-hit fixture";sword.inventoryType=13;sword.stack=1;m.c->items.push_back(sword);
+        std::sort(m.c->items.begin(),m.c->items.end(),[](auto& a,auto& b){return a.id<b.id;});m.refresh();
+        m.p.equipment[15]=49296;m.p.inventory.push_back({49296,1});
+        auto npc=m.n;npc.level=80;npc.x=1;npc.attackTimer=1000000;npc.targetGuid=0;npc.threat={};
+        m.game.setRemoteNpcs({npc});m.p.orientation=0;
+        for(unsigned i=0;i<100000&&onHitProcs<300;++i) {
+            m.p.attackTarget=npc.guid;m.p.health=m.p.maxHealth;m.game.tick(1.3f,{&m.p});
+            for(const auto& e:m.game.combatEvents()) {
+                if(e.sequence<=m.sequence||e.spell!=69209||e.kind!=LocalCombatEventKind::SpellDamage)continue;
+                ++onHitProcs;
+                if(localMeleeAvoided(e.outcome)){assert(!e.attempted);++onHitAvoided;}
+                else if(e.outcome==LocalMeleeOutcome::Critical){assert(e.attempted>=2*base&&e.attempted<=2*top);++onHitCrit;}
+                else assert(e.outcome==LocalMeleeOutcome::Hit&&e.attempted>=base&&e.attempted<=top);
+            }
+            const auto events=m.game.combatEvents();if(!events.empty())m.sequence=events.back().sequence;
+        }
+        if(!(onHitProcs>=200&&onHitAvoided&&onHitCrit))std::cerr<<"69209 procs="<<onHitProcs<<" avoided="<<onHitAvoided<<" crit="<<onHitCrit<<"\n";
+        assert(onHitProcs>=200&&onHitAvoided&&onHitCrit);
+    }
+    // 4.1899 Sen'jin Fetish 63712: the companion's SUMMON beside a TRIGGER_SPELL of 49963, whose PLAY_MUSIC (7294)
+    // Spell::EffectPlayMusic sends to the caster - decoded as a companion with its music, and the cast summons the
+    // companion and hands the caster one SMSG_PLAY_MUSIC row.
+    {
+        std::ifstream in(std::filesystem::path(argv[1])/"SummonProperties.dbc",std::ios::binary);
+        std::vector<uint8_t> bytes{std::istreambuf_iterator<char>(in),{}};assert(tables["SummonProperties"].load(bytes));
+        t.summons=&tables["SummonProperties"];detail::ClientSpellTables::buildIndex(t.summons,t.summonIndex);
+        auto fetish=decode(63712,0x5ffu);assert(fetish.companionEntry==33810&&fetish.companionMusic==7294);
+        Fixture m;m.c->spells.push_back(fetish);
+        LocalNpcDefinition pet;pet.id=33810;pet.name="Sen'jin Fetish";pet.health=100;m.c->npcs.push_back(pet);
+        std::sort(m.c->npcs.begin(),m.c->npcs.end(),[](auto& a,auto& b){return a.id<b.id;});m.refresh();
+        m.game.setRemoteNpcs({});
+        if(std::find(m.p.knownSpells.begin(),m.p.knownSpells.end(),63712u)==m.p.knownSpells.end())m.p.knownSpells.push_back(63712);
+        assert(m.game.execute(m.p,{LocalAction::CastSpell,m.p.guid,63712},{&m.p},m.message));
+        unsigned music=0;for(const auto& row:m.game.scriptDialogues())if(row.viewerGuid==m.p.guid&&row.chatType==kLocalDialogueMusic&&row.soundId==7294)++music;
+        bool summoned=false;for(const auto& n:m.game.npcs())if(n.entry==33810&&n.npcCompanion&&n.npcSummoner==m.p.guid)summoned=true;
+        if(!(music==1&&summoned))std::cerr<<"fetish music="<<music<<" summoned="<<summoned<<" result="<<m.message<<"\n";
+        assert(music==1&&summoned);
+    }
+    // 4.1901 Inferno 1122: a guardian at the cast's ground point (the Infernal, 89, for 60 s) and Inferno Effect 22703
+    // cast triggered there - 200 fire at the enemies within 10 yd and MOD_STUN for 2 s. The cast needs the point.
+    {
+        std::ifstream in(std::filesystem::path(argv[1])/"SpellRadius.dbc",std::ios::binary);
+        std::vector<uint8_t> bytes{std::istreambuf_iterator<char>(in),{}};assert(tables["SpellRadius"].load(bytes));
+        t.radii=&tables["SpellRadius"];detail::ClientSpellTables::buildIndex(t.radii,t.radiusIndex);
+        auto inferno=decode(1122,256);
+        assert(inferno.summonGuardianAtDest&&inferno.summonPetEntry==89&&inferno.destTriggerSpell==22703&&inferno.summonPetDurationMs==60000);
+        LocalSpellDefinition impact;impact.id=22703;impact.clientSpell=true;impact.triggeredChild=true;impact.allowableClasses=256;
+        {const auto row=detail::ClientSpellTables::lookup(t.spellIndex,22703);assert(row>=0&&detail::decodeClientSpell(t,uint32_t(row),impact));}
+        impact.triggeredOnly=true;impact.castTimeMs=0;
+        assert(impact.areaAtTarget&&impact.areaKind==1&&impact.damage&&impact.controlProfile);
+        Fixture w;w.p.classId=9;w.p.level=60;w.c->spells.push_back(inferno);w.c->spells.push_back(impact);
+        LocalItemDefinition stone;stone.id=5565;stone.name="Infernal Stone";stone.stack=20;w.c->items.push_back(stone);
+        std::sort(w.c->items.begin(),w.c->items.end(),[](auto& a,auto& b){return a.id<b.id;});w.refresh();
+        w.p.inventory.push_back({5565,1});w.p.knownSpells.push_back(1122);
+        auto npc=w.n;npc.level=60;npc.x=8;npc.y=0;npc.z=0;w.game.setRemoteNpcs({npc});
+        std::string why;
+        assert(!w.game.execute(w.p,{LocalAction::CastSpell,0,1122},{&w.p},why)); // no point: TARGET_FLAG_DEST_LOCATION
+        LocalRealmCommand cast{LocalAction::CastSpell,0,1122};cast.hasDest=true;cast.destX=8;cast.destY=0;cast.destZ=0;
+        if(!w.game.execute(w.p,cast,{&w.p},why)){std::cerr<<"inferno: "<<why<<"\n";assert(false);}
+        for(unsigned i=0;i<12&&w.p.castingSpellId;++i)w.game.tick(.25f,{&w.p});
+        assert(!w.p.castingSpellId);
+        const LocalRealmPet* infernal=nullptr;for(const auto& v:w.game.pets())if(v.ownerGuid==w.p.guid&&v.entry==89)infernal=&v;
+        assert(infernal&&infernal->kind==LocalPetKind::Guardian&&std::fabs(infernal->x-8.f)<0.01f&&infernal->remainingMs>55000);
+        bool hit=false;for(const auto& e:w.game.combatEvents())if(e.spell==22703&&e.target==npc.guid&&e.kind==LocalCombatEventKind::SpellDamage&&e.attempted)hit=true;
+        const auto* struck=static_cast<const LocalRealmNpc*>(nullptr);for(const auto& m:w.game.npcs())if(m.guid==npc.guid)struck=&m;
+        const bool stunned=struck&&std::any_of(struck->controls.begin(),struck->controls.end(),[](const auto& c){return c.spellId==22703;});
+        bool resisted=false;for(const auto& e:w.game.combatEvents())if(e.spell==22703&&e.target==npc.guid&&localOutcomeNullifiesDamage(e.outcome))resisted=true;
+        if(!(hit&&stunned)&&!resisted)std::cerr<<"inferno impact: hit="<<hit<<" stunned="<<stunned<<"\n";
+        assert((hit&&stunned)||resisted);
+        assert(std::none_of(w.p.inventory.begin(),w.p.inventory.end(),[](const auto& s){return s.itemId==5565&&s.count;})); // the reagent spent
+    }
+    // 4.1902 Serenity Dust 52014: the rank whose MOD_ATTACK_POWER_PCT is at TARGET_UNIT_TARGET_ALLY (kind 47). A moth
+    // tamed at 48 knows it; PetAI's autocast waits for combat, then casts at the first of m_AllySet without the aura -
+    // the master when no party - and the manual cast names its unit (here the moth itself: the heal and the attack
+    // power both on it).
+    {
+        std::vector<LocalSpellDefinition> petSpells;t.ready=true;importLocalPetSpells(t,petSpells);
+        const auto dust=std::find_if(petSpells.begin(),petSpells.end(),[](const auto& d){return d.id==52014;});
+        assert(dust!=petSpells.end()&&dust->buffAttackPowerPct==10&&dust->durationMs==15000&&dust->triggeredOnly);
+        const auto* row=localHunterPetAbility(52014);assert(row&&row->kind==47&&row->family==37&&row->level==48&&row->low==68&&row->high==92);
+        Fixture w;w.p.classId=3;w.p.level=48;
+        auto tame=decode(1515,4);assert(tame.channelProfile==15);
+        w.c->spells.push_back(tame);w.c->spells.push_back(*dust);
+        w.c->npcs[0].aggroRadius=0.01f;auto mothDef=w.c->npcs[0];mothDef.id=17349;mothDef.level=48;w.c->npcs.push_back(mothDef);
+        std::sort(w.c->npcs.begin(),w.c->npcs.end(),[](auto& a,auto& b){return a.id<b.id;});w.refresh();
+        auto moth=w.n;moth.guid=77;moth.entry=17349;moth.level=48;moth.x=3;moth.health=moth.maxHealth=1000;moth.targetGuid=0;moth.attackTimer=1000000;
+        auto foe=w.n;foe.x=20;foe.attackTimer=1000000;foe.targetGuid=0;for(auto& t:foe.threat)t={};
+        w.game.setRemoteNpcs({moth});
+        w.p.knownSpells.push_back(1515);std::string why;
+        if(!w.game.execute(w.p,{LocalAction::CastSpell,moth.guid,1515},{&w.p},why)){std::cerr<<"tame: "<<why<<"\n";assert(false);}
+        for(unsigned i=0;i<200&&!w.game.controlledPet(w.p.guid);++i)w.game.tick(.25f,{&w.p});
+        const auto* pet=w.game.controlledPet(w.p.guid);assert(pet&&pet->spellBook.hasSpell(52014));
+        const uint64_t petGuid=pet->guid;
+        LocalRealmCommand autocast;autocast.action=LocalAction::PetSpellAutocast;autocast.target=petGuid;autocast.id=52014;autocast.bid=1;
+        assert(w.game.execute(w.p,autocast,{&w.p},why));
+        const auto castAt=[&](uint64_t target){unsigned n=0;for(const auto& e:w.game.combatEvents())if(e.spell==52014&&e.kind==LocalCombatEventKind::SpellCast&&e.source==petGuid&&e.target==target)++n;return n;};
+        for(unsigned i=0;i<12;++i)w.game.tick(.25f,{&w.p});
+        assert(!castAt(w.p.guid)&&!castAt(petGuid)); // no combat: PetAI skips a positive spell
+        w.game.setRemoteNpcs({foe});
+        LocalRealmCommand attack;attack.action=LocalAction::PetAction;attack.target=petGuid;attack.id=pet::packPetAction(pet::ActionType::Command,pet::kAttack);attack.serviceNpcGuid=foe.guid;
+        assert(w.game.execute(w.p,attack,{&w.p},why));
+        for(unsigned i=0;i<120&&!castAt(w.p.guid);++i)w.game.tick(.25f,{&w.p});
+        assert(castAt(w.p.guid)==1&&!castAt(petGuid));
+        assert(std::any_of(w.p.statAuras.begin(),w.p.statAuras.end(),[](const auto& a){return a.spellId==52014&&a.remainingMs&&a.remainingMs<=15000;}));
+        // The cooldown holds the manual cast; past it the cast names the moth.
+        LocalRealmCommand self;self.action=LocalAction::PetAction;self.target=petGuid;self.id=pet::packPetAction(pet::ActionType::Disabled,52014);self.serviceNpcGuid=petGuid;
+        assert(!w.game.execute(w.p,self,{&w.p},why));
+        autocast.bid=0;assert(w.game.execute(w.p,autocast,{&w.p},why));
+        for(unsigned i=0;i<244;++i)w.game.tick(.25f,{&w.p});
+        assert(std::none_of(w.p.statAuras.begin(),w.p.statAuras.end(),[](const auto& a){return a.spellId==52014&&a.remainingMs;}));
+        if(!w.game.execute(w.p,self,{&w.p},why)){std::cerr<<"dust: "<<why<<"\n";assert(false);}
+        assert(castAt(petGuid)==1&&castAt(w.p.guid)==1);
+        for(unsigned i=0;i<16;++i)w.game.tick(.25f,{&w.p});
+        bool healed=false;for(const auto& e:w.game.combatEvents())if(e.spell==52014&&e.kind==LocalCombatEventKind::PeriodicHeal&&e.target==petGuid&&e.attempted>=68&&e.attempted<=92*2)healed=true;
+        assert(healed);
+        assert(std::none_of(w.p.statAuras.begin(),w.p.statAuras.end(),[](const auto& a){return a.spellId==52014&&a.remainingMs;}));
+    }
+    // P13 the perfumes and colognes: SPELL_AURA_LINKED to the inert 68478 / 68479 is not carried, the stat effects
+    // beside it are - an hour of +75 attack power and ranged attack power, +45 spell power, or +20 defense rating.
+    {
+        const auto item=[&](uint32_t id){LocalSpellDefinition d;d.id=id;d.clientSpell=true;d.itemSpell=true;d.allowableClasses=0xFFFFFFFFu;
+            const auto row=detail::ClientSpellTables::lookup(t.spellIndex,id);assert(row>=0);
+            if(!detail::decodeClientSpell(t,uint32_t(row),d)||!d.unsupportedReason.empty()){std::cerr<<id<<": "<<d.unsupportedReason<<"\n";assert(false);}return d;};
+        for(const uint32_t id:{70233u,70242u}){const auto d=item(id);assert(d.buffAttackPower==75&&d.buffRangedAttackPower==75&&d.durationMs==3600000&&!d.linkedAuraSpell);}
+        for(const uint32_t id:{70234u,70244u}){const auto d=item(id);assert(d.buffSpellDamage==45&&d.buffSpellHealing==45&&d.durationMs==3600000);}
+        for(const uint32_t id:{70235u,70243u}){const auto d=item(id);assert(d.buffRating==20&&d.buffRatingMask==2u&&d.durationMs==3600000);}
+    }
+    // 4.1896 an item proc's charged self buff (kLocalItemChargedBuffs), decoded as the importer decodes an item child
+    // (itemSpell, triggeredOnly): AzerothCore's SpellProcEntry spends the charge and the aura goes with it - 39443 on
+    // the holder's first critical damaging spell (spell_proc type DAMAGE, hit CRITICAL), 37604 on its first priest
+    // spell (family 6), 28762 on its first harmful magic spell; 37174's MOD_RATING has no entry and keeps its charge.
+    unsigned chargedSpent=0;
+    {
+        Fixture b;
+        auto child=[&](uint32_t id){LocalSpellDefinition d;d.id=id;d.clientSpell=true;d.itemSpell=true;d.triggeredOnly=true;d.range=0;
+            d.allowableClasses=0x5ffu;const auto row=detail::ClientSpellTables::lookup(t.spellIndex,id);assert(row>=0);
+            if(!detail::decodeClientSpell(t,uint32_t(row),d)){std::cerr<<id<<": "<<d.unsupportedReason<<"\n";assert(false);}return d;};
+        for(auto id:{28762u,37174u,37604u,39443u}){auto d=child(id);assert(d.itemBuffCharges==1&&d.buffSelfOnly&&localItemBuffShape(d));b.c->spells.push_back(d);}
+        assert(b.spell(37174).proc.effect==LocalProcEffect::None&&b.spell(39443).proc.hitMask==LocalProcHitCritical&&b.spell(37604).proc.triggerSpellFamily==6);
+        assert(b.spell(39443).buffRating&&b.spell(37174).buffRating);
+        b.refresh();
+        const auto hold=[&](uint32_t id){for(const auto& a:b.p.statAuras)if(a.spellId==id&&a.remainingMs)return int(a.procCharges);return -1;};
+        const auto give=[&](uint32_t id){b.p.statAuras.erase(std::remove_if(b.p.statAuras.begin(),b.p.statAuras.end(),[&](auto& a){return a.spellId==id;}),b.p.statAuras.end());
+            LocalStatAura a{id,10000,b.p.mapId,b.p.instanceId,b.p.guid};a.procCharges=1;b.p.statAuras.push_back(a);};
+        auto& bolt=b.spell(900010);bolt.sourceCantCrit=false;bolt.sourceDamageClass=1;bolt.schoolMask=4;bolt.spellFamily=0;b.refresh();
+        // 39443: a hit keeps it, the first critical spends it.
+        give(39443);give(37174);bool sawHit=false;
+        for(unsigned i=0;i<512&&hold(39443)==1;++i)for(const auto& e:b.cast(900010,b.n.guid))if(e.kind==LocalCombatEventKind::SpellDamage) {
+            if(e.outcome==LocalMeleeOutcome::Critical){assert(hold(39443)==-1);++chargedSpent;}
+            else if(e.outcome==LocalMeleeOutcome::Hit){assert(hold(39443)==1);sawHit=true;}
+        }
+        assert(hold(39443)==-1&&sawHit&&hold(37174)==1);
+        // 37604: a spell of another family keeps it; a priest spell spends it. 28762: the harmful magic spell spends it.
+        give(37604);give(28762);b.cast(900010,b.n.guid);assert(hold(37604)==1&&hold(28762)==-1);++chargedSpent;
+        bolt.spellFamily=6;b.refresh();b.cast(900010,b.n.guid);assert(hold(37604)==-1);++chargedSpent;
+        assert(hold(37174)==1);
+        // 4.1897 the flat school cost buffs: SpellInfo::CalcPowerCost adds the amount of the spell's first school;
+        // 37214 (-270, phase CAST) and 37601 (-150 magic, phase CAST) go with the cast they cheapened, 67210 (-40,
+        // melee / ranged class spells only) cheapens a magic spell without being spent.
+        for(auto id:{37214u,37601u,67210u}){auto d=child(id);assert(d.itemBuffCharges==1&&d.proc.effect==LocalProcEffect::ConsumeOwnerAuraCharge);b.c->spells.push_back(d);}
+        b.refresh();{auto& cost=b.spell(900010);cost.spellFamily=0;cost.mana=500;cost.resourceType=0;}b.refresh();
+        const auto paid=[&](){const uint32_t before=1000000;b.cast(900010,b.n.guid);return before-b.p.mana;};
+        assert(paid()==500);
+        give(67210);assert(paid()==460&&hold(67210)==1);
+        give(37214);assert(paid()==500-270-40&&hold(37214)==-1&&hold(67210)==1);++chargedSpent;
+        give(37601);assert(paid()==500-150-40&&hold(37601)==-1);++chargedSpent;
+        assert(paid()==460);
+        // P13 the on-use charged buffs (decoded as an on-use item spell: itemSpell, not triggered): Insight 18820 (-500 magic
+        // schools, spell_proc Charges 1, phase CAST) and Focused Mind 31794 (-215, the DBC charge) go with the next cast;
+        // The Eye of the Dead 28780 holds five charges of +240 damage and healing (the generated entry, phase HIT).
+        {
+            const auto use=[&](uint32_t id){LocalSpellDefinition d;d.id=id;d.clientSpell=true;d.itemSpell=true;d.range=0;d.allowableClasses=0x5ffu;
+                const auto row=detail::ClientSpellTables::lookup(t.spellIndex,id);assert(row>=0);
+                if(!detail::decodeClientSpell(t,uint32_t(row),d)||!d.unsupportedReason.empty()){std::cerr<<id<<": "<<d.unsupportedReason<<"\n";assert(false);}return d;};
+            for(auto id:{18820u,31794u}){auto d=use(id);assert(d.itemBuffCharges==1&&d.proc.effect==LocalProcEffect::ConsumeOwnerAuraCharge&&d.proc.phaseMask==1&&localItemBuffShape(d));b.c->spells.push_back(d);}
+            const auto eye=use(28780);
+            assert(eye.itemBuffCharges==5&&eye.proc.charges==5&&eye.proc.flags==0x14000u&&eye.proc.phaseMask==2&&eye.buffSpellDamage==240&&eye.buffSpellHealing==240&&localItemBuffShape(eye));
+            b.refresh();
+            give(67210);for(auto& a:b.p.statAuras)if(a.spellId==67210)a.remainingMs=0;
+            give(18820);assert(paid()==0&&hold(18820)==-1);++chargedSpent;
+            give(31794);assert(paid()==500-215&&hold(31794)==-1);++chargedSpent;
+            assert(paid()==500);
+            give(67210);assert(paid()==460);
+        }
+        // 4.1898 70806: MOD_CASTING_SPEED_NOT_STACK 20 % (buffCastSpeedPct), spent by the next magic spell's hit.
+        {auto d=child(70806);assert(d.itemBuffCharges==1&&d.buffCastSpeedPct==20);b.c->spells.push_back(d);b.refresh();}
+        give(70806);b.cast(900010,b.n.guid);assert(hold(70806)==-1);++chargedSpent;
+        // 64823's ADD_PCT_MODIFIER charge (4.895's item spell modifier) takes spell_proc's ProcFlags 65536 where
+        // Spell.dbc has none: one charge, spent by a magic spell of the family it modifies.
+        {const auto d=child(64823);assert(d.spellModCharges==1&&d.spellModMagic&&!d.itemBuffCharges);}
+    }
     std::cout<<"PASS P03 direct spell/heal critical authority: damageCrit="<<directCritical<<" healCrit="<<healCritical<<" meleeClassCrit2x="<<meleeClassCriticals<<" meleeClassAvoided="<<meleeClassAvoided
-        <<" chainCasts="<<chains<<" moltenCrit="<<retalCritical<<"; source gates, internal leaves, self-heal views, armor exclusivity/lifecycle, Exorcism/Lava Burst ownership, noncritical periodic ticks, fully absorbed retaliation, teacher levels62/71/79, old leaked-child cleanup\n";
+        <<" itemOnHitMelee="<<onHitProcs<<"/"<<onHitAvoided<<"avoided/"<<onHitCrit<<"crit2x"<<" itemChargedBuffsSpent="<<chargedSpent<<" chainCasts="<<chains<<" moltenCrit="<<retalCritical<<"; source gates, internal leaves, self-heal views, armor exclusivity/lifecycle, Exorcism/Lava Burst ownership, noncritical periodic ticks, fully absorbed retaliation, teacher levels62/71/79, old leaked-child cleanup\n";
 }

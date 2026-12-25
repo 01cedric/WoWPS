@@ -1,4 +1,6 @@
 #include "game/local_bots.hpp"
+#include <chrono>
+#include <random>
 #define private public
 #include "game/local_realm.hpp"
 #undef private
@@ -15,7 +17,7 @@ static std::vector<std::vector<uint8_t>> drain(socket_t socket){
     return packets;
 }
 static void deliver(LocalRealm::Impl& guest,const std::vector<uint8_t>& bytes,uint64_t wrongToken=0){
-    Reader r(bytes.data(),bytes.size());assert(r.u32()==WireMagic && r.u8()==Version);const auto type=Message(r.u8());assert(r.u16()==bytes.size());
+    Reader r(bytes.data(),bytes.size());assert(r.u32()==WireMagic && r.u8()==WireByte);const auto type=Message(r.u8());assert(r.u16()==bytes.size());
     const auto seq=r.u32();const auto token=r.u64();guest.handleClient(type,r,guest.host,wrongToken?wrongToken:token,seq);
 }
 int main(){
@@ -60,9 +62,16 @@ int main(){
     Writer bad;bad.u32(sequence+1);bad.u32(1);bad.u32(0);bad.u64(0);bad.name("");bad.u8(6);rejectPayload(bad.bytes);
     auto fresh=snapshot();std::vector<uint8_t> payload(fresh.begin()+HeaderSize,fresh.end());
     auto truncated=payload;truncated.pop_back();rejectPayload(truncated);
-    auto duplicate=payload;std::copy(duplicate.begin()+38,duplicate.begin()+46,duplicate.begin()+38+66);rejectPayload(duplicate);
-    auto absent=payload;absent[38+66+7]=9;rejectPayload(absent); // replace self GUID with another valid GUID
-    auto invalidVitals=payload;invalidVitals[38+33]=0xff;rejectPayload(invalidVitals); // invalid health > max
+    // The page's layout (sendParty): tick, page, pages, party, invite, inviter, inviter name, count, then 68-byte members
+    // (guid, name, map, instance, health, max health, power, max power, x/y/z, race, class, level, power type, dead,
+    // subgroup, flags). These offsets were 38 / 66 before 4.866 added the page bytes and the subgroup and flags; the stale
+    // values hit other fields (an instance byte, a name byte), which the parser rightly accepted.
+    constexpr size_t head=4+1+1+4+4+8+17+1,member=8+17+4+4+4*4+3*4+7,health=8+17+4+4;
+    assert(payload.size()>=head+2*member);
+    auto duplicate=payload;std::copy(duplicate.begin()+head,duplicate.begin()+head+8,duplicate.begin()+head+member);rejectPayload(duplicate);
+    auto absent=payload;absent[head+member+7]=9;rejectPayload(absent); // replace self GUID with another valid GUID
+    auto invalidVitals=payload;invalidVitals[head+health]=0xff;rejectPayload(invalidVitals); // invalid health > max
+    {Reader r(payload.data(),payload.size());g.receiveParty(r);assert(g.partySequence!=sequence);} // the unforged page commits
     assert(hostRealm.partyCommand(LocalPartyAction::Promote,2));deliver(g,snapshot());assert(g.localParty.members.front().guid==2);
     assert(!hostRealm.partyCommand(LocalPartyAction::Remove,2));
     assert(guestRealm.partyCommand(LocalPartyAction::Remove,1));guestRealm.update(.01f);h.receive();replies=drain(g.socket);for(const auto& p:replies)deliver(g,p);

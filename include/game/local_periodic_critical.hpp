@@ -48,11 +48,15 @@ inline uint16_t localPeriodicCritChanceBasisPoints(const LocalRealmPlayer* caste
         const auto* d=content.spell(aura.spellId);
         if(d&&localPeriodicCritGrantAffects(*d,periodic)){granted=true;break;}
     }
+    // the shapeshift form's boost (Shadowform's 49868).
+    if(!granted&&caster->formSpellId)if(const auto* form=content.spell(caster->formSpellId);form&&form->formId&&localPeriodicCritGrantAffects(*form,periodic))granted=true;
     if(!granted&&validLocalTalents(*caster))
         for(const auto& [talentId,rank]:caster->talents) {
             const auto* d=localTalentSpell(content,talentId,rank);
             if(d&&localPeriodicCritGrantAffects(*d,periodic)){granted=true;break;}
         }
+    // an active glyph's grant (Glyphs of Explosive Trap, Living Bomb).
+    if(!granted)forEachLocalGlyphPassive(*caster,content,[&](const LocalSpellDefinition& glyph){if(localPeriodicCritGrantAffects(glyph,periodic))granted=true;});
     if(!granted)return 0;
     const float chance=localSpellCritChance(*caster,content,periodic);
     if(!std::isfinite(chance)||chance<=0)return 0;

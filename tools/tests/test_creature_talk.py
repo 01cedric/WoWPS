@@ -30,22 +30,30 @@ class CreatureTalkTests(unittest.TestCase):
         tables, digest = MODULE.load_pinned_sql_tables()
         # 2.38: the creatures the generated SmartAI family summons are
         # reachable talkers (the second generator pass reads these groups).
-        summoned = json.loads((ROOT / "docs/NPC_SPELL_PROFILE_REPORT.json").read_text())["summonEntries"]
+        summoned = json.loads((ROOT / "tools/tests/fixtures/NPC_SPELL_PROFILE_REPORT.json").read_text())["summonEntries"]
         content, report = MODULE.compile_talk_tables(tables, COMMIT, digest, summoned_entries=frozenset(summoned))
         checked = json.loads((ROOT / "assets/local_realm/creature_talk.json").read_text())
         self.assertEqual(checked, content)
-        self.assertEqual(report["counts"]["installedRules"], 1678)
+        # 2.99: + 6 rules of the translated C++ boss scripts (Darkweaver Syth's
+        # aggro line, his three health-check lines, his death and slay lines);
+        # 3.04: + 126 of the flagged event lists (smart_owner_merge.py).
+        # 4.1938 the regenerated companion (the checked-in file equals this compile above) installs 1823.
+        self.assertEqual(report["counts"]["installedRules"], 1823)
         keys = {(g["entry"], g["group"]) for g in content["textGroups"]}
         # Obsidion (8421, SUMMON_CREATURE of Lathoric the Black) speaks five
         # groups although no `creature` row spawns it; the talkers only a
-        # spell summons (e.g. 5781 Bloodpetal Pest through the report) are
-        # carried with the report and stay out without it.
+        # spell summons are carried with the report and stay out without it.
         self.assertTrue({(8421, g) for g in range(5)}.issubset(keys))
         self.assertTrue({(5781, 0), (5781, 1), (8035, 0)}.issubset(keys))
         without, _ = MODULE.compile_talk_tables(tables, COMMIT, digest)
         without_keys = {(g["entry"], g["group"]) for g in without["textGroups"]}
         self.assertTrue({(8421, g) for g in range(5)}.issubset(without_keys))
-        self.assertFalse({(5781, 0), (5781, 1), (8035, 0)} & without_keys)
+        # 2.78: a creature with its own script talks whenever it exists, so
+        # 5781 and 8035 (script owners) are carried without the report too;
+        # 12265 is a talker only a spell summons.
+        self.assertTrue({(5781, 0), (5781, 1), (8035, 0)}.issubset(without_keys))
+        self.assertIn((12265, 0), keys)
+        self.assertNotIn((12265, 0), without_keys)
         self.assertGreater(len(keys), len(without_keys))
         self.assertEqual(report["counts"]["installedRules"] + report["counts"]["blockedRows"], report["counts"]["smartRows"])
         # The regional capture is a strict subset of the production companion.

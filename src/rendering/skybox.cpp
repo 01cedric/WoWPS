@@ -138,10 +138,10 @@ void Skybox::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const SkyP
     push.sunColor      = glm::vec4(celestialDiscColor(params.sunColor), 1.0f);
 
     // Bind pipeline
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    countedCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
 
     // Bind per-frame descriptor set (set 0 - camera UBO)
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout,
+    countedCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout,
         0, 1, &perFrameSet, 0, nullptr);
 
     // Push constants
@@ -150,7 +150,7 @@ void Skybox::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const SkyP
         0, sizeof(push), &push);
 
     // Draw fullscreen triangle - no vertex buffer needed
-    vkCmdDraw(cmd, 3, 1, 0, 0);
+    countedCmdDraw(cmd, 3, 1, 0, 0);
 }
 
 void Skybox::update(float deltaTime) {

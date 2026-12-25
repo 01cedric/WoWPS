@@ -84,6 +84,31 @@ static void incomingCastInterruption(bool absorb) {
     else assert(f.p.castPushbackCount==1&&f.p.castPushbackMs==500&&f.p.castRemainingMs==1250);
 }
 int main() {
+    // AMS protects against the new aura part of a creature's mixed spell,
+    // while its direct part still deals the unabsorbed quarter. The same
+    // spell without AMS must actually install the aura (positive control).
+    for(bool protectedByShell:{false,true}) {
+        NpcSpellFixture f(4008);
+        for(auto& d:f.c->spells)if(d.id==5401) {
+            d.sourceAlwaysHit=true;d.sourceCantCrit=true;d.damage=d.damageMax=8;d.damagePerLevel=0;
+            d.periodicDamage=d.periodicDamageMax=10;d.periodicIntervalMs=1000;d.durationMs=5000;
+        }
+        if(protectedByShell) {
+            LocalSpellDefinition shell;shell.id=48707;shell.clientSpell=true;shell.durationMs=5000;
+            shell.buffAbsorb=1;shell.absorbSchoolMask=126;shell.antiMagicAbsorbPct=75;shell.antiMagicHealthPct=50;
+            f.c->spells.push_back(shell);
+            std::sort(f.c->spells.begin(),f.c->spells.end(),[](const auto& a,const auto& b){return a.id<b.id;});
+            LocalStatAura aura{48707,5000,f.p.mapId,f.p.instanceId,f.p.guid};aura.absorbRemaining=500;
+            f.p.statAuras.push_back(aura);
+        }
+        f.arm();f.tick();
+        bool direct=false;for(const auto& event:f.spells())if(event.kind==LocalCombatEventKind::SpellDamage) {
+            direct=true;assert(event.attempted==8&&event.absorbed==(protectedByShell?6:0)&&event.effective==(protectedByShell?2:8));
+        }
+        assert(direct);
+        const bool attached=std::any_of(f.p.harmfulAuras.begin(),f.p.harmfulAuras.end(),[](const auto& aura){return aura.spellId==5401;});
+        assert(attached!=protectedByShell&&f.q.harmfulAuras.empty());
+    }
     for(unsigned mode=0;mode<5;++mode)reflectionLifecycle(mode);
     incomingCastInterruption(false);incomingCastInterruption(true);
     {

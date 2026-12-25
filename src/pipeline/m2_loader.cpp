@@ -442,6 +442,7 @@ constexpr uint32_t kMaxM2Animations   = 65536;
 constexpr uint32_t kMaxM2UVAnims      = 16384;
 constexpr uint32_t kMaxM2Attachments  = 4096;
 constexpr uint32_t kMaxM2Cameras      = 64;
+constexpr uint32_t kMaxM2Lights       = 64;
 
 inline uint32_t capCount(uint32_t value, uint32_t maxValue, const char* what) {
     if (value > maxValue) {
@@ -1231,6 +1232,9 @@ M2Model M2Loader::load(const std::vector<uint8_t>& m2Data) {
     }
 
     // Read texture lookup
+    if (header.nTexUnits > 0 && header.ofsTexUnits > 0 && header.nTexUnits <= 4096) {
+        model.textureCoordLookup = readArray<int16_t>(m2Data, header.ofsTexUnits, header.nTexUnits);
+    }
     if (header.nTexLookup > 0 && header.ofsTexLookup > 0) {
         model.textureLookup = readArray<uint16_t>(m2Data, header.ofsTexLookup, header.nTexLookup);
     }
@@ -1485,6 +1489,39 @@ M2Model M2Loader::load(const std::vector<uint8_t>& m2Data) {
             }
         }
         core::Logger::getInstance().debug("  Cameras: ", model.cameras.size());
+    }
+
+    // M2Light, WotLK layout (156 bytes): type, bone, position, then seven
+    // tracks - ambient colour/intensity, diffuse colour/intensity, attenuation
+    // start/end, visibility.
+    if (header.version >= 264 && header.nLights > 0 && header.ofsLights > 0) {
+        const uint32_t lightCount = capCount(header.nLights, kMaxM2Lights, "nLights");
+        constexpr size_t kLightSize = 156;
+        if (static_cast<uint64_t>(header.ofsLights) + uint64_t(lightCount) * kLightSize <= m2Data.size()) {
+            std::vector<uint32_t> lightSeqFlags;
+            lightSeqFlags.reserve(model.sequences.size());
+            for (const auto& seq : model.sequences) lightSeqFlags.push_back(seq.flags);
+            model.lights.reserve(lightCount);
+            for (uint32_t li = 0; li < lightCount; ++li) {
+                const uint8_t* base = m2Data.data() + header.ofsLights + li * kLightSize;
+                M2Light light;
+                std::memcpy(&light.type, base, 2);
+                std::memcpy(&light.bone, base + 2, 2);
+                float pos[3];
+                std::memcpy(pos, base + 4, 12);
+                light.position = glm::vec3(pos[0], pos[1], pos[2]);
+                M2TrackDisk tracks[7];
+                std::memcpy(tracks, base + 16, sizeof(tracks));
+                parseAnimTrack(m2Data, tracks[0], light.ambientColor, TrackType::VEC3, lightSeqFlags);
+                parseAnimTrack(m2Data, tracks[1], light.ambientIntensity, TrackType::FLOAT, lightSeqFlags);
+                parseAnimTrack(m2Data, tracks[2], light.diffuseColor, TrackType::VEC3, lightSeqFlags);
+                parseAnimTrack(m2Data, tracks[3], light.diffuseIntensity, TrackType::FLOAT, lightSeqFlags);
+                parseAnimTrack(m2Data, tracks[4], light.attenuationStart, TrackType::FLOAT, lightSeqFlags);
+                parseAnimTrack(m2Data, tracks[5], light.attenuationEnd, TrackType::FLOAT, lightSeqFlags);
+                parseAnimTrack(m2Data, tracks[6], light.visibility, TrackType::BYTE_BOOL, lightSeqFlags);
+                model.lights.push_back(std::move(light));
+            }
+        }
     }
 
     // Parse particle emitters - struct size differs between versions:

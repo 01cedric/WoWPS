@@ -56,6 +56,11 @@ inline bool localSpellCanReflect(const LocalSpellDefinition& d,bool positive=fal
     return d.clientSpell&&d.unsupportedReason.empty()&&d.sourceDamageClass==1&&!d.passive&&
         !d.sourceCantReflect&&!positive&&!alreadyReflected;
 }
+// P13 spell_item_spell_reflectors::CalculateAmount (23097 / 23131 / 23132): 100 % up to level 60, 50 % up to 70, 4 % above.
+inline uint8_t localSpellReflectorChancePct(uint8_t casterLevel) {
+    return casterLevel>70?4:casterLevel>60?50:100;
+}
+inline bool localSpellReflector(uint32_t spell) { return spell==23097||spell==23131||spell==23132; }
 inline uint32_t localWardIncomingReflectChanceBasisPoints(const LocalRealmPlayer& target,const LocalWorldContent& c,
     const LocalSpellDefinition& incoming,uint64_t sourceGuid,bool alreadyReflected=false) {
     if(!sourceGuid||sourceGuid==target.guid||target.dead||!target.health||
@@ -69,6 +74,24 @@ inline uint32_t localWardIncomingReflectChanceBasisPoints(const LocalRealmPlayer
            aura.mapId!=target.mapId||aura.instanceId!=target.instanceId||
            !(ward->absorbSchoolMask&incoming.schoolMask)||aura.reflectChanceBasisPointsSnapshot>10000)continue;
         chance=std::min(10000u,chance+aura.reflectChanceBasisPointsSnapshot);
+    }
+    // Spell Reflection: AuraEffect's REFLECT_SPELLS amount while a charge is left
+    // (Unit::SpellHitResult's GetTotalAuraModifier(SPELL_AURA_REFLECT_SPELLS)).
+    for(const auto& aura:target.statAuras) {
+        const auto* reflect=c.spell(aura.spellId);
+        if(!reflect||!reflect->buffReflectChancePct||!reflect->unsupportedReason.empty()||!aura.remainingMs||!aura.procCharges||
+           aura.mapId!=target.mapId||aura.instanceId!=target.instanceId)continue;
+        chance=std::min(10000u,chance+uint32_t(reflect->buffReflectChancePct)*100u);
+    }
+    // P13 an item buff's REFLECT_SPELLS / REFLECT_SPELLS_SCHOOL (GetTotalAuraModifier / ByMiscMask on the spell's schools):
+    // a spell reflector's amount fixed at application by the caster's level (the aura's casterLevel snapshot); a charged one
+    // (Sheen of Zanza's 30003) only while its charge is left.
+    for(const auto& aura:target.statAuras) {
+        const auto* reflect=c.spell(aura.spellId);
+        if(!reflect||!reflect->buffReflectSchoolMask||!reflect->unsupportedReason.empty()||!aura.remainingMs||(reflect->reflectCharges&&!aura.procCharges)||
+           !(reflect->buffReflectSchoolMask&incoming.schoolMask)||aura.mapId!=target.mapId||aura.instanceId!=target.instanceId)continue;
+        const uint32_t pct=localSpellReflector(reflect->id)?localSpellReflectorChancePct(aura.casterLevel):reflect->buffReflectSchoolPct;
+        chance=std::min(10000u,chance+pct*100u);
     }
     return chance;
 }

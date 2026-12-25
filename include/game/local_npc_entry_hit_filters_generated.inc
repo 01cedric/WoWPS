@@ -1,0 +1,15 @@
+// AzerothCore 4e80596cdaa21fa31830522f6f2d7ed8750bfffd implicit-target conditions the entry search evaluates on each candidate creature: spell, effect, CONDITION_AURA spell (0 none), negated, CONDITION_DISTANCE_TO the caster yards (0 none), ComparisonType, CONDITION_CREATURE_TYPE (0 none; with no entries: any creature of the type; bit 8: CONDITION_RELATION_TO the caster RELATION_OWNED_BY; P14F2 bit 9 / bits 16-31: a second CONDITION_AURA negated / spell), spawn guid count, spawn guids; sorted.
+8596u,0u,0u,0u,0u,0u,0u,1u,39538u,
+17652u,0u,0u,0u,0u,0u,256u,0u,
+29340u,0u,29340u,1u,0u,0u,0u,0u,
+29612u,0u,29612u,1u,0u,0u,1943142912u,0u,
+40076u,0u,40776u,1u,0u,0u,0u,0u,
+40076u,1u,40776u,1u,0u,0u,0u,0u,
+47959u,0u,29266u,1u,0u,0u,0u,0u,
+52833u,0u,0u,0u,5u,3u,0u,1u,113550u,
+52834u,0u,0u,0u,5u,3u,0u,1u,113551u,
+52837u,0u,0u,0u,5u,3u,0u,1u,113478u,
+52838u,0u,0u,0u,5u,3u,0u,1u,113479u,
+52953u,0u,0u,0u,0u,0u,10u,0u,
+62488u,0u,38757u,0u,0u,0u,0u,0u,
+0xffffffffu,  // sentinel

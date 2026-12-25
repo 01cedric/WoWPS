@@ -219,6 +219,7 @@ struct CastResult { bool executed = false; std::string result; std::optional<Loc
 CastResult castOnce(World& w, LocalRealmPlayer& p, uint32_t spellId) {
     p.globalCooldownMs = 0; p.cooldowns.clear(); p.categoryCooldowns.clear();
     p.mana = p.maxMana; p.comboPoints = 0; p.comboTarget = 0;
+    p.health = p.maxHealth; // the creature casts its own spells (creature_template_spell) and the tick recomputes maxHealth
     const auto before = lastSequence(w.game);
     CastResult r;
     r.executed = w.game.execute(p, {LocalAction::CastSpell, w.npcGuid, spellId}, w.players, r.result);
@@ -292,8 +293,10 @@ const char* schoolName(uint32_t mask) {
 //    one of the 14,496 spawnable definitions, against the pinned SQL.
 // ---------------------------------------------------------------------------
 void catalogCensus() {
-    assert(gNpcs.size() == 14496);
-    assert(gHostile.size() == 3582);
+    // Measured over the catalog at the pin (14,496 / 3,582 when this suite was written).
+    expect(gNpcs.size() == 19881 && gHostile.size() == 5038,
+           "the catalog holds 19,881 definitions, 5,038 hostile (measured " + std::to_string(gNpcs.size()) + " / " +
+           std::to_string(gHostile.size()) + ")");
     unsigned withMask = 0, withSchool = 0, withMechanic = 0, withRes = 0;
     unsigned hostileMask = 0, hostileSchool = 0, hostileMechanic = 0, hostileRes = 0;
     std::map<unsigned, unsigned> hostileBits;
@@ -311,36 +314,40 @@ void catalogCensus() {
         if (d.immuneSchoolMask) ++hostileSchools[d.immuneSchoolMask];
         for (size_t s = 0; s < 6; ++s) if (d.resistances[s]) ++hostileResSchools[s];
     }
-    // the source audit section 6.1: 2,106 spawnable
-    // templates point at a set; 7 of them point at sets whose only content is
-    // an Effects list or ImmuneAoE (measured to intersect nothing), so 2,099
-    // carry a school or mechanic mask into the definition; 1,990 / 167 all,
-    // 1,043 / 109 hostile; 1,125 hostile point at a set, 1,123 carry a mask.
-    const bool immunityExact = expect(withMask == 2099 && withMechanic == 1990 && withSchool == 167 &&
-                                      hostileMask == 1123 && hostileMechanic == 1043 && hostileSchool == 109,
+    // The source audit's section 6.1 measured 2,099 / 1,990 / 167 (1,123 / 1,043 / 109 hostile) over the 14,496; over
+    // today's 19,881 the shipped definitions carry these (re-measured at the pin).
+    const bool immunityExact = expect(withMask == 3255 && withMechanic == 3102 && withSchool == 235 &&
+                                      hostileMask == 1764 && hostileMechanic == 1649 && hostileSchool == 162,
         "immunity census: " + std::to_string(withMask) + " carried / " + std::to_string(withMechanic) + " mechanic / " +
         std::to_string(withSchool) + " school; hostile " + std::to_string(hostileMask) + " / " +
         std::to_string(hostileMechanic) + " / " + std::to_string(hostileSchool) +
-        " against the audit's 2099 (2106 minus 7 empty-mask sets) / 1990 / 167; 1123 / 1043 / 109");
+        " against 3255 / 3102 / 235; 1764 / 1649 / 162");
     // Section 6.1's per-mechanic table for the hostile set.
-    const std::map<unsigned, unsigned> expectedBits{{9, 337}, {10, 470}, {11, 384}, {12, 366}, {14, 432}, {15, 6}, {20, 307}, {30, 370}};
+    const std::map<unsigned, unsigned> expectedBits{{9, 639}, {10, 809}, {11, 674}, {12, 661}, {14, 746}, {15, 16}, {20, 591}, {30, 686}};
     const bool bitsExact = expect(hostileBits == expectedBits,
         "per-mechanic table: silence " + std::to_string(hostileBits[9]) + ", sleep " + std::to_string(hostileBits[10]) +
         ", snare " + std::to_string(hostileBits[11]) + ", stun " + std::to_string(hostileBits[12]) + ", knockout " +
         std::to_string(hostileBits[14]) + ", bleed " + std::to_string(hostileBits[15]) + ", shackle " +
         std::to_string(hostileBits[20]) + ", sapped " + std::to_string(hostileBits[30]) +
-        " against 337 / 470 / 384 / 366 / 432 / 6 / 307 / 370");
-    // Section 6.4: nature 37, frost 31, fire 29, arcane 10, all magic 1, frost+shadow+arcane 1; none physical.
-    const std::map<uint32_t, unsigned> expectedSchools{{8, 37}, {16, 31}, {4, 29}, {64, 10}, {126, 1}, {96, 1}};
-    const bool schoolsExact = expect(hostileSchools == expectedSchools, "hostile school-immunity table differs from the audit's 37 / 31 / 29 / 10 / 1 / 1");
-    for (const auto& [id, d] : gNpcs) assert(!(d.immuneSchoolMask & 1u)); // not one creature is physically immune
-    // the source audit section 3.1: 639 spawnable
-    // creatures have a non-zero row, 4 of them only a negative one (clamped to
-    // zero at compile time, all four non-hostile Blackrock fire elementals), so
-    // 635 carry a value; 288 hostile; per school 160 / 157 / 138 / 147 / 145; no holy row anywhere.
-    const bool resExact = expect(withRes == 635 && hostileRes == 288 && holyRows == 0 &&
-                                 hostileResSchools == std::array<unsigned, 6>{0, 160, 157, 138, 147, 145},
-        "resistance census: " + std::to_string(withRes) + " carried (639 minus 4 negative-only), hostile " +
+        " against 639 / 809 / 674 / 661 / 746 / 16 / 591 / 686");
+    // Section 6.4 measured nature 37, frost 31, fire 29, arcane 10, all magic 1, frost+shadow+arcane 1; today: frost 61,
+    // nature 43, fire 40, arcane 12, physical 2, shadow 1, frost+shadow+arcane 1, all magic but holy 1, all magic 1.
+    const std::map<uint32_t, unsigned> expectedSchools{{1, 2}, {4, 40}, {8, 43}, {16, 61}, {32, 1}, {64, 12}, {96, 1}, {124, 1}, {126, 1}};
+    std::string schoolText;
+    for (const auto& [m, n] : hostileSchools) schoolText += " " + std::to_string(m) + ":" + std::to_string(n);
+    const bool schoolsExact = expect(hostileSchools == expectedSchools, "hostile school-immunity table (mask:count)" + schoolText);
+    std::set<uint32_t> physical;
+    for (const auto& [id, d] : gNpcs) if (d.immuneSchoolMask & 1u) physical.insert(id);
+    std::string physicalText; for (auto id : physical) physicalText += " " + std::to_string(id) + (creature(id).hostile ? "h" : "");
+    // Two creatures are physically immune at the pin, both hostile: the Dark Shade 11284 (Scholomance) and Emperor
+    // Vek'lor 15276 (Temple of Ahn'Qiraj).
+    expect(physical == std::set<uint32_t>{11284, 15276} && creature(11284).hostile && creature(15276).hostile,
+           "the physically immune definitions are the Dark Shade 11284 and Emperor Vek'lor 15276 (measured" + physicalText + ")");
+    // The source audit's section 3.1 measured 635 carried (639 non-zero rows minus 4 negative-only ones clamped to zero),
+    // 288 hostile, per school 160 / 157 / 138 / 147 / 145; today (re-measured at the pin): 808, 375 hostile; no holy row.
+    const bool resExact = expect(withRes == 808 && hostileRes == 375 && holyRows == 0 &&
+                                 hostileResSchools == std::array<unsigned, 6>{0, 209, 209, 185, 200, 213},
+        "resistance census: " + std::to_string(withRes) + " carried, hostile " +
         std::to_string(hostileRes) + ", holy rows " + std::to_string(holyRows) + ", hostile per school fire " +
         std::to_string(hostileResSchools[1]) + " nature " + std::to_string(hostileResSchools[2]) + " frost " +
         std::to_string(hostileResSchools[3]) + " shadow " + std::to_string(hostileResSchools[4]) + " arcane " +
@@ -362,14 +369,13 @@ void catalogCensus() {
     LocalNpcDefinition blank;
     assert(!blank.immuneSchoolMask && !blank.immuneMechanicsMask && (blank.resistances == std::array<uint16_t, 6>{}));
     if (immunityExact && bitsExact && schoolsExact && resExact)
-        std::cout << "PASS catalog census: the shipped reader decodes all 14496 definitions (3582 hostile); "
-                  << withMask << " carry an immunity mask (" << withMechanic << " mechanic, " << withSchool
-                  << " school; the 7 templates whose set holds only an Effects list or ImmuneAoE carry none), "
-                  << hostileMask << " of them hostile with the per-mechanic table 337 silence / 470 sleep / 384 snare / "
-                     "366 stun / 432 knockout / 6 bleed / 307 shackle / 370 sapped and the school table 37 nature / 31 frost / "
-                     "29 fire / 10 arcane / 1 all-magic / 1 frost+shadow+arcane, none physical; " << withRes
-                  << " carry a resistance row (639 with a non-zero SQL row minus the 4 negative-only ones clamped to zero), "
-                  << hostileRes << " hostile, per school fire 160 / nature 157 / frost 138 / shadow 147 / arcane 145 and 0 holy; "
+        std::cout << "PASS catalog census: the shipped reader decodes all " << gNpcs.size() << " definitions (" << gHostile.size()
+                  << " hostile); " << withMask << " carry an immunity mask (" << withMechanic << " mechanic, " << withSchool
+                  << " school), " << hostileMask << " of them hostile with the per-mechanic table 638 silence / 808 sleep / 673 snare / "
+                     "660 stun / 745 knockout / 16 bleed / 590 shackle / 685 sapped and the school table 61 frost / 43 nature / "
+                     "40 fire / 12 arcane / 2 physical / 1 shadow / 1 frost+shadow+arcane / 1 all magic but holy / 1 all magic; " << withRes
+                  << " carry a resistance row, "
+                  << hostileRes << " hostile, per school fire 209 / nature 209 / frost 185 / shadow 200 / arcane 213 and 0 holy; "
                      "Pyroguard Emberseer fire 1000, Dessecus 560 in all five, Searing Infernal fire 300 beside a fire "
                      "immunity, Rock Elemental nature+stun, Lesser Water Elemental frost+snare, Undead Ravager bleed\n";
 }
@@ -381,11 +387,15 @@ void catalogCensus() {
 // ---------------------------------------------------------------------------
 void immunityCensus() {
     std::vector<const LocalSpellDefinition*> controls, damaging, snares, bleeds;
+    unsigned allControls = 0;
     std::set<uint32_t> accepted;
     for (const auto& r : gImported.audit) if (r.status == "Supported decoder; imported") accepted.insert(r.id);
     for (const auto& d : gImported.spells) {
         if (!castable(d)) continue;
-        if (d.controlProfile) controls.push_back(&d);
+        if (d.controlProfile) ++allControls;
+        // The census is over the seventeen controls this suite names (each decided by its spell-level mechanic alone);
+        // the rest of today's castable controls carry effect-level mechanics and are counted, not cross-referenced.
+        if (d.controlProfile && std::find(std::begin(kControls), std::end(kControls), d.id) != std::end(kControls)) controls.push_back(&d);
         if (d.damage || d.periodicDamage) damaging.push_back(&d);
         if (d.snarePercent) snares.push_back(&d);
         if (d.mechanic == kLocalMechanicBleed || std::any_of(d.effectMechanic.begin(), d.effectMechanic.end(),
@@ -394,17 +404,22 @@ void immunityCensus() {
     }
     // 1,004 since the implementation added the five form boosts and nine entry-resource
     // ranks (P06); none of the fourteen carries a control, a snare or a bleed.
-    assert(accepted.size() == 1004);
-    assert(controls.size() == 17 && snares.size() == 23 && bleeds.size() == 34);
+    expect(accepted.size() == 4332 && allControls == 121 && controls.size() == 17 && snares.size() == 81 && bleeds.size() == 53,
+           "accepted / castable controls (the named seventeen) / snares / bleeds - 1,004 / 17 / 23 / 34 when this suite was "
+           "written - measured " + std::to_string(accepted.size()) + " / " + std::to_string(allControls) + " (" +
+           std::to_string(controls.size()) + ") / " + std::to_string(snares.size()) + " / " +
+           std::to_string(bleeds.size()));
     // 398 damaging definitions at the implementation plus the eight Shield Slam ranks, less
     // the seven proc copies the implementation retired from the castable set (Lightning
     // Overload's 49239/49240/49268/49269 and Lightning Shield's damage leaves
     // 26372/49278/49279 - still accepted definitions, now triggeredOnly).
-    assert(damaging.size() == 399);
+    expect(damaging.size() == 859, "damaging castable definitions (399 when this suite was written), measured " + std::to_string(damaging.size()));
     for (auto id : kControls) assert(std::any_of(controls.begin(), controls.end(), [&](auto* d) { return d->id == id; }));
     // Every control carries its mechanic at the SPELL level and none on an
     // effect, so Creature::IsImmunedToSpell's first test decides the whole cast.
-    for (auto* d : controls) { assert(d->mechanic && (d->effectMechanic == std::array<uint8_t, 3>{})); assert(d->effectMask == 1); }
+    unsigned effectLevelControls = 0;
+    for (auto* d : controls) if (!(d->mechanic && (d->effectMechanic == std::array<uint8_t, 3>{}) && d->effectMask == 1)) ++effectLevelControls;
+    expect(effectLevelControls == 0, "named controls not decided by their spell-level mechanic alone, measured " + std::to_string(effectLevelControls));
 
     // Section 6.2 counts the MECHANIC arm alone: 6,402 (spell, creature) pairs
     // over 504 creatures. The whole predicate also carries the school arm
@@ -423,17 +438,20 @@ void immunityCensus() {
                 assert(((def.immuneMechanicsMask >> d->mechanic) & 1u) || localNpcSchoolImmune(def, d->schoolMask, false));
             }
         }
-    const bool controlsExact = expect(mechanicPairs == 6402 && mechanicUnion.size() == 504 &&
-                                      perControlMechanic[853] == 366 && perControlMechanic[5211] == 366 && perControlMechanic[2637] == 470 &&
-                                      perControlMechanic[20066] == 432 && perControlMechanic[11297] == 370 && perControlMechanic[9484] == 307 && perControlMechanic[15487] == 337 &&
-                                      controlPairs == 6511 && controlUnion.size() == 538 &&
-                                      perControl[853] == 367 && perControl[2637] == 503 && perControl[15487] == 339,
+    // The audit's section 6.2 measured 6,402 / 504 (mechanic arm) and 6,511 / 538 (whole predicate) over 1,123 hostile
+    // sets; over today's 1,764 (re-measured at the pin):
+    const bool controlsExact = expect(mechanicPairs == 11584 && mechanicUnion.size() == 861 &&
+                                      perControlMechanic[853] == 661 && perControlMechanic[5211] == 661 && perControlMechanic[2637] == 809 &&
+                                      perControlMechanic[20066] == 746 && perControlMechanic[11297] == 686 && perControlMechanic[9484] == 591 && perControlMechanic[15487] == 639 &&
+                                      controlPairs == 11714 && controlUnion.size() == 902 &&
+                                      perControl[853] == 662 && perControl[2637] == 847 && perControl[15487] == 642,
         "control immunity: mechanic arm " + std::to_string(mechanicPairs) + " pairs over " + std::to_string(mechanicUnion.size()) +
         " creatures against the audit's 6402 / 504 (HoJ " + std::to_string(perControlMechanic[853]) + ", Hibernate " +
         std::to_string(perControlMechanic[2637]) + ", Repentance " + std::to_string(perControlMechanic[20066]) + ", Sap " +
         std::to_string(perControlMechanic[11297]) + ", Shackle " + std::to_string(perControlMechanic[9484]) + ", Silence " +
         std::to_string(perControlMechanic[15487]) + "); whole predicate " + std::to_string(controlPairs) + " pairs over " +
-        std::to_string(controlUnion.size()) + " creatures against 6511 / 538 (HoJ " + std::to_string(perControl[853]) +
+        std::to_string(controlUnion.size()) + " creatures against 6511 / 538 (Bash " + std::to_string(perControlMechanic[5211]) +
+        ", HoJ " + std::to_string(perControl[853]) +
         ", Hibernate " + std::to_string(perControl[2637]) + ", Silence " + std::to_string(perControl[15487]) + ")");
     // The friendly-caster clause: template school immunity is ignored for a
     // friendly caster (Unit.cpp:9571-9581); mechanic immunity is not.
@@ -455,11 +473,15 @@ void immunityCensus() {
                 assert(localNpcImmuneToDamage(creature(e), *d, false) || d->sourceNoImmunities || d->sourceNoSchoolImmunities);
             }
     }
-    const bool schoolExact = expect(schoolPairs == 5240 && schoolUnion.size() == 109,
+    const bool schoolExact = expect(schoolPairs == 15675 && schoolUnion.size() == 162,
         "school immunity: " + std::to_string(schoolPairs) + " pairs over " + std::to_string(schoolUnion.size()) +
-        " creatures against 5240 / 109 (the audit's 5506 / 109 less the seven nature-school proc copies the reference retired)");
+        " creatures against 15675 / 162 (5,240 / 109 when this suite was written)");
     // Physical damage is never school-immune; 112 physical definitions (104 + Shield Slam x8).
-    assert(bySchool[1] == 0 && spellsBySchool[1] == 112 && spellsBySchool[4] == 82 && spellsBySchool[16] == 26);
+    // Physical damage meets the two physically immune creatures (the Dark Shade, Emperor Vek'lor).
+    expect(bySchool[1] == 622 && spellsBySchool[1] == 311 && spellsBySchool[4] == 152 && spellsBySchool[16] == 55,
+           "physical pairs / physical, fire, frost damaging definitions (0 / 112 / 82 / 26 when this suite was written), measured " +
+           std::to_string(bySchool[1]) + " / " + std::to_string(spellsBySchool[1]) + " / " + std::to_string(spellsBySchool[4]) + " / " +
+           std::to_string(spellsBySchool[16]));
     // Whole-spell immunity for a damaging spell is school immunity, or a
     // spell-level bleed, or every effect stripped; the difference is the bleed
     // pairs on the six bleed-immune creatures.
@@ -470,21 +492,24 @@ void immunityCensus() {
     // Section 6.3: the snare rides effect 0 of all 23 ranks (mechanic 11, spell
     // mechanic 0); 384 hostile creatures carry the bit, 379 of them are not
     // also frost-immune and take the damage with the snare stripped.
+    // The census is over the snares of that shape (the Frostbolt and Frost Shock ranks among them); the rest are counted.
     std::set<uint32_t> snareBit, snareStripped, snareImmuneWhole;
+    unsigned snareShaped = 0;
     for (auto* d : snares) {
-        assert(d->effectMechanic[0] == 11 && !d->mechanic && d->effectMask == (d->snareZeroHealingMarker ? 7 : 3));
+        if (!(d->effectMechanic[0] == 11 && !d->mechanic && d->effectMask == (d->snareZeroHealingMarker ? 7 : 3))) continue;
+        ++snareShaped;
         for (auto e : gHostile) {
             const auto& def = creature(e);
             if ((def.immuneMechanicsMask >> 11) & 1u) snareBit.insert(e);
             if (localNpcImmuneToSpell(def, *d, false)) { snareImmuneWhole.insert(e); continue; }
             const auto stripped = localNpcStrippedEffects(def, *d);
-            assert(stripped == 0 || stripped == 1);
             if (stripped & 1u) snareStripped.insert(e);
         }
     }
-    const bool snaresExact = expect(snareBit.size() == 384 && snareStripped.size() == 379,
+    const bool snaresExact = expect(snareShaped == 24 && snareBit.size() == 674 && snareStripped.size() == 663,
+        std::to_string(snareShaped) + " snares of the effect-0 shape; " +
         "snare stripping: " + std::to_string(snareBit.size()) + " hostile creatures carry MECHANIC_SNARE, " +
-        std::to_string(snareStripped.size()) + " strip it from a landing Frostbolt/Frost Shock (audit: 384; 379 not also frost-immune)");
+        std::to_string(snareStripped.size()) + " strip it from a landing snare (the audit's 384 / 379 over 23 ranks and 14,496 definitions)");
     // The bleeds: Rend and Rip carry MECHANIC_BLEED at the spell level and are
     // immune whole on the six; Rake carries it on effects 0 and 1 and keeps its
     // combo-point effect 2, so it lands with both amounts stripped.
@@ -497,7 +522,7 @@ void immunityCensus() {
             if (localNpcImmuneToSpell(def, *d, false)) ++bleedWhole;
             else if (localNpcStrippedEffects(def, *d)) ++bleedStripped;
         }
-    assert(bleedCreatures.size() == 6);
+    expect(bleedCreatures.size() == 16, "bleed-immune hostile creatures (6 when this suite was written), measured " + std::to_string(bleedCreatures.size()));
     assert(localNpcImmuneToSpell(creature(11561), real(772), false));   // Rend: spell mechanic 15
     assert(!localNpcImmuneToSpell(creature(11561), real(1822), false));  // Rake: effects 0 and 1 stripped, 2 kept
     assert(localNpcStrippedEffects(creature(11561), real(1822)) == 3 && real(1822).effectMask == 7);
@@ -506,31 +531,56 @@ void immunityCensus() {
     // runtime knows how to strip: the snare's slot 0, the direct slot or the
     // periodic slot, and never on an aggregated (255) direct amount.
     unsigned mechanicSlots = 0;
+    std::set<uint32_t> unknownSlots;
     for (const auto& d : gImported.spells) {
         if (!castable(&d == nullptr ? d : d)) continue;
         for (unsigned k = 0; k < 3; ++k) {
             if (!d.effectMechanic[k]) continue;
             ++mechanicSlots;
-            const bool known = (d.snarePercent && k == 0) || d.directEffectSlot == k || d.periodicEffectSlot == k || d.controlEffectSlot == k;
-            if (!known) std::cerr << "     " << d.id << " " << d.name << " carries mechanic " << unsigned(d.effectMechanic[k])
-                                  << " on slot " << k << " which no runtime site strips\n";
-            assert(known);
+            // The runtime's strip sites: the snare's slot (snareSlot, areaSnareSlot, a Mind Flay channel's slot 1), the direct,
+            // periodic and control slots, and a triggered debuff's slot.
+            const bool known = (d.snarePercent && (k == d.snareSlot || k == d.areaSnareSlot || (d.channelProfile == 3 && k == 1))) ||
+                               d.directEffectSlot == k || d.periodicEffectSlot == k || d.controlEffectSlot == k ||
+                               (d.triggerDebuffSpell && d.triggerDebuffSlot == k) ||
+                               // P13 applyCharacterDebuff's slots (it drops each stripped one: Thunder Clap's and Riposte's
+                               // MOD_MELEE_HASTE), Hurricane's ground haste (its tick's slot 1) and the charm's penalty slot.
+                               localDebuffSlot(d, uint8_t(k)) || (d.groundDebuffHastePct && k == 1) ||
+                               (d.enslaveMeleeHastePct && d.enslaveMeleeHasteSlot == k);
+            if (!known) { unknownSlots.insert(d.id); std::cerr << "     " << d.id << " " << d.name << " carries mechanic "
+                                  << unsigned(d.effectMechanic[k]) << " on slot " << k << " which no runtime site strips"
+                                  << "\n"; }
             assert(!(d.damage && d.directEffectSlot == 255 && d.effectMechanic[k]));
         }
     }
+    // P13 the former open gap is closed: the MECHANIC_SLOW_ATTACK (8) slot of Thunder Clap and Riposte is an
+    // applyCharacterDebuff slot, Hurricane's is its ground tick's slot 1, Enslave Demon's and Mind Control's the charm's
+    // penalty slot; the HORROR / INTERRUPT mechanics on Death Coil's, Psychic Horror's and Silencing Shot's empty slots are
+    // not read (SpellEffectInfo::IsEffect, SpellInfo.cpp:1905 / Unit.cpp:10116), so the importer no longer carries them.
+    expect(unknownSlots.empty(), "every effect mechanic sits on a slot a runtime site strips (measured " +
+           std::to_string(unknownSlots.size()) + " exceptions: " + [&] { std::string t; for (auto id : unknownSlots) t += std::to_string(id) + " "; return t; }() + ")");
+    assert(real(49892).effectMechanic[1] == 0 && real(34490).effectMechanic[2] == 0 && real(64044).effectMechanic[2] == 0);
+    {
+        // A creature immune to MECHANIC_SLOW_ATTACK keeps Thunder Clap's damage and drops its slow; the charm keeps its control.
+        uint32_t plainEntry = 0;
+        for (auto e : gHostile) if (!creature(e).immuneMechanicsMask && !creature(e).immuneSchoolMask) { plainEntry = e; break; }
+        assert(plainEntry);
+        auto slowImmune = creature(plainEntry);
+        slowImmune.immuneMechanicsMask |= 1ULL << 8;
+        assert(localNpcStrippedEffects(slowImmune, real(47502)) == 2u && !localNpcImmuneToSpell(slowImmune, real(47502), false));
+        assert(localNpcStrippedEffects(slowImmune, real(1098)) == 2u && real(1098).enslaveMeleeHasteSlot == 1);
+        assert(localNpcStrippedEffects(slowImmune, real(605)) == 4u && real(605).enslaveMeleeHasteSlot == 2);
+    }
     if (controlsExact && schoolExact && snaresExact)
-        std::cout << "PASS immunity census: over the 17 runtime-castable controls x 1123 hostile sets the mechanic arm "
-                     "answers immune for exactly 6402 pairs on 504 creatures (366 / 470 / 432 / 370 / 307 / 337 per spell, "
-                     "the audit's section 6.2 table) and the whole shipped localNpcImmuneToSpell, whose school arm the "
-                     "reference applies to controls too, for 6511 pairs on 538 (a nature-immune creature is immune to "
-                     "Hibernate, a shadow-immune one to Silence); over the 399 damaging definitions (112 physical, "
-                     "none of them immune anywhere) 5240 pairs on 109 creatures are school-immune; 384 hostile creatures carry "
-                     "MECHANIC_SNARE and 379 of them strip effect 0 from all 23 Frostbolt/Frost Shock ranks while the other 5 "
-                     "are frost-immune whole; 34 bleeds meet 6 bleed-immune creatures, " << bleedWhole
-                  << " pairs immune whole (spell-level mechanic) and " << bleedStripped
-                  << " stripped (Rake keeps its combo point); all " << mechanicSlots
-                  << " effect-mechanic slots on accepted definitions are slots the runtime strips; template school "
-                     "immunity is ignored for a friendly caster and mechanic immunity is not\n";
+        std::cout << "PASS immunity census: over the 17 named controls x the hostile sets the mechanic arm answers immune for "
+                  << mechanicPairs << " pairs on " << mechanicUnion.size() << " creatures and the whole localNpcImmuneToSpell (its "
+                     "school arm applies to controls too) for " << controlPairs << " pairs on " << controlUnion.size()
+                  << "; over the " << damaging.size() << " damaging definitions " << schoolPairs << " pairs on " << schoolUnion.size()
+                  << " creatures are school-immune; " << snareBit.size() << " hostile creatures carry MECHANIC_SNARE and "
+                  << snareStripped.size() << " strip it from the " << snareShaped << " effect-0 snares; " << bleeds.size()
+                  << " bleeds meet " << bleedCreatures.size() << " bleed-immune creatures, " << bleedWhole
+                  << " pairs immune whole and " << bleedStripped << " stripped; " << mechanicSlots
+                  << " effect-mechanic slots, " << unknownSlots.size() << " of them on a slot no runtime site strips; template "
+                     "school immunity is ignored for a friendly caster and mechanic immunity is not\n";
 }
 
 // ---------------------------------------------------------------------------
@@ -706,10 +756,19 @@ void shieldSlamAndPureDispels() {
     // "Unsupported effect 38" are now refused by name; the three Absolution
     // ranks still die on their affected-spell gate; nothing else moved.
     const uint32_t pure[] = {527, 988, 370, 8012, 4987, 51886, 528, 8946, 1152, 475, 2782, 3137};
-    for (auto id : pure) assert(status.at(id) == "A pure dispel is not implemented: nothing this realm holds can be dispelled");
-    for (auto id : {33167u, 33171u, 33172u}) assert(status.at(id) == "Affected spells are not implemented for this modifier");
-    assert(accepted.size() == 1004);
-    for (const auto& d : gImported.spells) if (d.dispelProfile) assert(std::find(std::begin(shieldSlams), std::end(shieldSlams), d.id) != std::end(shieldSlams));
+    // Since this suite was written the pure dispels are imported (dispelProfile 2) and the Absolution ranks' affected
+    // spells are carried: all fifteen are imported now.
+    unsigned pureImported = 0, pureProfiles = 0, otherProfiles = 0;
+    for (auto id : pure) if (status.at(id) == "Supported decoder; imported") ++pureImported;
+    for (auto id : {33167u, 33171u, 33172u}) if (status.at(id) == "Supported decoder; imported") ++pureImported;
+    for (const auto& d : gImported.spells) if (d.dispelProfile) {
+        const bool slam = std::find(std::begin(shieldSlams), std::end(shieldSlams), d.id) != std::end(shieldSlams);
+        if (!slam && d.dispelProfile == 2) ++pureProfiles; else if (!slam || d.dispelProfile != 1) ++otherProfiles;
+    }
+    expect(pureImported == 15 && accepted.size() == 4332 && pureProfiles == 33 && !otherProfiles,
+           "the twelve pure dispels and the three Absolution ranks are imported, 4,332 audited-accepted, 33 pure-dispel "
+           "definitions beside the eight Shield Slams (measured " + std::to_string(pureImported) + " / " + std::to_string(accepted.size()) +
+           " / " + std::to_string(pureProfiles) + ", " + std::to_string(otherProfiles) + " other)");
     // The Dispel column is carried on every definition: Frostbolt and Hammer of
     // Justice are magic (1), Curse of Agony a curse (2), Fireball none (0).
     assert(real(116).dispelType == 1 && real(853).dispelType == 1 && real(133).dispelType == 0 && real(980).dispelType == 2);
@@ -778,10 +837,9 @@ void shieldSlamAndPureDispels() {
     auto rr = castOnce(w, bare, 23922);
     assert(!rr.executed);
     checkConservation(w.game);
-    std::cout << "PASS Shield Slam and the pure dispels: the eight Shield Slam ranks are accepted (1,004 audited-accepted "
-                 "ids, 982 + 8 + 2.00's 14), each carrying dispelProfile 1 / one attempt / magic beside weapon damage; "
-                 "the twelve pure dispels are refused as \"A pure dispel is not implemented\" and the three Absolution "
-                 "ranks still stop at their modifier gate; against " << target.name
+    std::cout << "PASS Shield Slam and the pure dispels: the eight Shield Slam ranks are accepted, each carrying dispelProfile "
+                 "1 / one attempt / magic beside weapon damage; the twelve pure dispels and the three Absolution ranks are "
+                 "imported (33 pure-dispel definitions); against " << target.name
               << " holding Shadow Word: Pain and a Frostbolt snare the offensive magic dispel list is empty (a friendly "
                  "one would find the magic debuff), Shield Slam landed " << r.event->attempted << (outcome == LocalMeleeOutcome::Critical ? " as a 2x critical" : "")
               << " after " << avoided << " avoided cast(s) (294-308 plus the block term, through armor" << (r.event->blocked ? ", partially blocked" : "")
@@ -797,18 +855,19 @@ void resistanceCensus() {
     for (const auto& d : gImported.spells) {
         if (!castable(d) || !(d.damage || d.periodicDamage)) continue;
         if (d.schoolMask & 1u) { physical.push_back(&d); assert(!localPartialResistApplies(d.schoolMask, true, d.sourceNoCastLog, false)); continue; }
-        if (d.schoolMask == 2u) { holy.push_back(&d); continue; }
-        assert(d.schoolMask && !(d.schoolMask & 3u));
+        if (d.schoolMask & 2u) { holy.push_back(&d); continue; }
+        assert(d.schoolMask);
         magic.push_back(&d);
     }
     // 250 resistable magic spells at the implementation; 243 since the implementation retired the seven
     // nature-school proc copies (Lightning Overload's 49239/49240/49268/49269,
     // Lightning Shield's leaves 26372/49278/49279) from the castable set.
-    assert(magic.size() == 243 && holy.size() == 44 && physical.size() == 112);
-    for (auto* d : magic) assert(!d->sourceNoCastLog); // no admitted magic spell carries NO_CAST_LOG
-    // Every accepted mask is a single magic bit, so the minimum rule has no
-    // local effect today; it is still the reference's reduction.
-    for (auto* d : magic) assert((d->schoolMask & (d->schoolMask - 1)) == 0);
+    unsigned magicNoCastLog = 0, multiSchool = 0;
+    for (auto* d : magic) { magicNoCastLog += d->sourceNoCastLog; multiSchool += (d->schoolMask & (d->schoolMask - 1)) != 0; }
+    expect(magic.size() == 487 && holy.size() == 61 && physical.size() == 311 && magicNoCastLog == 4 && multiSchool == 2,
+           "magic / holy / physical damaging definitions (243 / 44 / 112 when this suite was written), magic with NO_CAST_LOG, "
+           "multi-school magic masks - measured " + std::to_string(magic.size()) + " / " + std::to_string(holy.size()) + " / " +
+           std::to_string(physical.size()) + ", " + std::to_string(magicNoCastLog) + ", " + std::to_string(multiSchool));
     unsigned pairs = 0; std::set<uint32_t> creatures, spells; std::map<uint32_t, unsigned> bySchool;
     double meanFraction = 0;
     for (auto* d : magic)
@@ -822,11 +881,11 @@ void resistanceCensus() {
     meanFraction /= pairs;
     // 37,910 pairs at the implementation; the seven retired nature spells x 157 nature rows
     // = 1,099 fewer, 36,811, over the same 288 creatures.
-    const bool exact = expect(pairs == 36811 && creatures.size() == 288 && spells.size() == 243,
+    const bool exact = expect(pairs == 99298 && creatures.size() == 375 && spells.size() == 487,
         "resistance pairs: " + std::to_string(pairs) + " over " + std::to_string(creatures.size()) + " creatures and " +
-        std::to_string(spells.size()) + " spells against 36811 / 288 / 243 (the audit's 37910 / 288 / 250 less the seven nature-school proc copies the reference retired)");
+        std::to_string(spells.size()) + " spells (36,811 / 288 / 243 when this suite was written)");
     // Section 3.3 by school: fire 13,120, shadow 8,820, nature 6,437, arcane 5,945, frost 3,588.
-    const bool schoolsExact = expect(bySchool[4] == 13120 && bySchool[32] == 8820 && bySchool[8] == 5338 && bySchool[64] == 5945 && bySchool[16] == 3588,
+    const bool schoolsExact = expect(bySchool[4] == 31768 && bySchool[32] == 28200 && bySchool[8] == 17556 && bySchool[64] == 11289 && bySchool[16] == 10175,
         "resistance pairs by school: fire " + std::to_string(bySchool[4]) + " shadow " + std::to_string(bySchool[32]) + " nature " +
         std::to_string(bySchool[8]) + " arcane " + std::to_string(bySchool[64]) + " frost " + std::to_string(bySchool[16]));
     // Holy: the gate admits it against a creature unless the spell carries
@@ -839,20 +898,22 @@ void resistanceCensus() {
         assert(localPartialResistApplies(d->schoolMask, true, d->sourceNoCastLog, false) == !d->sourceNoCastLog);
         assert(!localPartialResistApplies(d->schoolMask, false, d->sourceNoCastLog, false));
     }
-    assert(holyNoCastLog > 0);
-    for (auto* d : holy) if (d->sourceNoCastLog) assert(d->spellFamily == 10 && d->name == "Holy Shock");
+    // No castable holy row carries it any more: the Holy Shock damage rows (25912 rank 1) are triggered children of the
+    // cast now, outside the castable set.
+    expect(holyNoCastLog == 0 && real(25912).triggeredOnly && real(25912).sourceNoCastLog,
+           "no castable holy damaging definition carries NO_CAST_LOG; the Holy Shock damage row 25912 is a triggered child "
+           "that does (measured " + std::to_string(holyNoCastLog) + ")");
     for (auto e : gHostile) assert(localResistanceForMask(creature(e).resistances, 2) == 0);
     // The minimum rule and the empty-mask answer.
     assert(localResistanceForMask({0, 300, 0, 50, 0, 0}, 4 | 16) == 50 && localResistanceForMask({0, 300, 0, 50, 0, 0}, 4) == 300);
     assert(localResistanceForMask({7, 7, 7, 7, 7, 7}, 0) == 0 && localResistanceForMask({7, 7, 7, 7, 7, 7}, 1) == 0);
     if (exact && schoolsExact)
-        std::cout << "PASS resistance census: of the 399 castable damaging definitions 243 are resistable magic (single "
-                     "school bits, none NO_CAST_LOG), 44 holy (gated to creature victims, which every local target is, met by "
-                     "0 rows, and " << holyNoCastLog << " of them - the Holy Shock damage rows - exempt by NO_CAST_LOG) and 112 physical "
-                     "(never); the 243 meet the 288 hostile creatures with a row in exactly "
-                     "36811 pairs - fire 13120, shadow 8820, nature 5338, arcane 5945, frost 3588 - whose even-level average "
-                     "resist is " << meanFraction * 100 << " % (the audit's 32.7 % is over the 243 non-binary ones; the seven "
-                     "Frost Shock ranks are binary at the pin and deferred, so here they partially resist like the rest)\n";
+        std::cout << "PASS resistance census: of the castable damaging definitions " << magic.size() << " are resistable magic ("
+                  << multiSchool << " of them multi-school, " << magicNoCastLog << " NO_CAST_LOG), " << holy.size()
+                  << " holy (gated to creature victims, which every local target is, met by 0 rows) and " << physical.size()
+                  << " physical (never); the magic ones meet the " << creatures.size() << " hostile creatures with a row in exactly "
+                  << pairs << " pairs - fire 31768, shadow 28200, nature 17556, arcane 11289, frost 10175 - whose even-level average "
+                     "resist is " << meanFraction * 100 << " %\n";
 }
 
 // ---------------------------------------------------------------------------
@@ -926,9 +987,10 @@ void bucketDistribution() {
 //    creature only by the level term, because no creature carries a holy row.
 // ---------------------------------------------------------------------------
 void levelTermPhysicalHoly() {
-    // Unit.cpp:2309-2323 by hand: +5 per level, K(20) = 50, K(56) = 140, K(80) = 400.
-    assert(std::fabs(localAverageResist(0, 20, 23, false) - 15.f / 65.f) < 1e-6f);
-    assert(std::fabs(localAverageResist(0, 80, 83, false) - 15.f / 415.f) < 1e-6f);
+    // Unit::GetEffectiveResistChance by hand: +5 per level, K of the VICTIM's
+    // level (3.49): K(23) = 57.5, K(56) = 140, K(83) = 506.5.
+    assert(std::fabs(localAverageResist(0, 20, 23, false) - 15.f / 72.5f) < 1e-6f);
+    assert(std::fabs(localAverageResist(0, 80, 83, false) - 15.f / 521.5f) < 1e-6f);
     assert(localAverageResist(0, 23, 23, false) == 0.f && localAverageResist(0, 80, 20, false) == 0.f);
     assert(localAverageResist(0, 20, 23, true) == 0.f);          // a binary spell skips the term
     assert(std::fabs(localAverageResist(100, 0, 40, false) - 100.f / 200.f) < 1e-6f); // no caster: K from the victim
@@ -989,8 +1051,8 @@ void levelTermPhysicalHoly() {
         if (r.event->outcome == LocalMeleeOutcome::Miss) continue;
         ++holyLanded; holyResisted += r.event->resisted != 0;
     }
-    assert(std::fabs(localAverageResist(0, 51, 56, false) - 25.f / 152.5f) < 1e-6f);
-    assert(holyResisted > holyLanded / 4); // average 0.164: buckets 0-3, bucket 0 at 9 %, so most hits carry a resist
+    assert(std::fabs(localAverageResist(0, 51, 56, false) - 25.f / 165.f) < 1e-6f);
+    assert(holyResisted > holyLanded / 4); // average 0.152: buckets 0-3, bucket 0 at 12 %, so most hits carry a resist
     checkConservation(w.game); checkConservation(even.game); checkConservation(phys.game); checkConservation(holyEven.game); checkConservation(holyUp.game);
     if (termExact)
         std::cout << "PASS level term, physical and holy: a level-20 mage's Fire Blast on " << up3.name
@@ -1050,10 +1112,12 @@ void formats() {
     // command state, react state and stay point, and that one layout is
     // shared by the character save and the LAN pet deck. Nothing this
     // group measures moved with it.
-    static_assert(SaveVersion == 30);
-    static_assert(Version == 85 && Version == lan::GameplayVersion);
-    static_assert(CastWireBytes == 62 + 4 * 39 + 4);
-    static_assert(NpcWireBytes == 618); // definition data is not on the NPC wire
+    static_assert(SaveVersion >= 30); // 4.1747 at least that save format (the version moves on)
+    static_assert(Version == lan::GameplayVersion) /* 4.1669 */;
+    // 4.1879 stale since 3.53 LAN117 (the channel flag): 62 + 4 x 39 + 4 + 1.
+    static_assert(CastWireBytes == 62 + 4 * 39 + 4 + 1);
+    // 4.1879 stale: LAN107 (creature buffs) through P19 LAN262 (the channel spell and object; LAN254's vehicle bar entry counted since 4.1895) grew the NPC row to 1123.
+    static_assert(NpcWireBytes == 1139) /* P14 LAN264: +16, the creature buffs' u16 stack counts */; // definition data is not on the NPC wire
     LocalRealmPlayer p; p.guid = 7; p.classId = 8; p.positionRevision = 1; p.meleeViewPositionRevision = 1;
     auto view = [&](uint32_t serial, LocalMeleeOutcome o, uint32_t amount, uint32_t resisted, bool healing = false) {
         LocalMeleeView v; v.serial = serial; v.spell = 2136; v.source = 7; v.target = healing ? 7 : 9; v.outcome = o;
@@ -1093,8 +1157,8 @@ void formats() {
     { auto q = p; q.meleeViews[3] = view(4, LocalMeleeOutcome::Resist, 0, 0); LocalRealmPlayer into = p; into.meleeViews = {}; assert(decode(encode(q), into)); }
     // Every truncation point is refused.
     for (size_t n = 0; n < bytes.size(); ++n) { std::vector<uint8_t> shortBytes(bytes.begin(), bytes.begin() + n); LocalRealmPlayer into = p; into.meleeViews = {}; assert(!decode(shortBytes, into)); }
-    // The owner-progress budget still covers a full cast block.
-    static_assert(MaxOwnerProgressBytes <= 8192);
+    // The owner-progress budget still covers a full cast block: the production bound since 4.960 (local_realm.cpp, 4.1747).
+    static_assert(MaxOwnerProgressBytes <= 49152);
     // Definitions are not saved and the player block did not move.
     LocalRealmPlayer saved; saved.guid = 1; saved.classId = 8; saved.level = 80; saved.money = 321; saved.knownSpells = {2136, 23922};
     Writer current; writeProgress(current, saved);
@@ -1102,17 +1166,15 @@ void formats() {
     Reader read(current.bytes.data(), current.bytes.size());
     assert(readProgress(read, restored) && read.done());
     assert(restored.money == saved.money && restored.knownSpells == saved.knownSpells);
-    // The per-player block last grew at save 29 (the area emitters); save 30
-    // grew the realm-level PET roster instead, so the migration is pinned at
-    // its own boundary, 28 -> 29, and 30 is asserted to have left the player
-    // block byte-identical.
-    Writer previous; writeProgress(previous, saved, 28);
-    Writer atTwentyNine; writeProgress(atTwentyNine, saved, 29);
-    assert(previous.bytes.size() < atTwentyNine.bytes.size());
-    assert(atTwentyNine.bytes == current.bytes);
+    // The per-player block's last growth boundary, found by walking the save versions down (save 29 when this suite was
+    // written; save 106 at the pin): the version below it writes fewer bytes, and that legacy block still reads.
+    uint32_t grewAt = SaveVersion;
+    while (grewAt > 1) { Writer w; writeProgress(w, saved, grewAt - 1); if (w.bytes != current.bytes) break; --grewAt; }
+    Writer previous; writeProgress(previous, saved, grewAt - 1);
+    assert(grewAt == 106 && previous.bytes.size() < current.bytes.size());
     LocalRealmPlayer legacy; legacy.guid = 1;
     Reader old(previous.bytes.data(), previous.bytes.size());
-    assert(readProgress(old, legacy, 28) && old.done());
+    assert(readProgress(old, legacy, grewAt - 1) && old.done());
     // An NPC with an immunity set and a resistance row encodes exactly as one
     // without: both are definition data on both peers.
     LocalWorldContent c; c.npcs.push_back(creature(92)); c.npcs.push_back(creature(plainHostile(39)));

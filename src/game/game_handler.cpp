@@ -1,12 +1,16 @@
+#include "game/client_request_packets.hpp"
+#include "game/local_inventory_layout.hpp"
 #include "core/release_cache_storage.hpp"
 #include "game/local_regeneration_rates.hpp"
 #include "game/local_forms.hpp"
 #include "game/local_melee.hpp"
 #include "game/local_realm.hpp"
+#include "game/local_arena_team_ui.hpp"
 #include "game/local_chat_client.hpp"
 #include "game/local_realm.hpp"
 #include "game/local_party_client.hpp"
 #include "game/game_handler.hpp"
+#include "game/session_packets.hpp" // 4.1903 parseAllAchievementData
 #include "game/item_text.hpp"
 #include "game/achievement_criteria.hpp"
 #include "game/game_utils.hpp"
@@ -44,6 +48,7 @@
 #include "pipeline/dbc_loader.hpp"
 #include "core/logger.hpp"
 #include "game/protocol_constants.hpp"
+#include "game/calendar_alarm.hpp"
 #include "rendering/animation/animation_ids.hpp"
 #include <glm/gtx/quaternion.hpp>
 #include <algorithm>
@@ -129,6 +134,9 @@ bool GameHandler::connect(const std::string& host,
                           uint32_t build,
                           uint32_t realmId) {
 
+    accountDataTimesRequested_ = false; // 4.1502 asked again on each new connection
+    lastSentZoneId_ = 0;
+    sheathState_ = 0;
     if (sessionKey.size() != 40) {
         LOG_ERROR("Invalid session key size: ", sessionKey.size(), " (expected 40)");
         fail("Invalid session key");
@@ -402,6 +410,8 @@ void GameHandler::updateTaxiAndMountState(float deltaTime) {
 // Gating this on GameHandler's legacy duplicate onTaxiFlight_ flag stranded
 // every route at waypoint zero after taxi handling was extracted.
 updateClientTaxi(deltaTime);
+// CMSG_MOVE_TIME_SKIPPED after a stalled frame (external realm only: no socket in local mode).
+if (movementHandler_ && !localExploration_) movementHandler_->noteFrameTime(deltaTime);
 
 // Update taxi landing cooldown
 if (taxiLandingCooldown_ > 0.0f) {
@@ -584,6 +594,30 @@ void GameHandler::updateTimers(float deltaTime) {
             corpseInRangeAnnounced_ = inRange;
             fireAddonEvent(inRange ? "CORPSE_IN_RANGE" : "CORPSE_OUT_OF_RANGE", {});
         }
+        // the same edge at a dungeon entrance, for a corpse inside the dungeon (no corpse object to reclaim
+        // there, so canReclaimCorpse never holds): CORPSE_IN_INSTANCE, then CORPSE_OUT_OF_RANGE on walking away.
+        bool atEntrance = false;
+        if (releasedSpirit_ && corpseInInstance_ && corpsePositionValid_ && currentMapId_ == corpseMapId_) {
+            const float dx = movementInfo.x - corpseY_, dy = movementInfo.y - corpseX_, dz = movementInfo.z - corpseZ_;
+            atEntrance = dx * dx + dy * dy + dz * dz <= 40.0f * 40.0f;   // canReclaimCorpse's radius and axes
+        }
+        if (atEntrance != corpseInInstanceAnnounced_) {
+            corpseInInstanceAnnounced_ = atEntrance;
+            fireAddonEvent(atEntrance ? "CORPSE_IN_INSTANCE" : "CORPSE_OUT_OF_RANGE", {});
+        }
+    }
+
+    // TABARD_CANSAVE_CHANGED on each change of CanSaveTabardNow's answer while a designer is open: money
+    // earned or spent, a guild rank changed, a save sent or answered.
+    if (const bool canSave = canSaveTabardNow(); canSave != tabardCanSaveAnnounced_) {
+        tabardCanSaveAnnounced_ = canSave;
+        if (tabardDesigner_) fireAddonEvent("TABARD_CANSAVE_CHANGED", {});
+    }
+
+    // entering or leaving a dungeon finder group changes HasLFGRestrictions (PARTY_LFG_RESTRICTED).
+    if (const bool restricted = isLfgInDungeon(); restricted != lfgRestrictedAnnounced_) {
+        lfgRestrictedAnnounced_ = restricted;
+        fireAddonEvent("PARTY_LFG_RESTRICTED", {});
     }
 
     if (pendingMoneyDeltaTimer_ > 0.0f) {
@@ -711,7 +745,14 @@ void GameHandler::updateTimers(float deltaTime) {
 }
 
 void GameHandler::update(float deltaTime) {
+    tickExternalVehicleAim(deltaTime);  // 4.1970 the external vehicle aim while held
     pumpLocalSocial();
+    // Local realms have no WorldSocket. Deliver finder events and instance
+    // ownership here so the original FrameXML can answer before the timeout.
+    if (localExploration_) {
+        updateLocalLfgClientEvents();
+        updateLocalInstanceOwnership();
+    }
     // The char-create callback used to be deferred to here, out of the packet
     // handler and so out of any render pass. It is not any more: the
     // SMSG_CHAR_CREATE handler calls charCreateCallback_ itself, and nothing
@@ -724,6 +765,15 @@ void GameHandler::update(float deltaTime) {
 
     updateNetworking();
     if (!socket) return;  // disconnect() may have been called
+    updateArenaOpponents();   // 4.1895
+    // CALENDAR_EVENT_ALARM fifteen minutes before a calendar event of the player's (calendar_alarm.hpp), looked
+    // at every ten seconds.
+    if ((calendarAlarmTimer_ += deltaTime) >= 10.f) {
+        calendarAlarmTimer_ = 0.f;
+        for (const auto* e : calendarAlarmsDue(calendarData_.events, std::time(nullptr), calendarAlarmed_))
+            fireAddonEvent("CALENDAR_EVENT_ALARM", {e->title, std::to_string(e->eventTime.hour), std::to_string(e->eventTime.minute)});
+    }
+    flushAccountDataUploads(deltaTime); // 4.1497 queued account data slots, two seconds after their last change
 
     // Fallback for CMSG_CHAR_DELETE with no server response: if the server
     // doesn't send SMSG_CHAR_DELETE within 3 seconds, re-request the character
@@ -782,12 +832,30 @@ void GameHandler::update(float deltaTime) {
     // Local mode has no server UNIT_FIELD_FLAGS updates. Publish one edge
     // from the same authority-derived combat state used by local services.
     if(localExploration_) {
+        updateLocalArenaTeamClientEvents();
+        updateLocalBattlegroundClientEvents();
+        updateLocalCalendarClientEvents(); // 4.920
+        updateLocalTicketClientEvents(); // P20
+        updateLocalPlayerEmotes(); updateLocalInspect(); updateLocalQuestPushResults(); updateLocalLogout(); // P20 LAN267
+        updateLocalThreatLists(); updateLocalKillLog(); updateLocalSpellMods(); updateLocalCombatLogs(); updateLocalUnitNotices(); updateLocalLootWindow(); // P20 LAN268, P20 LAN269
+        // the character's own UNIT_FLAG_PVP, as the authority holds it.
+        if(auto* realm=localServiceRealm())if(const auto* self=realm->localPlayer())
+            if(auto entity=entityController_?entityController_->getEntityManager().getEntity(playerGuid):nullptr) {
+                const auto field=fieldIndex(UF::UNIT_FIELD_FLAGS);constexpr uint32_t kUnitFlagPvp=0x00001000u;
+                const uint32_t flags=(entity->getField(field)&~kUnitFlagPvp)|(self->pvpActive?kUnitFlagPvp:0);
+                if(flags!=entity->getField(field)){entity->setField(field,flags);if(addonEventCallback_)addonEventCallback_("UNIT_FACTION",{"player"});}
+            }
         const bool combat=isInCombat();
         if(!localCombatInitialized_||combat!=localCombatState_) {
             if(addonEventCallback_&&(localCombatInitialized_||combat))addonEventCallback_(combat?"PLAYER_REGEN_DISABLED":"PLAYER_REGEN_ENABLED",{});
             localCombatInitialized_=true;localCombatState_=combat;
         }
-    } else localCombatInitialized_=false;
+    } else {
+        localCombatInitialized_=false;localBgEventRevision_=UINT64_MAX;localBgEventOwner_=0;
+        localArenaTeamEventRevision_=UINT64_MAX;localArenaTeamEventOwner_=0;localArenaTeamEventView_={};
+        localArenaRosterEventRevision_=UINT64_MAX;localArenaRosterEventOwner_=0;
+        localArenaTeamRosterRevision_=UINT64_MAX;localArenaTeamRosterRealm_=nullptr;
+    }
 
     // Entering and leaving combat is fired from the update block that carries
     // UNIT_FLAG_IN_COMBAT, in EntityController - not from here.
@@ -1191,6 +1259,9 @@ void GameHandler::setMacroMeta(uint32_t macroId, const std::string& name,
     if (name.empty()) macroNames_.erase(macroId); else macroNames_[macroId] = name;
     if (icon.empty()) macroIcons_.erase(macroId); else macroIcons_[macroId] = icon;
     saveCharacterConfig();
+    // an edited macro rides to the realm's account data (macros-cache.txt of its half), as the reference
+    // client keeps macros on the server.
+    queueAccountDataUpload(macroId <= 36 ? 4u : 5u, serializeMacroSlot(macroId <= 36 ? 4u : 5u));
 }
 
 std::vector<uint32_t> GameHandler::getMacroIds() const {
@@ -1210,6 +1281,7 @@ void GameHandler::setMacroText(uint32_t macroId, const std::string& text) {
     else
         macros_[macroId] = text;
     saveCharacterConfig();
+    queueAccountDataUpload(macroId <= 36 ? 4u : 5u, serializeMacroSlot(macroId <= 36 ? 4u : 5u)); // 4.1497
 }
 
 void GameHandler::saveCharacterConfig() {
@@ -1236,6 +1308,14 @@ void GameHandler::saveCharacterConfig() {
     for (int i = 0; i < ACTION_BAR_SLOTS; i++) {
         out << "action_bar_" << i << "_type=" << static_cast<int>(actionBar[i].type) << "\n";
         out << "action_bar_" << i << "_id=" << actionBar[i].id << "\n";
+    }
+    // 2.89: which talent group the bar above belongs to, and the other group's bar.
+    out << "action_bar_group=" << static_cast<int>(actionBarGroup_) << "\n";
+    if (inactiveActionBarValid_) {
+        for (int i = 0; i < ACTION_BAR_SLOTS; i++) {
+            out << "inactive_bar_" << i << "_type=" << static_cast<int>(inactiveActionBar_[i].type) << "\n";
+            out << "inactive_bar_" << i << "_id=" << inactiveActionBar_[i].id << "\n";
+        }
     }
 
     // Save client-side macro text (escape newlines as \n literal)
@@ -1315,6 +1395,8 @@ void GameHandler::loadCharacterConfig() {
     // values even when the new character has no saved config yet.
     trackedQuestIds_.clear();
     mapVisibleQuestIds_.clear();
+    inactiveActionBarValid_ = false;
+    actionBarGroup_ = 0;
 
     std::string path = getCharacterConfigDir() + "/" + ch->name + ".cfg";
     std::ifstream in(path);
@@ -1324,6 +1406,10 @@ void GameHandler::loadCharacterConfig() {
     std::array<int, ACTION_BAR_SLOTS> types{};
     std::array<uint32_t, ACTION_BAR_SLOTS> ids{};
     bool hasSlots = false;
+    std::array<int, ACTION_BAR_SLOTS> inactiveTypes{};
+    std::array<uint32_t, ACTION_BAR_SLOTS> inactiveIds{};
+    bool hasInactive = false;
+    int savedBarGroup = 0;
     int savedGender = -1;
     int savedUseFemaleModel = -1;
 
@@ -1389,6 +1475,20 @@ void GameHandler::loadCharacterConfig() {
                 if (comma == std::string::npos) break;
                 tqPos = comma + 1;
             }
+        } else if (key == "action_bar_group") {
+            try { const int group = std::stoi(val); if (group == 0 || group == 1) savedBarGroup = group; } catch (...) {}
+        } else if (key.rfind("inactive_bar_", 0) == 0) {
+            const size_t first = 13; // length of "inactive_bar_"
+            const size_t second = key.find('_', first);
+            if (second == std::string::npos) continue;
+            int slot = -1;
+            try { slot = std::stoi(key.substr(first, second - first)); } catch (...) { continue; }
+            if (slot < 0 || slot >= ACTION_BAR_SLOTS) continue;
+            const std::string suffix = key.substr(second + 1);
+            try {
+                if (suffix == "type") { inactiveTypes[slot] = std::stoi(val); hasInactive = true; }
+                else if (suffix == "id") { inactiveIds[slot] = static_cast<uint32_t>(std::stoul(val)); hasInactive = true; }
+            } catch (...) {}
         } else if (key.rfind("action_bar_", 0) == 0) {
             // Parse action_bar_N_type or action_bar_N_id
             size_t firstUnderscore = 11; // length of "action_bar_"
@@ -1444,6 +1544,17 @@ void GameHandler::loadCharacterConfig() {
         }
         LOG_INFO("Character config loaded from ", path);
     }
+    actionBarGroup_ = static_cast<uint8_t>(savedBarGroup);
+    inactiveActionBarValid_ = hasInactive;
+    if (hasInactive) {
+        for (int i = 0; i < ACTION_BAR_SLOTS; i++) {
+            inactiveActionBar_[i] = ActionBarSlot{};
+            if (inactiveTypes[i] >= 0 && inactiveTypes[i] <= 3) inactiveActionBar_[i].type = static_cast<ActionBarSlot::Type>(inactiveTypes[i]);
+            inactiveActionBar_[i].id = inactiveIds[i];
+        }
+    }
+    pushMultiCastSpells(); // 4.366 the saved totem bar
+    fireAddonEvent("UPDATE_MULTI_CAST_ACTIONBAR", {}); // MultiCastActionBarFrame asks HasMultiCastActionBar
 }
 
 void GameHandler::setTransportAttachment(uint64_t childGuid, ObjectType type, uint64_t transportGuid,
@@ -1921,6 +2032,85 @@ void GameHandler::withdrawItem(uint8_t srcBag, uint8_t srcSlot) {
 // Guild Bank System
 // ============================================================
 
+void GameHandler::localGuildBankCommand(uint8_t kind, uint64_t vault, uint32_t amount, const std::string& text) {
+    auto* realm = localAuctionRealm_ ? localAuctionRealm_() : nullptr;
+    if (!realm || kind > 3) return;
+    static constexpr LocalAction actions[] = {LocalAction::GuildBankBuyTab, LocalAction::GuildBankDepositMoney,
+                                              LocalAction::GuildBankWithdrawMoney, LocalAction::GuildBankTabInfo};
+    realm->guildBankCommand(actions[kind], vault, amount, text);
+}
+
+void GameHandler::openLocalSocketing(int equipSlot) {
+    auto* realm = localAuctionRealm_ ? localAuctionRealm_() : nullptr;
+    const auto* p = realm ? realm->localPlayer() : nullptr;
+    if (!p || !inventoryHandler_ || equipSlot < 0 || size_t(equipSlot) >= p->equipment.size()) return;
+    inventoryHandler_->openLocalSocketing(equipSlot, p->equipment[size_t(equipSlot)]);
+}
+
+uint32_t GameHandler::localBackpackItemId(int cell) const {
+    auto* realm = localAuctionRealm_ ? localAuctionRealm_() : nullptr;
+    const auto* p = realm ? realm->localPlayer() : nullptr;
+    if (!p || cell < 0) return 0;
+    auto copy = *p; normalizeLocalInventory(copy);
+    const auto index = localInventoryIndex(copy, uint32_t(cell));
+    return index < copy.inventory.size() ? copy.inventory[index].itemId : 0;
+}
+
+std::array<uint32_t, 3> GameHandler::localSocketEnchantIds(uint64_t guid) const {
+    auto* realm = localAuctionRealm_ ? localAuctionRealm_() : nullptr;
+    const auto* p = realm ? realm->localPlayer() : nullptr;
+    if (!p || (guid & ~uint64_t(0xFF)) != InventoryHandler::kLocalSocketItemGuidBase) return {};
+    const size_t slot = size_t(guid & 0xFF);
+    if (slot >= p->equipment.size() || !p->equipment[slot]) return {};
+    auto skip = std::count(p->equipment.begin(), p->equipment.begin() + long(slot), p->equipment[slot]);
+    for (const auto& s : p->inventory) if (s.itemId == p->equipment[slot] && s.count) { if (!skip) return s.instance.socketEnchantIds; --skip; }
+    return {};
+}
+
+bool GameHandler::localSocketPrismatic(uint64_t guid) const {
+    auto* realm = localAuctionRealm_ ? localAuctionRealm_() : nullptr;
+    const auto* p = realm ? realm->localPlayer() : nullptr;
+    if (!localExploration_ || !p || (guid & ~uint64_t(0xFF)) != InventoryHandler::kLocalSocketItemGuidBase) return false;
+    const size_t slot = size_t(guid & 0xFF);
+    if (slot >= p->equipment.size() || !p->equipment[slot]) return false;
+    auto skip = std::count(p->equipment.begin(), p->equipment.begin() + long(slot), p->equipment[slot]);
+    for (const auto& s : p->inventory) if (s.itemId == p->equipment[slot] && s.count) { if (!skip) return s.instance.prismaticEnchantId != 0; --skip; }
+    return false;
+}
+
+void GameHandler::localSocketGems(int equipSlot, const std::array<uint32_t, 3>& gems) {
+    auto* realm = localAuctionRealm_ ? localAuctionRealm_() : nullptr;
+    if (realm && equipSlot >= 0) realm->socketGems(uint32_t(equipSlot), gems);
+}
+
+void GameHandler::localEquipmentSetCommand(uint8_t kind, uint32_t index, const std::string& name, const std::string& icon) {
+    auto* realm = localAuctionRealm_ ? localAuctionRealm_() : nullptr;
+    if (!realm) return;
+    if (kind == 0) realm->saveEquipmentSet(index, name, icon, 0);
+    else if (kind == 1) realm->deleteEquipmentSet(index);
+    else if (kind == 2) realm->useEquipmentSet(index);
+}
+
+void GameHandler::localLootRollVote(uint32_t roll, uint8_t vote) {
+    auto* realm = localAuctionRealm_ ? localAuctionRealm_() : nullptr;
+    if (realm) realm->lootRollVote(roll, vote); // 4.981 ROLL_DISENCHANT (3) where the roll offers it
+}
+
+void GameHandler::localGuildBankItem(bool deposit, uint8_t tab, uint8_t slot, uint8_t cell, uint32_t item, uint32_t count) {
+    auto* realm = localAuctionRealm_ ? localAuctionRealm_() : nullptr;
+    const auto* p = realm ? realm->localPlayer() : nullptr;
+    const uint64_t vault = inventoryHandler_ ? inventoryHandler_->guildBankerGuid() : 0;
+    if (!p || !vault) return;
+    if (deposit) {
+        auto copy = *p; normalizeLocalInventory(copy);
+        const auto index = localInventoryIndex(copy, cell);
+        if (index >= copy.inventory.size()) return;
+        item = copy.inventory[index].itemId;
+    }
+    realm->guildBankItem(deposit ? LocalAction::GuildBankDepositItem : LocalAction::GuildBankWithdrawItem, vault, item, cell,
+                         uint32_t(tab) << 8 | slot, count);
+}
+
 void GameHandler::openGuildBank(uint64_t guid) {
     if (inventoryHandler_) inventoryHandler_->openGuildBank(guid);
 }
@@ -2030,6 +2220,15 @@ void GameHandler::auctionSellItem(int backpackIndex, uint32_t bid,
     if (inventoryHandler_) inventoryHandler_->auctionSellItem(backpackIndex, bid, buyout, duration);
 }
 
+void GameHandler::auctionMultisell(uint64_t itemGuid, uint32_t itemId, uint32_t stackCount, uint32_t numStacks,
+                                   uint32_t bid, uint32_t buyout, uint32_t duration) {
+    if (inventoryHandler_) inventoryHandler_->auctionMultisell(itemGuid, itemId, stackCount, numStacks, bid, buyout, duration);
+}
+
+void GameHandler::cancelAuctionMultisell() {
+    if (inventoryHandler_) inventoryHandler_->cancelAuctionMultisell();
+}
+
 void GameHandler::auctionSellItemByGuid(uint64_t itemGuid, uint32_t stackCount, uint32_t bid,
                                         uint32_t buyout, uint32_t duration) {
     if (localExploration_) {
@@ -2100,6 +2299,14 @@ void GameHandler::queryItemText(uint64_t itemGuid) {
 // ---------------------------------------------------------------------------
 
 void GameHandler::acceptSharedQuest() {
+    // P20 LAN267 CMSG_QUEST_CONFIRM_ACCEPT on a local realm: the authority's party-accept request (questShareConfirm).
+    if (auto* realm = localServiceRealm()) {
+        if (const auto* p = realm->localPlayer(); p && p->questShareId && p->questShareConfirm) {
+            const uint32_t quest = p->questShareId;
+            if (realm->answerQuestShare(quest, true)) setQuestTracked(quest, true);
+        }
+        return;
+    }
     if (questHandler_) questHandler_->acceptSharedQuest();
 }
 
@@ -2117,10 +2324,13 @@ void GameHandler::handleSummonRequest(network::Packet& packet) {
 }
 
 void GameHandler::acceptSummon() {
+    // the local realm's Meeting Stone Summon (CMSG_SUMMON_RESPONSE).
+    if (auto* realm = localServiceRealm()) { realm->answerSummon(true); pendingSummonRequest_ = false; return; }
     if (socialHandler_) socialHandler_->acceptSummon();
 }
 
 void GameHandler::declineSummon() {
+    if (auto* realm = localServiceRealm()) { realm->answerSummon(false); pendingSummonRequest_ = false; return; }
     if (socialHandler_) socialHandler_->declineSummon();
 }
 
@@ -2332,7 +2542,10 @@ float GameHandler::getManaRegenFromSpirit() const {
 }
 
 float GameHandler::getCombatRatingBonus(int cr) const {
-    if(const auto* realm=localServiceRealm())if(const auto* p=realm->localPlayer())return localMeleeRatingBonus(*p,realm->content(),cr);
+    if(const auto* realm=localServiceRealm())if(const auto* p=realm->localPlayer()) {
+        if(cr>=14&&cr<=16)return realm->humanResilienceBonus(*p,unsigned(cr-14)).value_or(0.f);
+        return localMeleeRatingBonus(*p,realm->content(),cr);
+    }
     const uint8_t pclass = getPlayerClass();
     uint32_t level = getPlayerLevel();
     constexpr uint32_t kGtMaxLevel = 100, kGtMaxRating = 32;
@@ -2388,6 +2601,13 @@ std::string GameHandler::getFormattedTitleFor(uint32_t bit,
 
 void GameHandler::sendSetTitle(int32_t bit) {
     if (!isInWorld()) return;
+    if (auto* realm = localServiceRealm()) {   // 4.878
+        if (realm->setTitle(bit > 0 ? uint32_t(bit) : 0u)) {
+            chosenTitleBit_ = bit > 0 ? bit : -1;
+            fireAddonEvent("UNIT_NAME_UPDATE", {"player"});   // 4.1939 as PLAYER_CHOSEN_TITLE's update does
+        }
+        return;
+    }
     auto packet = SetTitlePacket::build(bit);
     socket->send(packet);
     chosenTitleBit_ = bit;
@@ -2542,11 +2762,41 @@ const std::vector<GameHandler::CurrencyType>& GameHandler::getCurrencyTypes() {
         CurrencyType c;
         c.id     = dbc->getUInt32(i, 0);
         c.itemId = dbc->getUInt32(i, 1);
+        if (dbc->getFieldCount() >= 4) { c.categoryId = dbc->getUInt32(i, 2); c.bitIndex = dbc->getUInt32(i, 3); }
         if (c.id == 0 || c.itemId == 0) continue;
         currencyTypes_.push_back(c);
     }
-    LOG_INFO("Currency: ", currencyTypes_.size(), " types from CurrencyTypes.dbc");
+    // CurrencyCategory.dbc: id, flags, the localized name.
+    if (auto categories = am->loadDBC("CurrencyCategory.dbc"); categories && categories->isLoaded() && categories->getFieldCount() >= 3) {
+        for (uint32_t i = 0; i < categories->getRecordCount(); ++i) {
+            CurrencyCategory c;
+            c.id = categories->getUInt32(i, 0);
+            c.flags = categories->getUInt32(i, 1);
+            c.name = categories->getString(i, 2);
+            if (c.id) currencyCategories_.push_back(std::move(c));
+        }
+    }
+    LOG_INFO("Currency: ", currencyTypes_.size(), " types from CurrencyTypes.dbc, ", currencyCategories_.size(), " categories");
     return currencyTypes_;
+}
+
+const std::vector<GameHandler::CurrencyCategory>& GameHandler::getCurrencyCategories() {
+    getCurrencyTypes(); // the one latch loads both
+    return currencyCategories_;
+}
+
+uint64_t GameHandler::localKnownCurrencies() const {
+    const auto* realm = localServiceRealm();
+    const auto* p = realm ? realm->localPlayer() : nullptr;
+    return p ? p->knownCurrencies : 0;
+}
+
+uint32_t GameHandler::localCurrencyPoints(uint32_t itemId) const {
+    // Player.h ITEM_HONOR_POINTS_ID / ITEM_ARENA_POINTS_ID: PLAYER_FIELD_HONOR_CURRENCY / _ARENA_CURRENCY.
+    const auto* realm = localServiceRealm();
+    const auto* p = realm ? realm->localPlayer() : nullptr;
+    if (!p) return 0;
+    return itemId == 43308 ? p->honorPoints : itemId == 43307 ? p->arenaPoints : 0;
 }
 
 // Achievement.dbc field 38 is the category. It is not in the layout file, but
@@ -2560,12 +2810,25 @@ void GameHandler::ensureGlyphPropertiesLoaded() {
     if (!am || !am->isInitialized()) return;
     glyphPropertiesLoaded_ = true;
 
+    // 2.89: GlyphSlot.dbc's six sockets by Order (Player::InitGlyphsForLevel),
+    // with the type each takes, so the glyph frame knows major from minor.
+    if (auto slots = am->loadDBC("GlyphSlot.dbc"); slots && slots->isLoaded() && slots->getFieldCount() >= 3) {
+        for (uint32_t i = 0; i < slots->getRecordCount(); ++i) {
+            const uint32_t order = slots->getUInt32(i, 2);
+            if (order >= 1 && order <= MAX_GLYPH_SLOTS) glyphSocketTypes_[order - 1] = static_cast<uint8_t>(slots->getUInt32(i, 1));
+        }
+    }
     auto dbc = am->loadDBC("GlyphProperties.dbc");
+    {
+        auto slotDbc = am->loadDBC("GlyphSlot.dbc");
+        glyphSockets_.load(slotDbc.get(), dbc.get());   // 4.1895
+    }
     if (!dbc || !dbc->isLoaded() || dbc->getFieldCount() < 2) return;
     for (uint32_t i = 0; i < dbc->getRecordCount(); ++i) {
         const uint32_t id = dbc->getUInt32(i, 0);
         const uint32_t spellId = dbc->getUInt32(i, 1);
         if (id != 0 && spellId != 0) glyphSpellCache_[id] = spellId;
+        if (id != 0 && dbc->getFieldCount() >= 3) glyphTypeCache_[id] = static_cast<uint8_t>(dbc->getUInt32(i, 2));
     }
     LOG_INFO("Glyphs: ", glyphSpellCache_.size(), " properties mapped to spells");
 }
@@ -2731,27 +2994,13 @@ void GameHandler::handleAllAchievementData(network::Packet& packet) {
     earnedAchievements_.clear();
     achievementDates_.clear();
 
-    // Parse achievement entries (id + packedDate pairs, sentinel 0xFFFFFFFF)
-    while (packet.hasRemaining(4)) {
-        uint32_t id = packet.readUInt32();
-        if (id == 0xFFFFFFFF) break;
-        if (!packet.hasRemaining(4)) break;
-        uint32_t date = packet.readUInt32();
-        earnedAchievements_.insert(id);
-        achievementDates_[id] = date;
-    }
-
-    // Parse the criteria block: records until an id of -1. The record's shape
-    // is in readCriteriaProgressTail, which SMSG_CRITERIA_UPDATE reads with too
-    // - the server builds both from the same lines.
+    // parseAllAchievementData (session_packets.cpp): the earned list, then the criteria records, each ended by
+    // -1 (AchievementMgr::BuildAllDataPacket). A record cut short keeps the ones before it.
+    AchievementDataBlock block;
+    parseAllAchievementData(packet, block);
+    for (const auto& [id, date] : block.earned) { earnedAchievements_.insert(id); achievementDates_[id] = date; }
     criteriaProgress_.clear();
-    while (packet.hasRemaining(4)) {
-        uint32_t id = packet.readUInt32();
-        if (id == 0xFFFFFFFF) break;
-        CriteriaProgressRecord rec;
-        if (!readCriteriaProgressTail(packet, rec)) break;
-        criteriaProgress_[id] = rec.counter;
-    }
+    for (const auto& rec : block.criteria) criteriaProgress_[rec.criteriaId] = rec.counter;
 
     LOG_INFO("SMSG_ALL_ACHIEVEMENT_DATA: loaded ", earnedAchievements_.size(),
              " achievements, ", criteriaProgress_.size(), " criteria");
@@ -2868,13 +3117,17 @@ void GameHandler::setWatchedFactionId(uint32_t factionId) {
         uint32_t rl = getRepListIdByFactionId(factionId);
         if (rl != 0xFFFFFFFFu) repListId = static_cast<int32_t>(rl);
     }
-    network::Packet pkt(wireOpcode(Opcode::CMSG_SET_WATCHED_FACTION));
-    pkt.writeUInt32(static_cast<uint32_t>(repListId));
+    network::Packet pkt = request::setWatchedFaction(repListId);
     socket->send(pkt);
     LOG_DEBUG("CMSG_SET_WATCHED_FACTION: repListId=", repListId, " (factionId=", factionId, ")");
 }
 
 void GameHandler::setFactionAtWar(uint32_t repListId, bool atWar) {
+    // the local realm's ReputationMgr::SetAtWar for the row's faction.
+    if (localExploration_) if (auto* realm = localAuctionRealm_ ? localAuctionRealm_() : nullptr) {
+        for (const auto& e : reputationList_) if (e.reputationIndex == repListId) { realm->setFactionFlag(e.factionId, FACTION_FLAG_AT_WAR, atWar); break; }
+        return;
+    }
     if (repListId >= initialFactions_.size()) return;
     // The server forbids declaring war on some factions; don't fight the flag.
     if (atWar && isFactionPeaceForced(repListId)) return;
@@ -2883,23 +3136,23 @@ void GameHandler::setFactionAtWar(uint32_t repListId, bool atWar) {
     else       initialFactions_[repListId].flags &= ~FACTION_FLAG_AT_WAR;
     if (!isInWorld() || !socket) return;
     // CMSG_SET_FACTION_ATWAR: uint32 repListId + uint8 flag
-    network::Packet pkt(wireOpcode(Opcode::CMSG_SET_FACTION_ATWAR));
-    pkt.writeUInt32(repListId);
-    pkt.writeUInt8(atWar ? 1u : 0u);
+    network::Packet pkt = request::setFactionAtWar(repListId, atWar);
     socket->send(pkt);
     LOG_DEBUG("CMSG_SET_FACTION_ATWAR: repListId=", repListId, " atWar=", atWar);
 }
 
 void GameHandler::setFactionInactive(uint32_t repListId, bool inactive) {
+    if (localExploration_) if (auto* realm = localAuctionRealm_ ? localAuctionRealm_() : nullptr) { // 4.1001
+        for (const auto& e : reputationList_) if (e.reputationIndex == repListId) { realm->setFactionFlag(e.factionId, FACTION_FLAG_INACTIVE, inactive); break; }
+        return;
+    }
     if (repListId >= initialFactions_.size()) return;
     // No SMSG confirmation is sent for inactive, so update the local flag directly.
     if (inactive) initialFactions_[repListId].flags |=  FACTION_FLAG_INACTIVE;
     else          initialFactions_[repListId].flags &= ~FACTION_FLAG_INACTIVE;
     if (!isInWorld() || !socket) return;
     // CMSG_SET_FACTION_INACTIVE: uint32 repListId + uint8 flag
-    network::Packet pkt(wireOpcode(Opcode::CMSG_SET_FACTION_INACTIVE));
-    pkt.writeUInt32(repListId);
-    pkt.writeUInt8(inactive ? 1u : 0u);
+    network::Packet pkt = request::setFactionInactive(repListId, inactive);
     socket->send(pkt);
     LOG_DEBUG("CMSG_SET_FACTION_INACTIVE: repListId=", repListId, " inactive=", inactive);
 }
@@ -3023,11 +3276,11 @@ std::string GameHandler::getMapName(uint32_t mapId) const {
 }
 
 void GameHandler::sendOptOutOfLoot(bool optOut) {
+    if (auto* realm = localServiceRealm()) { realm->setOptOutOfLoot(optOut); return; } // 4.1041
     if (!isInWorld() || !getSocket()) return;
     // One uint32, one or zero. The server keeps the state and never sends it
     // back, which is why the interface remembers its own copy.
-    network::Packet packet(wireOpcode(Opcode::CMSG_OPT_OUT_OF_LOOT));
-    packet.writeUInt32(optOut ? 1u : 0u);
+    network::Packet packet = request::optOutOfLoot(optOut);
     getSocket()->send(packet);
     LOG_INFO("CMSG_OPT_OUT_OF_LOOT: ", optOut ? "opting out" : "opting in");
 }
@@ -3056,8 +3309,54 @@ const std::vector<GuildBankLogEntry>& GameHandler::getGuildBankLog(uint8_t tab) 
     return socialHandler_ ? socialHandler_->getGuildBankLog(tab) : empty;
 }
 
+void GameHandler::requestChannelDisplayList(const std::string& channel) {
+    if (chatHandler_) chatHandler_->requestChannelDisplayList(channel);
+}
+
+void GameHandler::setChannelWatch(const std::string& channel) {
+    if (chatHandler_) chatHandler_->setChannelWatch(channel);
+}
+
+void GameHandler::clearChannelWatch() {
+    if (chatHandler_) chatHandler_->clearChannelWatch();
+}
+
+// P20 CMSG_BUG - AzerothCore MiscHandler.cpp HandleBugOpcode stores type and content in the bugreport table; the type
+// names which of the help frame's two forms sent it.
+void GameHandler::submitBugReport(bool suggestion, const std::string& text) {
+    if (state != WorldState::IN_WORLD || !socket || text.empty()) return;
+    network::Packet packet = request::bugReport(suggestion, text, suggestion ? "Suggestion" : "Bug");
+    socket->send(packet);
+    addSystemChatMessage(suggestion ? "Your suggestion has been submitted." : "Your bug report has been submitted.");
+}
+
+// P20 CMSG_EMOTE - AzerothCore ChatHandler.cpp HandleEmoteOpcode drops every id but EMOTE_ONESHOT_NONE and
+// EMOTE_ONESHOT_WAVE ("the only emotes hardcoded in client"), a spectator's and a dead player's, then
+// Unit::HandleEmoteCommand relays SMSG_EMOTE to the set.
+void GameHandler::sendClientEmote(uint32_t emoteId) {
+    if (emoteId != 0 && emoteId != 3) return;
+    if (state != WorldState::IN_WORLD || !socket || isLocalExploration()) return;
+    network::Packet packet = request::emote(emoteId);
+    socket->send(packet);
+}
+
+void GameHandler::noteSelfOneShotEmote(bool playing) {
+    selfOneShotEmoteUntil_ = playing ? std::chrono::steady_clock::now() + std::chrono::seconds(5)
+                                     : std::chrono::steady_clock::time_point{};
+}
+
+bool GameHandler::takeSelfOneShotEmote() {
+    const bool playing = std::chrono::steady_clock::now() < selfOneShotEmoteUntil_;
+    selfOneShotEmoteUntil_ = {};
+    return playing;
+}
+
 void GameHandler::requestChannelList(const std::string& channel) {
     if (chatHandler_) chatHandler_->requestChannelList(channel);
+}
+
+void GameHandler::requestChannelMemberCount(const std::string& channel) {
+    if (chatHandler_) chatHandler_->requestChannelMemberCount(channel);
 }
 
 const std::vector<ChannelMember>&
@@ -3313,6 +3612,28 @@ void GameHandler::rebuildCompanions() const {
              critterSpells_.size(), " critters from ", known.size(), " known spells");
 }
 
+std::array<uint32_t,10> GameHandler::localOverrideSpells() const {
+    std::array<uint32_t,10> spells{};
+    const auto* realm=localServiceRealm();const auto* player=realm?realm->localPlayer():nullptr;
+    if(!player||player->dead||!player->overrideSpellsId)return spells;
+    // OverrideSpellData.dbc: ID, Spells[10], Flags - cached per row (the file does not change).
+    static std::unordered_map<uint32_t,std::array<uint32_t,10>> rows;
+    if(const auto it=rows.find(player->overrideSpellsId);it!=rows.end())return it->second;
+    auto* am=services_.assetManager;
+    if(am&&am->isInitialized())if(auto dbc=am->loadDBC("OverrideSpellData.dbc");dbc&&dbc->isLoaded())
+        for(uint32_t row=0;row<dbc->getRecordCount();++row) {
+            if(dbc->getUInt32(row,0)!=player->overrideSpellsId)continue;
+            for(uint32_t i=0;i<10;++i)spells[i]=dbc->getUInt32(row,1+i);
+            break;
+        }
+    rows[player->overrideSpellsId]=spells;
+    return spells;
+}
+bool GameHandler::localOverrideBarActive() const {
+    const auto spells=localOverrideSpells();
+    return std::any_of(spells.begin(),spells.end(),[](uint32_t s){return s!=0;});
+}
+
 uint32_t GameHandler::getBonusActionBarOffset() const {
     if(auto* realm=localServiceRealm())if(const auto* player=realm->localPlayer())if(const auto* f=localActiveForm(*player))return f->bar;
     const uint8_t form = shapeshiftFormId_;
@@ -3521,18 +3842,42 @@ void GameHandler::setWhoToUI(bool toUI) {
 }
 
 const std::array<GameHandler::BgQueueSlot, 3>& GameHandler::getBgQueues() const {
+    if (refreshLocalBattlegroundQueues()) return localBgUiQueues_;
     if (socialHandler_) return socialHandler_->getBgQueues();
     static const std::array<BgQueueSlot, 3> empty{};
     return empty;
 }
 
 const std::vector<GameHandler::AvailableBgInfo>& GameHandler::getAvailableBgs() const {
+    if (const auto* realm = localServiceRealm()) {
+        localBgAvailable_.clear();
+        const auto& view = realm->battlegroundView();
+        const auto npc=getLocalBattlemasterGuid();
+        // A withdrawn/out-of-range dialog is not an unrestricted queue list.
+        if(localBgBattlemasterGuid_ && !npc)return localBgAvailable_;
+        const auto offered = npc ? realm->battlegroundProfilesForNpc(npc) : std::vector<uint32_t>{};
+        for (const auto& p : realm->battlegroundProfiles()) if ((!p.arena || (npc && p.id==localBgRequestedProfile_)) &&
+            (!localBgRequestedProfile_ || p.id == localBgRequestedProfile_) &&
+            (!npc || std::find(offered.begin(),offered.end(),p.id)!=offered.end())) {
+            AvailableBgInfo v; v.bgTypeId = p.id;
+            v.minLevel = p.brackets.front().minLevel; v.maxLevel = p.brackets.back().maxLevel;
+            for (const auto& q : view.slots) if (q.profile == p.id) v.isRegistered = true;
+            localBgAvailable_.push_back(std::move(v));
+        }
+        return localBgAvailable_;
+    }
     if (socialHandler_) return socialHandler_->getAvailableBgs();
     static const std::vector<AvailableBgInfo> empty;
     return empty;
 }
 
 const GameHandler::BgScoreboardData* GameHandler::getBgScoreboard() const {
+    if(localExploration_) {
+        const auto* realm=localServiceRealm();
+        const auto view=realm?realm->arenaScoreView():LocalArenaScoreView{};
+        if(!validLocalArenaScoreView(view)){localArenaScoreboard_={};return nullptr;}
+        localArenaScoreboard_=localArenaScoreboard(view);return &localArenaScoreboard_;
+    }
     return socialHandler_ ? socialHandler_->getBgScoreboard() : nullptr;
 }
 
@@ -3665,27 +4010,131 @@ void GameHandler::requestItemRefundInfo(uint64_t itemGuid) {
     if (itemGuid == 0) return;
     if (getState() != WorldState::IN_WORLD || !getSocket()) return;
     if (!itemRefundAsked_.insert(itemGuid).second) return;   // asked already
-    network::Packet packet(wireOpcode(Opcode::CMSG_ITEM_REFUND_INFO));
-    packet.writeUInt64(itemGuid);
+    network::Packet packet = request::itemRefundInfo(itemGuid);
     getSocket()->send(packet);
 }
 
 void GameHandler::refundItem(uint64_t itemGuid) {
     if (itemGuid == 0) return;
     if (getState() != WorldState::IN_WORLD || !getSocket()) return;
-    network::Packet packet(wireOpcode(Opcode::CMSG_ITEM_REFUND));
-    packet.writeUInt64(itemGuid);
+    network::Packet packet = request::itemRefund(itemGuid);
     getSocket()->send(packet);
 }
 
 void GameHandler::resolveGMResponse() {
-    if (getState() != WorldState::IN_WORLD || !getSocket()) return;
+    if ((getState() != WorldState::IN_WORLD || !getSocket()) && !localServiceRealm()) return;
+    // reviewed: AC WorldSession::HandleGMResponseResolve reads nothing.
     network::Packet packet(wireOpcode(Opcode::CMSG_GMRESPONSE_RESOLVE));
+    if (sendLocalTicketRequest(uint8_t(LocalTicketRequest::Resolve), packet.getData())) return; // P20 the local ticket queue
     getSocket()->send(packet);
+}
+
+uint32_t GameHandler::combatLogUnitFlags(uint64_t guid) {
+    if (guid == 0) return 0;
+    const bool isMe = guid == getPlayerGuid();
+    const bool isPet = guid == getPetGuid();
+    bool inGroup = false;
+    if (!isMe && !isPet && isInGroup())
+        for (const auto& m : getPartyData().members) inGroup |= m.guid == guid;
+    // High GUID 0x0000 is a player; 0xF13x a creature or vehicle, 0xF14x a pet.
+    const bool isPlayer = (guid >> 48) == 0;
+    const bool raid = inGroup && groupIsRaid(getPartyData().groupType);
+    return CombatLogStore::unitFlags(isMe, isPet, inGroup && !raid, inGroup && raid, !isMe && !isPet && !inGroup, isPlayer);
+}
+
+void GameHandler::updateArenaOpponents() {
+    auto notify = [this](const std::string& unit, const char* reason) {
+        fireAddonEvent("ARENA_OPPONENT_UPDATE", {unit, reason});
+    };
+    if (!isArenaMap(currentMapId_)) {
+        if (arenaOpponents_.count()) arenaOpponents_.clear(notify);
+        return;
+    }
+    std::vector<uint64_t> hostile;
+    for (const auto& [guid, entity] : getEntityManager().getEntities()) {
+        if (!entity || entity->getType() != ObjectType::PLAYER || guid == getPlayerGuid()) continue;
+        if (auto unit = std::dynamic_pointer_cast<Unit>(entity); unit && unit->isHostile()) hostile.push_back(guid);
+    }
+    std::sort(hostile.begin(), hostile.end());   // a stable order for the first frame of a match
+    arenaOpponents_.refresh(hostile, notify);
+}
+
+std::vector<BattlefieldVehicles::Info> GameHandler::battlefieldVehicles() {
+    // Wintergrasp is an open-world battlefield on Northrend (zone 4197); the others are battlegrounds.
+    const bool wintergrasp = currentMapId_ == 571 && getWorldStateZoneId() == 4197;
+    if (!wintergrasp && !isBattlegroundMap(currentMapId_)) return {};
+    if (!battlefieldVehiclesLoaded_) {
+        auto* am = services_.assetManager;
+        if (am && am->isInitialized()) {
+            battlefieldVehiclesLoaded_ = true;
+            auto dbc = am->loadDBCOptional("Vehicle.dbc");
+            battlefieldVehicles_.load(dbc.get());
+        }
+    }
+    std::vector<BattlefieldVehicles::Unit> units;
+    uint64_t playerVehicle = 0;
+    for (const auto& [guid, entity] : getEntityManager().getEntities()) {
+        auto unit = std::dynamic_pointer_cast<Unit>(entity);
+        if (!unit || !unit->getVehicleId()) continue;
+        BattlefieldVehicles::Unit u;
+        u.guid = guid; u.vehicleId = unit->getVehicleId();
+        u.x = unit->getX(); u.y = unit->getY(); u.orientation = unit->getOrientation();
+        u.name = unit->getName(); u.unitFlags = unit->getUnitFlags(); u.health = unit->getHealth();
+        const uint64_t charmedBy = uint64_t(unit->getField(fieldIndex(UF::UNIT_FIELD_CHARMEDBY))) |
+                                   (uint64_t(unit->getField(fieldIndex(UF::UNIT_FIELD_CHARMEDBY) + 1)) << 32);
+        if (charmedBy && charmedBy == getPlayerGuid()) playerVehicle = guid;
+        units.push_back(std::move(u));
+    }
+    return battlefieldVehicles_.list(units, playerVehicle);
+}
+
+void GameHandler::arenaUnitDestroyed(uint64_t guid) {
+    arenaOpponents_.destroyed(guid, [this](const std::string& unit, const char* reason) {
+        fireAddonEvent("ARENA_OPPONENT_UPDATE", {unit, reason});
+    });
+}
+
+TokenList& GameHandler::tokenList() {
+    if (!tokenCategoriesLoaded_) {
+        auto* am = services_.assetManager;
+        if (am && am->isInitialized()) {
+            tokenCategoriesLoaded_ = true;
+            auto dbc = am->loadDBCOptional("CurrencyCategory.dbc");
+            tokenList_.loadCategories(dbc.get());
+        }
+    }
+    return tokenList_;
+}
+
+GmSurvey& GameHandler::gmSurvey() {
+    if (!gmSurveyLoaded_) {
+        auto* am = services_.assetManager;
+        if (am && am->isInitialized()) {
+            gmSurveyLoaded_ = true;
+            auto current = am->loadDBCOptional("GMSurveyCurrentSurvey.dbc");
+            auto surveys = am->loadDBCOptional("GMSurveySurveys.dbc");
+            auto questions = am->loadDBCOptional("GMSurveyQuestions.dbc");
+            auto answers = am->loadDBCOptional("GMSurveyAnswers.dbc");
+            gmSurvey_.load(current.get(), surveys.get(), questions.get(), answers.get());
+        }
+    }
+    return gmSurvey_;
+}
+
+void GameHandler::submitGmSurvey() {
+    auto& survey = gmSurvey();
+    if (!survey.loaded()) return;
+    if (getState() == WorldState::IN_WORLD && getSocket()) {
+        // AzerothCore WorldSession::HandleGMSurveySubmit: mainSurvey, (id, rank, comment)... 0, comment.
+        network::Packet packet = request::gmSurveySubmit(survey.buildSubmit());
+        getSocket()->send(packet);
+    }
+    survey.clearAnswers();
 }
 
 void GameHandler::renamePetition(uint64_t petitionGuid, const std::string& newName) {
     if (petitionGuid == 0 || newName.empty()) return;
+    if (auto* realm = localServiceRealm()) { realm->petitionCommand(LocalAction::PetitionRename, 0, uint32_t(petitionGuid), newName); return; } // 4.962
     if (getState() != WorldState::IN_WORLD || !getSocket()) return;
     // MSG_, not CMSG_: the server answers on the same opcode with the name it
     // accepted, which is why the interface does not redraw from its own text.
@@ -3697,33 +4146,90 @@ void GameHandler::renamePetition(uint64_t petitionGuid, const std::string& newNa
 
 void GameHandler::removeGlyphFromSocket(uint32_t slot) {
     if (slot >= MAX_GLYPH_SLOTS) return;
+    if (auto* realm = localServiceRealm()) {
+        if (!realm->removeGlyph(static_cast<uint8_t>(slot))) raiseUiError(realm->actionStatus());
+        return;
+    }
     if (getState() != WorldState::IN_WORLD || !getSocket()) return;
-    network::Packet packet(wireOpcode(Opcode::CMSG_REMOVE_GLYPH));
-    packet.writeUInt32(slot);
+    network::Packet packet = request::removeGlyph(slot);
     getSocket()->send(packet);
 }
 
 void GameHandler::acceptArenaTeamInvite() {
+    if(auto* realm=localServiceRealm();realm&&realm->ready()) {
+        const auto& view=realm->arenaTeamView();
+        if(!view.invitations.empty()) {
+            LocalArenaTeamRequest request;request.action=LocalArenaTeamAction::Accept;
+            request.inviteId=view.invitations.front().id;
+            if(!realm->arenaTeamCommand(request))raiseUiError(realm->actionStatus());
+        }
+        return;
+    }
     if (socialHandler_) socialHandler_->acceptArenaTeamInvite();
 }
 
 void GameHandler::declineArenaTeamInvite() {
+    if(auto* realm=localServiceRealm();realm&&realm->ready()) {
+        const auto& view=realm->arenaTeamView();
+        if(!view.invitations.empty()) {
+            LocalArenaTeamRequest request;request.action=LocalArenaTeamAction::Decline;
+            request.inviteId=view.invitations.front().id;
+            if(!realm->arenaTeamCommand(request))raiseUiError(realm->actionStatus());
+        }
+        return;
+    }
     if (socialHandler_) socialHandler_->declineArenaTeamInvite();
 }
 
+void GameHandler::createArenaTeam(uint8_t type,const std::string& name) {
+    auto* realm=localServiceRealm();
+    if(!realm||!realm->ready())return;
+    LocalArenaTeamRequest request;request.action=LocalArenaTeamAction::Create;
+    request.type=type;request.name=name;
+    if(!realm->arenaTeamCommand(request))raiseUiError(realm->actionStatus());
+}
+
 void GameHandler::arenaTeamInvite(uint32_t teamId, const std::string& name) {
+    if(auto* realm=localServiceRealm();realm&&realm->ready()) {
+        LocalArenaTeamRequest request;request.action=LocalArenaTeamAction::Invite;
+        request.teamId=teamId;request.target=realm->partyPlayerByName(name);
+        if(!request.target||!realm->arenaTeamCommand(request))raiseUiError(realm->actionStatus());
+        return;
+    }
     if (socialHandler_) socialHandler_->arenaTeamInvite(teamId, name);
 }
 void GameHandler::arenaTeamLeave(uint32_t teamId) {
+    if(auto* realm=localServiceRealm();realm&&realm->ready()) {
+        LocalArenaTeamRequest request;request.action=LocalArenaTeamAction::Leave;request.teamId=teamId;
+        if(!realm->arenaTeamCommand(request))raiseUiError(realm->actionStatus());
+        return;
+    }
     if (socialHandler_) socialHandler_->arenaTeamLeave(teamId);
 }
 void GameHandler::arenaTeamRemove(uint32_t teamId, const std::string& name) {
+    if(auto* realm=localServiceRealm();realm&&realm->ready()) {
+        LocalArenaTeamRequest request;request.action=LocalArenaTeamAction::Remove;
+        request.teamId=teamId;request.target=realm->partyPlayerByName(name);
+        if(!request.target||!realm->arenaTeamCommand(request))raiseUiError(realm->actionStatus());
+        return;
+    }
     if (socialHandler_) socialHandler_->arenaTeamRemove(teamId, name);
 }
 void GameHandler::arenaTeamSetLeader(uint32_t teamId, const std::string& name) {
+    if(auto* realm=localServiceRealm();realm&&realm->ready()) {
+        LocalArenaTeamRequest request;request.action=LocalArenaTeamAction::Promote;
+        request.teamId=teamId;request.target=realm->partyPlayerByName(name);
+        if(!request.target||!realm->arenaTeamCommand(request))raiseUiError(realm->actionStatus());
+        return;
+    }
     if (socialHandler_) socialHandler_->arenaTeamSetLeader(teamId, name);
 }
 void GameHandler::disbandArenaTeam(uint32_t teamId) {
+    if(auto* realm=localServiceRealm();realm&&realm->ready()) {
+        LocalArenaTeamRequest request;request.action=LocalArenaTeamAction::Disband;request.teamId=teamId;
+        if(!realm->arenaTeamCommand(request))raiseUiError(realm->actionStatus());
+        return;
+    }
     if (socialHandler_) socialHandler_->disbandArenaTeam(teamId);
 }
 
@@ -3764,6 +4270,16 @@ bool GameHandler::hasPetitionSignaturesUI() const {
     return socialHandler_ ? socialHandler_->hasPetitionSignaturesUI() : false;
 }
 
+uint32_t GameHandler::localActiveCritterSpell() const {
+    if(!localExploration_)return 0;
+    auto* r=localAuctionRealm_?localAuctionRealm_():nullptr;
+    if(!r || !r->ready() || !r->localPlayer())return 0;
+    const uint64_t self=r->localPlayer()->guid;
+    for(const auto& n:r->npcs())
+        if(n.npcCompanion && n.npcSummoner==self && !n.npcUnsummoned && !n.npcDespawned)return n.npcSummonSpellId;
+    return 0;
+}
+
 bool GameHandler::hasPendingReadyCheck() const {
     if(localExploration_){auto* r=localAuctionRealm_?localAuctionRealm_():nullptr;if(!r || !r->ready() || !r->localPlayer())return false;
         const auto& c=r->readyCheck();if(c.state!=1 || c.id==localReadyDismissed_)return false;
@@ -3794,6 +4310,10 @@ uint32_t GameHandler::getInstanceDifficulty() const {
     return socialHandler_ ? socialHandler_->getInstanceDifficulty() : 0;
 }
 
+uint32_t GameHandler::getRaidDifficulty() const { // 4.1051
+    return socialHandler_ ? socialHandler_->getRaidDifficulty() : 0;
+}
+
 bool GameHandler::isInstanceHeroic() const {
     return socialHandler_ ? socialHandler_->isInstanceHeroic() : false;
 }
@@ -3806,6 +4326,12 @@ bool GameHandler::isInInstance() const {
     auto it = mapInstanceTypeCache_.find(currentMapId_);
     return it != mapInstanceTypeCache_.end() &&
            (it->second == 1 || it->second == 2);
+}
+
+bool GameHandler::isInRaidMap() const {
+    loadMapNameCache();
+    auto it = mapInstanceTypeCache_.find(currentMapId_);
+    return it != mapInstanceTypeCache_.end() && it->second == 2;
 }
 
 bool GameHandler::hasPendingDuelRequest() const {
@@ -3883,6 +4409,48 @@ const std::vector<LfgReward>& GameHandler::getLfgRewards() const {
     return socialHandler_ ? socialHandler_->getLfgRewards() : empty;
 }
 
+const std::vector<LfgPartyLock>& GameHandler::getLfgPartyLocks() const {
+    static const std::vector<LfgPartyLock> empty;
+    return socialHandler_ ? socialHandler_->getLfgPartyLocks() : empty;
+}
+
+const std::vector<LfrBrowserPlayer>& GameHandler::getLfrPlayers() const {
+    static const std::vector<LfrBrowserPlayer> empty;
+    return socialHandler_ ? socialHandler_->getLfrPlayers() : empty;
+}
+
+const std::vector<LfrBrowserGroup>& GameHandler::getLfrGroups() const {
+    static const std::vector<LfrBrowserGroup> empty;
+    return socialHandler_ ? socialHandler_->getLfrGroups() : empty;
+}
+
+uint32_t GameHandler::getLfrJoinedDungeon() const {
+    return socialHandler_ ? socialHandler_->getLfrJoinedDungeon() : 0;
+}
+
+// CMSG_SEARCH_LFG_JOIN / _LEAVE; 4.1898 the local realm hosts the raid browser (LfrSearchJoin / Leave).
+void GameHandler::searchLfgJoin(uint32_t dungeonId) {
+    if (!socialHandler_ || (dungeonId & 0x00FFFFFFu) == 0) return;
+    if (localExploration_) {
+        auto* realm = localServiceRealm();
+        if (!realm) return;
+        socialHandler_->noteLocalLfrSearch(dungeonId);
+        realm->lfgAction(LocalAction::LfrSearchJoin, 0, dungeonId & 0x00FFFFFFu);
+        return;
+    }
+    socialHandler_->searchLfgJoin(dungeonId);
+}
+
+void GameHandler::searchLfgLeave() {
+    if (!socialHandler_) return;
+    if (localExploration_) {
+        if (auto* realm = localServiceRealm()) realm->lfgAction(LocalAction::LfrSearchLeave, 0, 0);
+        socialHandler_->noteLocalLfrSearch(0);
+        return;
+    }
+    socialHandler_->searchLfgLeave();
+}
+
 int32_t GameHandler::getLfgAvgWaitSec() const {
     return socialHandler_ ? socialHandler_->getLfgAvgWaitSec() : -1;
 }
@@ -3946,9 +4514,33 @@ const std::string& GameHandler::getLfgBootReason() const {
 }
 
 const std::vector<GameHandler::ArenaTeamStats>& GameHandler::getArenaTeamStats() const {
+    if(auto* realm=localServiceRealm();realm&&realm->ready()) {
+        const auto& view=realm->arenaTeamView();
+        if(localArenaTeamStatsRealm_!=realm||localArenaTeamStatsRevision_!=realm->arenaTeamRevision()) {
+            localArenaTeamStats_=localArenaTeamStatsFromView(view);
+            localArenaTeamStatsRealm_=realm;localArenaTeamStatsRevision_=realm->arenaTeamRevision();
+        }
+        return localArenaTeamStats_;
+    }
+    localArenaTeamStatsRealm_=nullptr;localArenaTeamStatsRevision_=UINT64_MAX;
     if (socialHandler_) return socialHandler_->getArenaTeamStats();
     static const std::vector<ArenaTeamStats> empty;
     return empty;
+}
+
+const GameHandler::ArenaTeamRoster* GameHandler::getArenaTeamRoster(uint32_t teamId) const {
+    if(auto* realm=localServiceRealm();realm&&realm->ready()) {
+        const auto& view=realm->arenaTeamRosterView();
+        const auto revision=realm->arenaTeamRosterRevision();
+        if(localArenaTeamRosterRealm_!=realm||localArenaTeamRosterRevision_!=revision) {
+            localArenaTeamRoster_=localArenaTeamRosterFromView(view,view.owner);
+            localArenaTeamRosterRealm_=realm;localArenaTeamRosterRevision_=revision;
+        }
+        return localArenaTeamRoster_.teamId==teamId&&!localArenaTeamRoster_.members.empty()?&localArenaTeamRoster_:nullptr;
+    }
+    localArenaTeamRosterRealm_=nullptr;localArenaTeamRosterRevision_=UINT64_MAX;
+    for(const auto& roster:arenaTeamRosters_)if(roster.teamId==teamId)return &roster;
+    return nullptr;
 }
 
 // ---- SpellHandler delegating getters ----
@@ -4033,7 +4625,7 @@ const std::vector<GameHandler::ReputationEntry>& GameHandler::getReputationList(
                 const auto index = getRepListIdByFactionId(rep.factionId);
                 e.reputationIndex = index == 0xFFFFFFFFu ? rep.factionId : index;
                 e.name = getFactionNamePublic(rep.factionId);
-                e.flags = FACTION_FLAG_VISIBLE;
+                e.flags = FACTION_FLAG_VISIBLE | (rep.flagsKnown ? uint8_t(rep.flags & 0x7Eu) : uint8_t(0)); // 4.1001 at war, peace forced, inactive
                 reputationList_.push_back(std::move(e));
             }
         }
@@ -4337,6 +4929,16 @@ const QuestDetailsData& GameHandler::getQuestDetails() const {
     return currentQuestDetails;
 }
 
+void GameHandler::addLocalGossipPoi(float x, float y, uint32_t icon, uint32_t data, const std::string& name) { // 4.1029
+    if (!questHandler_) return;
+    GossipPoi poi; poi.x = x; poi.y = y; poi.icon = icon; poi.data = data; poi.name = name;
+    questHandler_->addGossipPoi(std::move(poi));
+}
+void GameHandler::replaceLocalQuestPois(std::vector<GossipPoi> pois) { // 4.1036
+    if (!questHandler_) return;
+    questHandler_->replaceQuestPois(std::move(pois));
+    fireAddonEvent("QUEST_POI_UPDATE", {});
+}
 const std::vector<GossipPoi>& GameHandler::getGossipPois() const {
     if (questHandler_) return questHandler_->getGossipPois();
     static const std::vector<GossipPoi> empty;
@@ -4494,9 +5096,149 @@ void GameHandler::pumpLocalSocial(){
     if(inventoryHandler_)inventoryHandler_->pumpLocalMail();
     if(localExploration_ && chatHandler_ && localAuctionRealm_) {
         if(auto* realm=localAuctionRealm_();realm && realm->ready()) {
+            // the default channels (ChatHandler::autoJoinDefaultChannels) once the realm knows this character's zone.
+            if(!localChannelsJoined_&&realm->localZone()){localChannelsJoined_=true;autoJoinDefaultChannels();}
             for(const auto& line:realm->takeChatMessages()) {
                 if(line.channel==LocalChatChannel::Whisper)lastWhisperSenderRef()=line.senderName;
+                // SMSG_CHANNEL_NOTIFY YOU_JOINED / YOU_LEFT of the local realm's channels.
+                if(line.channel==LocalChatChannel::ChannelJoin||line.channel==LocalChatChannel::ChannelLeave){
+                    chatHandler_->applyLocalChannelNotify(line.channel==LocalChatChannel::ChannelJoin,line.receiverName);continue;}
+                // the other SMSG_CHANNEL_NOTIFY types: "<type>[ <extra>]", the player named in the sender.
+                if(line.channel==LocalChatChannel::ChannelNotice){
+                    const auto space=line.text.find(' ');
+                    const auto type=std::strtoul(line.text.substr(0,space).c_str(),nullptr,10);
+                    if(type<=0xFF)chatHandler_->applyLocalChannelNotice(uint8_t(type),line.receiverName,line.senderName,
+                        line.sender==playerGuid,space==std::string::npos?std::string():line.text.substr(space+1));
+                    continue;}
                 chatHandler_->addLocalChatMessage(localChatClientMessage(line));
+            }
+            // the local friends and ignores as the contact list SMSG_CONTACT_LIST / FRIEND_STATUS build: a friend
+            // is online while a player of that name is connected (level, class, zone), with its online/offline notices.
+            {
+                std::vector<ContactEntry> rows;
+                for(const auto& f:realm->friendList()) {
+                    ContactEntry c;c.name=f.name;c.note=f.note;c.flags=0x1;
+                    // 4.1885: AC's SocialMgr shows a friend online only while connected and on the viewer's team (localFriendInfo).
+                    if(const auto info=realm->friendInfo(f.name);info.status==kLocalFriendStatusOnline){
+                        if(const auto* p=realm->onlinePlayerNamed(f.name))c.guid=p->guid;
+                        c.status=info.status;c.level=info.level;c.classId=info.classId;c.areaId=info.area;
+                    }
+                    rows.push_back(std::move(c));
+                }
+                for(const auto& name:realm->ignoredNames()){ContactEntry c;c.name=name;c.flags=0x2;rows.push_back(std::move(c));}
+                const bool changed=rows.size()!=contacts_.size()||!std::equal(rows.begin(),rows.end(),contacts_.begin(),[](const ContactEntry& a,const ContactEntry& b){
+                    return a.name==b.name&&a.note==b.note&&a.flags==b.flags&&a.status==b.status&&a.level==b.level&&a.classId==b.classId&&a.areaId==b.areaId;});
+                if(changed) {
+                    if(localContactsPrimed_)for(const auto& row:rows)if(row.isFriend())
+                        for(const auto& old:contacts_)if(old.isFriend()&&old.name==row.name&&old.isOnline()!=row.isOnline())
+                            addSystemChatMessage(row.name+(row.isOnline()?" has come online.":" has gone offline."));
+                    contacts_=std::move(rows);localContactsPrimed_=true;
+                    fireAddonEvent("FRIENDLIST_UPDATE",{});fireAddonEvent("IGNORELIST_UPDATE",{});
+                }
+            }
+            // the group's raid target icons as MSG_RAID_TARGET_UPDATE writes them.
+            if(socialHandler_&&!realm->partyView().members.empty()) {
+                const auto& icons=realm->partyView().icons;bool changed=false;
+                for(uint8_t i=0;i<8;++i)if(socialHandler_->getRaidMarkGuid(i)!=icons[i]){socialHandler_->setRaidTargetGuid(i,icons[i]);changed=true;}
+                if(changed)fireAddonEvent("RAID_TARGET_UPDATE",{});
+            }
+            // the group's loot rolls: a window for each new roll, the winner's line at its end.
+            if(inventoryHandler_&&realm->lootRollRevision()!=localLootRollRevision_) {
+                localLootRollRevision_=realm->lootRollRevision();
+                for(const auto& roll:realm->lootRolls()) {
+                    if(!roll.done&&roll.myVote==255&&localLootRollsStarted_.insert(roll.id).second)
+                        inventoryHandler_->startLocalLootRoll(roll.npc,roll.id,roll.itemId,roll.remainingMs,uint8_t((roll.needBeforeGreed?0x05:0x07)|(roll.disenchant?0x08:0))); // 4.981
+                    if(roll.done&&localLootRollsFinished_.insert(roll.id).second) {
+                        std::string winner;
+                        if(roll.winner){if(roll.winner==getPlayerGuid())winner="You";else for(const auto& m:realm->partyView().members)if(m.guid==roll.winner)winner=m.name;
+                            if(winner.empty())winner="Someone";}
+                        inventoryHandler_->finishLocalLootRoll(roll.npc,roll.id,roll.itemId,winner,roll.winType,roll.winRoll);
+                    }
+                }
+                if(localLootRollsStarted_.size()>256)localLootRollsStarted_.clear();
+                if(localLootRollsFinished_.size()>256)localLootRollsFinished_.clear();
+            }
+            // the master looter's held items: the loot window with its master slots and candidate list.
+            if(inventoryHandler_&&realm->masterLootRevision()!=localMasterLootRevision_) {
+                localMasterLootRevision_=realm->masterLootRevision();
+                inventoryHandler_->syncLocalMasterLoot(realm->masterLoot());
+            }
+            // the character's equipment sets as SMSG_EQUIPMENT_SET_LIST lists them.
+            if(inventoryHandler_&&realm->equipmentSetRevision()!=localEquipmentSetRevision_) {
+                localEquipmentSetRevision_=realm->equipmentSetRevision();
+                inventoryHandler_->applyLocalEquipmentSets(realm->equipmentSets());
+            }
+            // the open guild bank window from the guild view's bank.
+            if(inventoryHandler_) {
+                const bool open=inventoryHandler_->isGuildBankOpen();
+                if(open&&(!localGuildBankShown_||realm->guildRevision()!=localGuildBankRevision_)) {
+                    const auto& g=realm->guildView();GuildBankData data;data.money=g.bankMoney;data.withdrawAmount=!g.bankWithdrawGold?0:g.remaining[kLocalGuildBankMaxTabs]>=0x7FFFFFFFu?-1:int32_t(g.remaining[kLocalGuildBankMaxTabs]); // 4.996 today's allowancedata.tabsIncluded=true;
+                    for(const auto& [name,icon]:g.bankTabs){GuildBankTab tab;tab.tabName=name;tab.tabIcon=icon;data.tabs.push_back(std::move(tab));}
+                    for(const auto& it:g.bankItems)if(it.tab<data.tabs.size()){GuildBankItemSlot s;s.slotId=it.slot;s.itemEntry=it.item;s.stackCount=it.count;
+                        s.enchantId=it.enchant;s.randomPropertyId=uint32_t(it.randomProperty);data.tabs[it.tab].items.push_back(s);} // 4.861
+                    inventoryHandler_->applyLocalGuildBank(std::move(data));localGuildBankRevision_=realm->guildRevision();
+                }
+                localGuildBankShown_=open;
+            }
+            // the guild view's changes as the roster, MOTD and invitation the guild UI reads.
+            if(socialHandler_&&realm->guildRevision()!=localGuildRevision_) {
+                localGuildRevision_=realm->guildRevision();
+                const auto& g=realm->guildView();
+                std::vector<GuildRosterMember> members;
+                for(const auto& m:g.members)localAuctionNames_[m.guid]=m.name; // 4.998 the logs name the members by guid
+                for(const auto& m:g.members){GuildRosterMember r;r.guid=m.guid;r.online=m.online;r.name=m.name;r.rankIndex=m.rank;r.level=m.level;r.classId=m.classId;r.zoneId=m.zoneId;r.publicNote=m.publicNote;r.officerNote=m.officerNote;members.push_back(std::move(r));}
+                // the guild's ranks; the gold a day shows in gold, as the rank panel's edit box takes it.
+                std::vector<std::string> ranks;std::vector<GuildRankInfo> rights;
+                if(g.id)for(const auto& rank:g.ranks){ranks.push_back(rank.name);GuildRankInfo info;info.rights=rank.rights;
+                    info.goldLimit=rank.moneyPerDay==kLocalGuildUnlimited?rank.moneyPerDay:rank.moneyPerDay/10000u;
+                    for(size_t t=0;t<6;++t){info.bankTabRights[t]=rank.tabRights[t];info.bankTabSlotsPerDay[t]=rank.tabSlots[t];}
+                    rights.push_back(info);}
+                socialHandler_->applyLocalGuild(g.id?g.name:std::string(),g.motd,std::move(members),ranks,rights);
+                {   // 4.998 the logs, their ages from the realm's times.
+                    const int64_t nowSeconds=int64_t(std::time(nullptr));auto ago=[&](int64_t t){return uint32_t(std::clamp<int64_t>(nowSeconds-t,0,INT32_MAX));};
+                    std::vector<GuildEventLogEntry> events;for(const auto& e:g.events){GuildEventLogEntry x;x.type=e.type;x.playerGuid=e.player1;x.otherGuid=e.player2;x.newRank=e.rank;x.secondsAgo=ago(e.time);events.push_back(x);}
+                    std::array<std::vector<GuildBankLogEntry>,7> bank;
+                    for(size_t t=0;t<bank.size()&&t<g.bankLog.size();++t)for(const auto& e:g.bankLog[t]){GuildBankLogEntry x;x.type=e.type;x.playerGuid=e.player;x.itemId=e.item;x.count=e.count;x.otherTab=e.destTab;x.secondsAgo=ago(e.time);bank[t].push_back(x);}
+                    socialHandler_->applyLocalGuildLogs(std::move(events),std::move(bank));
+                }
+                socialHandler_->applyLocalGuildInfo(g.info); // 4.999
+                if(inventoryHandler_){std::array<std::string,6> texts{};for(size_t t=0;t<6;++t)texts[t]=g.tabTexts[t];inventoryHandler_->applyLocalGuildBankTabTexts(texts);
+                    if(addonEventCallback_)for(int t=1;t<=6;++t)addonEventCallback_("GUILDBANK_UPDATE_TEXT",{std::to_string(t)});}
+                if(g.inviteId&&g.inviteId!=localGuildInviteId_)socialHandler_->applyLocalGuildInvite(g.inviter,g.inviteGuild);
+                if(!g.inviteId)socialHandler_->clearLocalGuildInvite();
+                localGuildInviteId_=g.inviteId;
+            }
+            // a charter offered to this player opens the signature frame (SMSG_PETITION_SHOW_SIGNATURES); its
+            // owner hears of a decline (MSG_PETITION_DECLINE).
+            if(socialHandler_&&realm->petitionRevision()!=localPetitionRevision_) {
+                localPetitionRevision_=realm->petitionRevision();const auto& v=realm->petitionView();
+                if(v.offer.id&&v.offer.id!=localPetitionOfferId_) {
+                    PetitionInfo info;info.petitionGuid=v.offer.id;info.ownerGuid=v.offer.owner;info.guildName=v.offer.name;
+                    info.signatureCount=uint32_t(v.offer.signs.size());info.signaturesRequired=localPetitionRequiredSigns(v.offer.type);
+                    info.isArena=v.offer.type!=kLocalGuildCharterType;
+                    for(const auto& s:v.offer.signs){PetitionSignature sig;sig.playerGuid=s.guid;sig.playerName=s.name;info.signatures.push_back(std::move(sig));}
+                    socialHandler_->applyLocalPetition(std::move(info));
+                }
+                localPetitionOfferId_=v.offer.id;
+                if(v.declineSerial&&v.declineSerial!=localPetitionDeclineSerial_)addSystemChatMessage(v.decliner+" has declined to sign your charter.");
+                localPetitionDeclineSerial_=v.declineSerial;
+            }
+            // the duel view's transitions as the SMSG_DUEL_* the stock client reacts to.
+            if(socialHandler_&&realm->localPlayer()) {
+                const auto& d=realm->duelView();const uint64_t self=realm->localPlayer()->guid;
+                if(d.id!=localDuelId_||d.state!=localDuelState_) {
+                    const bool fresh=d.id!=localDuelId_;
+                    if(d.state==1&&d.side(self)==1&&fresh)socialHandler_->localDuelRequested(d.players[0],d.names[0]);
+                    else if(d.state==2)socialHandler_->localDuelCountdown(3000);
+                    else if(d.state>=4&&(localDuelState_&&!fresh)) {
+                        const int w=d.side(d.winner);
+                        socialHandler_->localDuelFinished(d.state!=6,w>=0?d.names[size_t(w)]:"",w>=0?d.names[size_t(1-w)]:"",d.state==5);
+                    }
+                    localDuelId_=d.id;localDuelState_=d.state;
+                }
+                // P20 LAN267 Player::CheckDuelDistance: leaving the flag's radius in a running duel, and coming back.
+                const int side=d.side(self);const bool outside=d.state==3&&side>=0&&d.outSince[size_t(side)]>0;
+                if(outside!=localDuelOutside_){if(outside||d.state==3)socialHandler_->localDuelBounds(outside);localDuelOutside_=outside;}
             }
         }
     }

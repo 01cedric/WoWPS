@@ -1,28 +1,20 @@
 #pragma once
 
-#include <sys/socket.h>
-#ifndef WOWEE_PS4
-#include <fcntl.h>
-#endif
+#include <sys/ioctl.h>
 
 namespace wowee::platform::ps4 {
 
-// OpenOrbis socket() returns a kernel descriptor, not a sceNet socket ID.
-// On the reported PS4 runtime both fcntl and ioctl reject socket mode changes
-// with EACCES. Use the PlayStation socket option instead. SO_NBIO is absent
-// from the supplied musl headers; keep its ABI value local to this helper.
-inline constexpr int kSocketOptionLevel = 0xffff;
-inline constexpr int kSocketNonBlockingOption = 0x1200;
+// OpenOrbis socket() returns a kernel socket descriptor (__sys_socketex),
+// not a sceNet socket ID. Control that same descriptor through the BSD
+// socket ioctl. The supplied sys/ioctl.h exposes LINUX_FIONBIO only; passing
+// that Linux request (0x5421) to the PS4 kernel is not valid.
+// BSD FIONBIO is _IOW('f', 126, int), including its four-byte input payload.
+inline constexpr unsigned long SocketNonBlockingRequest = _IOW('f', 126, int);
+static_assert(sizeof(int) == 4 && SocketNonBlockingRequest == 0x8004667eUL);
 
 inline bool setSocketNonBlocking(int socket) {
-#ifdef WOWEE_PS4
-    const int enabled = 1;
-    return ::setsockopt(socket, kSocketOptionLevel, kSocketNonBlockingOption,
-                        &enabled, sizeof(enabled)) == 0;
-#else
-    const int flags = ::fcntl(socket, F_GETFL, 0);
-    return flags != -1 && ::fcntl(socket, F_SETFL, flags | O_NONBLOCK) != -1;
-#endif
+    int enabled = 1;
+    return ::ioctl(socket, SocketNonBlockingRequest, &enabled) == 0;
 }
 
 } // namespace wowee::platform::ps4

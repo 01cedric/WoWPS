@@ -1,0 +1,147 @@
+{
+  "abilities": 310,
+  "abilitiesRefused": {
+    "shape": 16
+  },
+  "abilitiesRefusedSpells": {
+    "44608": [
+      24825,
+      "shape"
+    ],
+    "45750": [
+      25334,
+      "shape"
+    ],
+    "48677": [
+      27409,
+      "shape"
+    ],
+    "54166": [
+      28222,
+      "shape"
+    ],
+    "54469": [
+      29414,
+      "shape"
+    ],
+    "54996": [
+      29677,
+      "shape"
+    ],
+    "55951": [
+      30108,
+      "shape"
+    ],
+    "57412": [
+      30236,
+      "shape"
+    ],
+    "58916": [
+      31268,
+      "shape"
+    ],
+    "58917": [
+      31268,
+      "shape"
+    ],
+    "66218": [
+      34793,
+      "shape"
+    ],
+    "66296": [
+      34793,
+      "shape"
+    ],
+    "67195": [
+      34802,
+      "shape"
+    ],
+    "67372": [
+      33062,
+      "shape"
+    ]
+  },
+  "acPlayerBoardable": 213,
+  "acPlayerBoardableRefused": {
+    "24083": [
+      "Enslaved Proto-Drake",
+      "passenger seats under a C++ script"
+    ],
+    "31583": [
+      "Frostbrood Skytalon",
+      "passenger seats under a C++ script"
+    ]
+  },
+  "acUsableAbilities": 326,
+  "boardable": 211,
+  "boardableSpawns": 814,
+  "boardingRefused": {
+    "creature-only click": 3,
+    "no seat a character may enter": 1,
+    "no spell click": 64,
+    "passenger seats under a C++ script": 10,
+    "summoned: no seat in Vehicle.dbc": 2,
+    "unsupported click flags": 1,
+    "unsupported click spell": 2
+  },
+  "conditionedBoarding": 17,
+  "definitionsAdded": 0,
+  "definitionsInCatalog": 123,
+  "deliveries": [
+    4338,
+    45877,
+    48297,
+    48610,
+    49081,
+    49285,
+    51660,
+    54420,
+    56684
+  ],
+  "destinations": [
+    4336,
+    4342,
+    43986,
+    49315,
+    57385,
+    57882,
+    59234,
+    62359,
+    64779,
+    64979
+  ],
+  "entries": 123,
+  "fingerprint": 1164988795,
+  "hostileEntries": 26,
+  "itemClicks": 8,
+  "itemRides": [
+    34032,
+    37202,
+    37708,
+    41058,
+    42769
+  ],
+  "kits": 121,
+  "lootedEntries": 28,
+  "phased": 97,
+  "ridePhases": 5,
+  "spawnsAdded": 0,
+  "spawnsInCatalog": 1168,
+  "spawnsReplaced": 0,
+  "summonClicks": 24,
+  "vehicleClasses": {
+    "acPlayerBoardable": 2,
+    "creatureOrBoss": 59,
+    "ported": 211,
+    "summonClick": 2,
+    "unboardable": 2
+  },
+  "vehicleConditions": {
+    "refused": {
+      "29648": "no vehicle template"
+    },
+    "rows": 56,
+    "vehicles": 37
+  },
+  "vehicleSpawns": 1168
+}

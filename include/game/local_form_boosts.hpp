@@ -82,6 +82,10 @@ inline uint32_t localFormArmorPenetrationPct(const LocalRealmPlayer& p, const Lo
     localForEachFormBoost(p, c, [&](const LocalSpellDefinition& d) {
         percent += d.passiveArmorPenetrationPct;
     });
+    // a known passive's own (Blood Gorged's learned ranks).
+    for (const auto id : p.knownSpells)
+        if (const auto* d = c.spell(id); d && d->passive && d->passiveArmorPenetrationPct && !d->formId && d->unsupportedReason.empty())
+            percent += d->passiveArmorPenetrationPct;
     return std::min(100u, percent);
 }
 
@@ -167,15 +171,15 @@ inline uint32_t localFormEntryResource(const LocalRealmPlayer& p, const LocalWor
 /// Unit::CalcArmorReducedDamage, Unit.cpp:2256-2267: the penetration cap is a
 /// function of the VICTIM's level, the pool is capped at a third of the sum and
 /// never above the armour itself, and the percentage is taken of that pool.
-/// This build has no armour-penetration combat rating, so `bonusPct` is the
-/// whole of the reference's `bonusPct + GetRatingBonusValue(CR_ARMOR_PENETRATION)`.
-inline uint32_t localArmorAfterPenetration(uint32_t armor, uint8_t victimLevel, uint32_t bonusPct) {
-    if (!armor || !bonusPct) return armor;
+/// `bonusPct` is the reference's `bonusPct + GetRatingBonusValue(CR_ARMOR_PENETRATION)`
+/// (4.211: the rating's percentage is a float).
+inline uint32_t localArmorAfterPenetration(uint32_t armor, uint8_t victimLevel, float bonusPct) {
+    if (!armor || !(bonusPct > 0.f)) return armor;
     const float level = float(std::clamp<uint32_t>(victimLevel, 1u, 83u));
     float maxArmorPen = level < 60 ? 400.f + 85.f * level
                                    : 400.f + 85.f * level + 4.5f * 85.f * (level - 59.f);
     maxArmorPen = std::min((float(armor) + maxArmorPen) / 3.f, float(armor));
-    const float penetrated = std::min(maxArmorPen * float(bonusPct) / 100.f, maxArmorPen);
+    const float penetrated = std::min(maxArmorPen * bonusPct / 100.f, maxArmorPen);
     return uint32_t(std::max(0.f, float(armor) - penetrated));
 }
 

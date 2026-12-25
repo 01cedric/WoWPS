@@ -1,5 +1,6 @@
 #include "ui/unit_portrait.hpp"
 #include "network/packet.hpp"
+#include "game/notice_packets.hpp"
 #include <glm/glm.hpp>
 #include <array>
 #include <functional>
@@ -33,6 +34,7 @@ namespace wowee::ui {
 #include "portrait_rebuild_source.inc"
 }
 using namespace wowee;
+using namespace wowee::game;
 namespace {
 enum class RuneType {Blood,Unholy,Frost,Death};
 struct Rune {RuneType type=RuneType::Blood;bool ready=true;float readyFraction=1;bool operator==(const Rune&)const=default;};

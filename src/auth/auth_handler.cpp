@@ -1,6 +1,7 @@
 #include "auth/auth_handler.hpp"
 #include "auth/pin_auth.hpp"
 #include "auth/integrity.hpp"
+#include "auth/big_num.hpp"
 #include "network/tcp_socket.hpp"
 #include "network/packet.hpp"
 #include "core/logger.hpp"
@@ -46,9 +47,9 @@ bool AuthHandler::connect(const std::string& host, uint16_t port) {
 
     // Clear stale realm list from previous connection
     realms.clear();
+    reconnecting_ = false;
 
     socket = std::make_unique<network::TCPSocket>();
-    socket->setClientBuild(clientInfo.build);
 
     // Set up packet callback
     socket->setPacketCallback([this](const network::Packet& packet) {
@@ -151,7 +152,6 @@ void AuthHandler::authenticate(const std::string& user, const std::string& pass,
 
     // Initialize SRP
     srp = std::make_unique<SRP>();
-    srp->setWrathMode(clientInfo.majorVersion >= 3);
     srp->initialize(username, password);
 
     // Send LOGON_CHALLENGE
@@ -188,7 +188,6 @@ void AuthHandler::authenticateWithHash(const std::string& user, const std::vecto
 
     // Initialize SRP with pre-computed hash
     srp = std::make_unique<SRP>();
-    srp->setWrathMode(clientInfo.majorVersion >= 3);
     srp->initializeWithHash(username, authHash);
 
     // Send LOGON_CHALLENGE
@@ -196,10 +195,10 @@ void AuthHandler::authenticateWithHash(const std::string& user, const std::vecto
 }
 
 void AuthHandler::sendLogonChallenge() {
+    reconnecting_ = false;
     LOG_DEBUG("Sending LOGON_CHALLENGE");
 
     auto packet = LogonChallengePacket::build(username, clientInfo);
-    socket->setClientBuild(clientInfo.build);
     socket->send(packet);
 
     setState(AuthState::CHALLENGE_SENT);
@@ -327,6 +326,13 @@ void AuthHandler::sendLogonProof() {
         }
         // Legacy flat extraction layout.
         candidateDirs.emplace_back("Data/misc");
+        // Common turtle repack location used in this workspace
+        if (const char* home = std::getenv("HOME")) {
+            if (home && *home) {
+                candidateDirs.push_back(std::string(home) + "/Downloads/twmoa_1180");
+                candidateDirs.push_back(std::string(home) + "/twmoa_1180");
+            }
+        }
 
         const char* candidateExes[] = { "WoW.exe", "TurtleWoW.exe", "Wow.exe", "wow.exe" };
         bool ok = false;
@@ -439,6 +445,65 @@ void AuthHandler::handleLogonProofResponse(network::Packet& packet) {
     }
 }
 
+void AuthHandler::reconnect(const std::string& user, const std::vector<uint8_t>& key) {
+    if (!isConnected() || state != AuthState::CONNECTED) {
+        fail("Cannot reconnect: not connected to the logon server");
+        return;
+    }
+    if (key.size() != 40 || user.empty()) {
+        fail("Cannot reconnect: no session to resume");
+        return;
+    }
+    reconnecting_ = true;
+    protocolFailureSuspected_ = false;
+    username = user;
+    std::transform(username.begin(), username.end(), username.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+    sessionKey = key;
+    auto packet = ReconnectChallengePacket::build(username, clientInfo);
+    socket->send(packet);
+    setState(AuthState::RECONNECT_CHALLENGE_SENT);
+    LOG_INFO("Sent AUTH_RECONNECT_CHALLENGE for ", username);
+}
+
+void AuthHandler::handleReconnectChallengeResponse(network::Packet& packet) {
+    ReconnectChallengeResponse response;
+    if (!ReconnectChallengeResponseParser::parse(packet, response)) {
+        fail("Server sent an invalid reconnect challenge");
+        return;
+    }
+    if (!response.isSuccess()) {
+        // WOW_FAIL_UNKNOWN_ACCOUNT: the logon server has no session for this account from this address.
+        fail(std::string("Reconnect refused: ") + getAuthResultString(static_cast<AuthResult>(response.result)));
+        return;
+    }
+    std::array<uint8_t, 16> R1{};
+    {
+        const auto r = BigNum::fromRandom(16).toArray(true, 16);
+        std::copy_n(r.begin(), std::min<size_t>(16, r.size()), R1.begin());
+    }
+    const auto R2 = ReconnectProofPacket::proofR2(username, R1, response.reconnectProof, sessionKey);
+    const auto R3 = ReconnectProofPacket::proofR3(R1);
+    auto proof = ReconnectProofPacket::build(R1, R2, R3);
+    socket->send(proof);
+    setState(AuthState::RECONNECT_PROOF_SENT);
+}
+
+void AuthHandler::handleReconnectProofResponse(network::Packet& packet) {
+    ReconnectProofResponse response;
+    if (!ReconnectProofResponseParser::parse(packet, response)) {
+        fail("Server sent an invalid reconnect proof answer");
+        return;
+    }
+    if (!response.isSuccess()) {
+        fail(std::string("Reconnect refused: ") + getAuthResultString(static_cast<AuthResult>(response.result)));
+        return;
+    }
+    setState(AuthState::AUTHENTICATED);
+    LOG_INFO("Logon reconnect succeeded for ", username);
+    if (onSuccess) onSuccess(sessionKey);
+}
+
 void AuthHandler::sendRealmListRequest() {
     LOG_DEBUG("Sending REALM_LIST request");
 
@@ -496,7 +561,16 @@ void AuthHandler::handlePacket(network::Packet& packet) {
 
     AuthOpcode opcode = static_cast<AuthOpcode>(opcodeValue);
 
-    LOG_DEBUG("Auth packet opcode=", static_cast<int>(opcodeValue), " bytes=", packet.getSize());
+    // Hex dump first bytes for diagnostics
+    {
+        const auto& raw = packet.getData();
+        std::ostringstream hs;
+        for (size_t i = 0; i < std::min<size_t>(raw.size(), 40); ++i)
+            hs << std::hex << std::setfill('0') << std::setw(2) << static_cast<int>(raw[i]);
+        if (raw.size() > 40) hs << "...";
+        LOG_INFO("Auth pkt 0x", std::hex, static_cast<int>(opcodeValue), std::dec,
+                 " (", raw.size(), "B): ", hs.str());
+    }
 
     switch (opcode) {
         case AuthOpcode::LOGON_CHALLENGE:
@@ -535,6 +609,22 @@ void AuthHandler::handlePacket(network::Packet& packet) {
                 handleLogonProofResponse(packet);
             } else {
                 LOG_WARNING("Unexpected LOGON_PROOF response in state: ", static_cast<int>(state));
+            }
+            break;
+
+        case AuthOpcode::RECONNECT_CHALLENGE:
+            if (state == AuthState::RECONNECT_CHALLENGE_SENT) {
+                handleReconnectChallengeResponse(packet);
+            } else {
+                LOG_WARNING("Unexpected RECONNECT_CHALLENGE response in state: ", static_cast<int>(state));
+            }
+            break;
+
+        case AuthOpcode::RECONNECT_PROOF:
+            if (state == AuthState::RECONNECT_PROOF_SENT) {
+                handleReconnectProofResponse(packet);
+            } else {
+                LOG_WARNING("Unexpected RECONNECT_PROOF response in state: ", static_cast<int>(state));
             }
             break;
 

@@ -16,6 +16,7 @@
  */
 #include <atomic>
 #include "rendering/character_renderer.hpp"
+#include "rendering/pose_clock.hpp"
 #include "rendering/simd_matrix.hpp"
 #include "rendering/character_material.hpp"
 #include "rendering/ordered_triangle_range.hpp"
@@ -421,7 +422,7 @@ bool CharacterRenderer::initialize(VkContext* ctx, VkDescriptorSetLayout perFram
         ci.poolSizeCount = 2;
         ci.pPoolSizes = sizes;
         ci.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
-        vkCreateDescriptorPool(device, &ci, nullptr, &materialDescPool);
+        trackedVkCreateDescriptorPool(device, &ci, nullptr, &materialDescPool);
     }
     {
         VkDescriptorPoolSize sizes[] = {
@@ -432,7 +433,7 @@ bool CharacterRenderer::initialize(VkContext* ctx, VkDescriptorSetLayout perFram
         ci.poolSizeCount = 1;
         ci.pPoolSizes = sizes;
         ci.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
-        vkCreateDescriptorPool(device, &ci, nullptr, &boneDescPool_);
+        trackedVkCreateDescriptorPool(device, &ci, nullptr, &boneDescPool_);
     }
 
     // --- Material UBO ring buffers (one per frame slot) ---
@@ -452,7 +453,7 @@ bool CharacterRenderer::initialize(VkContext* ctx, VkDescriptorSetLayout perFram
             aci.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
             aci.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
             VmaAllocationInfo allocInfo{};
-            vmaCreateBuffer(ctx->getAllocator(), &bci, &aci,
+            trackedVmaCreateBuffer(ctx->getAllocator(), &bci, &aci,
                             &materialRingBuffer_[i], &materialRingAlloc_[i], &allocInfo);
             materialRingMapped_[i] = allocInfo.pMappedData;
         }
@@ -581,7 +582,7 @@ void CharacterRenderer::shutdown() {
     // Destroy material ring buffers
     for (int i = 0; i < 2; i++) {
         if (materialRingBuffer_[i]) {
-            vmaDestroyBuffer(alloc, materialRingBuffer_[i], materialRingAlloc_[i]);
+            trackedVmaDestroyBuffer(alloc, materialRingBuffer_[i], materialRingAlloc_[i]);
             materialRingBuffer_[i] = VK_NULL_HANDLE;
             materialRingAlloc_[i] = VK_NULL_HANDLE;
             materialRingMapped_[i] = nullptr;
@@ -595,7 +596,7 @@ void CharacterRenderer::shutdown() {
     }
     if (boneDescPool_) {
         if (boneDescPoolGeneration_) boneDescPoolGeneration_->fetch_add(1, std::memory_order_relaxed);
-        vkDestroyDescriptorPool(device, boneDescPool_, nullptr);
+        trackedVkDestroyDescriptorPool(device, boneDescPool_, nullptr);
         boneDescPool_ = VK_NULL_HANDLE;
     }
     destroy(device, materialSetLayout_);
@@ -607,7 +608,7 @@ void CharacterRenderer::shutdown() {
     destroyShadowParamsSet(device, alloc, shadowParams_);
     shadowTextureCache_.forgetPools();
     for (auto& pool : shadowTexPool_) {
-        if (pool) { vkDestroyDescriptorPool(device, pool, nullptr); pool = VK_NULL_HANDLE; }
+        if (pool) { trackedVkDestroyDescriptorPool(device, pool, nullptr); pool = VK_NULL_HANDLE; }
     }
 
     vkCtx_ = nullptr;
@@ -689,12 +690,12 @@ void CharacterRenderer::clear() {
     // Reset descriptor pools (don't destroy - reuse for new allocations)
     for (auto& materialDescPool : materialDescPools_) {
         if (materialDescPool) {
-            vkResetDescriptorPool(device, materialDescPool, 0);
+            trackedVkResetDescriptorPool(device, materialDescPool, 0);
         }
     }
     if (boneDescPool_) {
         if (boneDescPoolGeneration_) boneDescPoolGeneration_->fetch_add(1, std::memory_order_relaxed);
-        vkResetDescriptorPool(device, boneDescPool_, 0);
+        trackedVkResetDescriptorPool(device, boneDescPool_, 0);
     }
 }
 
@@ -734,13 +735,13 @@ void CharacterRenderer::destroyModelGPU(M2ModelGPU& gpuModel, bool defer) {
 
     if (!defer) {
         // Safe after vkDeviceWaitIdle (shutdown / clear paths)
-        if (vb) vmaDestroyBuffer(alloc, vb, vbAlloc);
-        if (ib) vmaDestroyBuffer(alloc, ib, ibAlloc);
+        if (vb) trackedVmaDestroyBuffer(alloc, vb, vbAlloc);
+        if (ib) trackedVmaDestroyBuffer(alloc, ib, ibAlloc);
     } else if (vb || ib) {
         // Streaming path: in-flight command buffers may still reference these
         vkCtx_->deferAfterAllFrameFences([alloc, vb, vbAlloc, ib, ibAlloc]() {
-            if (vb) vmaDestroyBuffer(alloc, vb, vbAlloc);
-            if (ib) vmaDestroyBuffer(alloc, ib, ibAlloc);
+            if (vb) trackedVmaDestroyBuffer(alloc, vb, vbAlloc);
+            if (ib) trackedVmaDestroyBuffer(alloc, ib, ibAlloc);
         });
     }
     gpuModel.vertexBuffer = VK_NULL_HANDLE;
@@ -2341,7 +2342,9 @@ void CharacterRenderer::playAnimation(uint32_t instanceId, uint32_t animationId,
     }
 
     auto& instance = it->second;
-    auto& model = (*models[instance.modelId].data);
+    auto modelIt = models.find(instance.modelId);
+    if (modelIt == models.end() || !modelIt->second.data) return;
+    auto& model = *modelIt->second.data;
     instance.oneShotReturnAnim = loop ? 0 : oneShotReturnAnim;
 
     // Track death state for preventing movement while dead
@@ -2357,26 +2360,15 @@ void CharacterRenderer::playAnimation(uint32_t instanceId, uint32_t animationId,
     instance.animationTime = 0.0f;
     instance.animationLoop = loop;
 
-    // Prefer variationIndex==0 (primary animation); fall back to first match
-    int firstMatch = -1;
-    for (size_t i = 0; i < model.sequences.size(); i++) {
-        if (model.sequences[i].id == animationId) {
-            if (firstMatch < 0) firstMatch = static_cast<int>(i);
-            if (model.sequences[i].variationIndex == 0) {
-                instance.currentSequenceIndex = static_cast<int>(i);
-                break;
-            }
-        }
-    }
-    if (instance.currentSequenceIndex < 0 && firstMatch >= 0) {
-        instance.currentSequenceIndex = firstMatch;
-    }
-
-    if (instance.currentSequenceIndex < 0) {
-        // Fall back to first sequence
-        if (!model.sequences.empty()) {
-            instance.currentSequenceIndex = 0;
-            instance.currentAnimationId = model.sequences[0].id;
+    const int requested = pose::primary(model.sequences, animationId);
+    instance.currentSequenceIndex = requested;
+    if (requested < 0) {
+        // Sequence zero may be a combat or death pose after a model swap.
+        instance.currentSequenceIndex = pose::primary(model.sequences, anim::STAND);
+        if (instance.currentSequenceIndex < 0 && !model.sequences.empty()) instance.currentSequenceIndex = 0;
+        if (instance.currentSequenceIndex >= 0) {
+            instance.currentAnimationId = model.sequences[instance.currentSequenceIndex].id;
+            instance.animationLoop = true;
         }
 
         // Only log missing animation once per model (reduce spam)
@@ -2391,16 +2383,17 @@ void CharacterRenderer::playAnimation(uint32_t instanceId, uint32_t animationId,
 
 void CharacterRenderer::update(float deltaTime, const glm::vec3& cameraPos,
                                const glm::mat4* viewProjection) {
+    if (!std::isfinite(deltaTime) || deltaTime < 0.f) deltaTime = 0.f;
     Frustum animationFrustum;
     if (viewProjection) animationFrustum.extractFromMatrix(*viewProjection);
     // Distance culling for animation updates in dense areas.
-    const float animUpdateRadius = static_cast<float>(envSizeOrDefault("WOWEE_CHAR_ANIM_RADIUS", 120));
+    static const float animUpdateRadius = static_cast<float>(envSizeOrDefault("WOWEE_CHAR_ANIM_RADIUS", 120)); // 4.72 read once
     const float animUpdateRadiusSq = animUpdateRadius * animUpdateRadius;
     // Creature birds are rendered by this path rather than M2Renderer.  Their
     // rapid wing motion remains conspicuous at distance, and the render radius
     // can be larger than the generic animation radius.  Use the same boundary
     // as rendering so a visible bird never holds its last bone pose.
-    const float birdUpdateRadius = static_cast<float>(envSizeOrDefault("WOWEE_CHAR_RENDER_RADIUS", 130));
+    static const float birdUpdateRadius = static_cast<float>(envSizeOrDefault("WOWEE_CHAR_RENDER_RADIUS", 130)); // 4.72 read once
     const float birdUpdateRadiusSq = birdUpdateRadius * birdUpdateRadius;
 
     // Single pass: fade-in, movement, and animation bone collection
@@ -2421,7 +2414,7 @@ void CharacterRenderer::update(float deltaTime, const glm::vec3& cameraPos,
         // Interpolate creature movement
         if (inst.isMoving) {
             inst.moveElapsed += deltaTime;
-            float t = inst.moveElapsed / inst.moveDuration;
+            float t = inst.moveDuration > 0.f ? inst.moveElapsed / inst.moveDuration : 1.f;
             if (t >= 1.0f) {
                 inst.position = inst.moveEnd;
                 inst.isMoving = false;
@@ -2437,28 +2430,25 @@ void CharacterRenderer::update(float deltaTime, const glm::vec3& cameraPos,
         float distSq = glm::distance2(inst.position, cameraPos);
         const bool isSkyBird = inst.cachedModel && inst.cachedModel->isSkyBird;
         const float updateRadiusSq = isSkyBird ? birdUpdateRadiusSq : animUpdateRadiusSq;
-        if (distSq > updateRadiusSq && !inst.isSceneModel) continue;
+        // Advance time outside the pose radius too. Otherwise an emote
+        // can resume mid-cast when the player walks back into range.
 
         // Advance global sequence timer (accumulates independently of animation wrapping)
         inst.globalSequenceTime += deltaTime * 1000.0f;
 
         // Always advance animation time (cheap)
         if (inst.cachedModel && !inst.cachedModel->data->sequences.empty()) {
-            if (inst.currentSequenceIndex < 0) {
-                inst.currentSequenceIndex = 0;
-                inst.currentAnimationId = inst.cachedModel->data->sequences[0].id;
+            const auto& clips = inst.cachedModel->data->sequences;
+            if (inst.currentSequenceIndex < 0 || size_t(inst.currentSequenceIndex) >= clips.size() ||
+                clips[inst.currentSequenceIndex].id != inst.currentAnimationId) {
+                playAnimation(pair.first, inst.currentAnimationId, inst.animationLoop, inst.oneShotReturnAnim);
+                if (inst.currentSequenceIndex < 0 || size_t(inst.currentSequenceIndex) >= clips.size()) continue;
             }
             const auto& seq = inst.cachedModel->data->sequences[inst.currentSequenceIndex];
             inst.animationTime += deltaTime * 1000.0f;
             if (seq.duration > 0 && inst.animationTime >= static_cast<float>(seq.duration)) {
                 if (inst.animationLoop) {
-                    // Subtract duration instead of fmod to preserve float precision
-                    // fmod() loses precision with large animationTime values
-                    inst.animationTime -= static_cast<float>(seq.duration);
-                    // Clamp to [0, duration) to handle multiple loops in one frame
-                    while (inst.animationTime >= static_cast<float>(seq.duration)) {
-                        inst.animationTime -= static_cast<float>(seq.duration);
-                    }
+                    inst.animationTime = pose::wrap(inst.animationTime, float(seq.duration));
                 } else {
                     // One-shot animation finished: return to the caller-specified
                     // resume anim (NPC state emote) or Stand, unless dead
@@ -2474,6 +2464,7 @@ void CharacterRenderer::update(float deltaTime, const glm::vec3& cameraPos,
             }
         }
 
+        if (distSq > updateRadiusSq && !inst.isSceneModel) continue;
         // Movement and animation clocks continue above; only bone evaluation
         // is skipped offscreen. Use this update's camera, never the previous
         // rendered frame. Scene/glue models and near-plane intersections stay
@@ -2497,10 +2488,9 @@ void CharacterRenderer::update(float deltaTime, const glm::vec3& cameraPos,
             else if (distSq > 45.0f * 45.0f) boneInterval = 2;
         }
 
-        inst.boneUpdateCounter++;
-        bool needsBones = (inst.boneUpdateCounter >= boneInterval) || inst.boneMatrices.empty();
-        if (needsBones) {
-            inst.boneUpdateCounter = 0;
+        // Spread far-away poses over frames without changing the update
+        // rate. A crowd that streamed in together used to spike every 4th frame.
+        if (pose::due(inst.id, inst.boneUpdateCounter++, boneInterval, inst.boneMatrices.empty())) {
             toUpdate_.push_back(std::ref(inst));
         }
     }
@@ -2656,59 +2646,29 @@ void CharacterRenderer::update(float deltaTime, const glm::vec3& cameraPos,
 }
 // --- Bone transform calculation ---
 
-constexpr int32_t kKeyBoneSpineLow = 4;
-
 void CharacterRenderer::calculateBoneMatrices(CharacterInstance& instance) {
     if (!instance.cachedModel) return;
     const auto& model = *instance.cachedModel->data;
-
-    if (model.bones.empty()) {
-        return;
-    }
-
-    size_t numBones = model.bones.size();
-    instance.boneMatrices.resize(numBones);
-    instance.boneUploadState.invalidate();
-
-    const auto& gsd = model.globalSequenceDurations;
-
+    if (model.bones.empty()) return;
     const auto& hierarchy = instance.cachedModel->boneHierarchy;
 
-    // How many more calls the extreme-translation probe below runs for.
-    // Declared here rather than inside the loop so it can be advanced once per
-    // call, after it, instead of on a bone the loop happens to reach.
-    static int diagFrames = 0;
+    // Different animation workers evaluate different instances in parallel.
+    static thread_local unsigned diagFrames = 0;
+    const bool inspect = diagFrames < 3;
+    if (inspect) ++diagFrames;
 
-    for (size_t i : hierarchy.order) {
-        const auto& bone = model.bones[i];
-
-        // Local transform includes pivot bracket: T(pivot)*T*R*S*T(-pivot)
-        // At rest this is identity, so no separate bind pose is needed
-        glm::mat4 localTransform = getBoneTransform(bone, instance.animationTime, instance.globalSequenceTime,
-                                                    instance.currentSequenceIndex, gsd);
-
-        if (bone.keyBoneId == kKeyBoneSpineLow && instance.torsoYawOverrideRad != 0.0f) {
-            glm::mat4 extraYaw = glm::translate(glm::mat4(1.0f), bone.pivot)
-                                * glm::rotate(glm::mat4(1.0f), instance.torsoYawOverrideRad, glm::vec3(0.0f, 0.0f, 1.0f))
-                                * glm::translate(glm::mat4(1.0f), -bone.pivot);
-            localTransform = extraYaw * localTransform;
-        }
-
-        // Compose with parent
-        const int32_t parent = hierarchy.parents[i];
-        if (parent >= 0) {
-            instance.boneMatrices[i] = multiplyBoneMatrices(instance.boneMatrices[static_cast<size_t>(parent)], localTransform);
-        } else {
-            instance.boneMatrices[i] = localTransform;
-        }
-
+    const bool changed = instance.poseCache.evaluate(
+        model, hierarchy, instance.currentSequenceIndex, instance.animationTime,
+        instance.globalSequenceTime, instance.torsoYawOverrideRad, instance.boneMatrices,
+        [&](size_t i, const glm::mat4& localTransform) {
         // Diagnostic: detect bones with extreme translation. Gated so the abs()
         // probes and the post-loop counter bump only run for the first few frames.
-        if (diagFrames < 3) {
+        if (inspect) {
             float tx = std::abs(instance.boneMatrices[i][3][0]);
             float ty = std::abs(instance.boneMatrices[i][3][1]);
             float tz = std::abs(instance.boneMatrices[i][3][2]);
             if (tx > 50.0f || ty > 50.0f || tz > 50.0f) {
+                const auto& bone = model.bones[i];
                 LOG_DEBUG("BONE DIAG: bone[", i, "] keyBone=", bone.keyBoneId,
                             " flags=0x", std::hex, bone.flags, std::dec,
                             " parent=", bone.parentBone,
@@ -2722,48 +2682,8 @@ void CharacterRenderer::calculateBoneMatrices(CharacterInstance& instance) {
                             " seqIdx=", instance.currentSequenceIndex);
             }
         }
-    }
-    // Once per call, not once per last bone. The bump used to sit inside the
-    // loop under `i == numBones - 1`, which this loop does reach - but a
-    // counter that only advances on a condition inside the block it guards is
-    // the shape that had a light-volume diagnostic logging every frame of every
-    // session (a5080cec), and one `continue` added above would make this the
-    // same fault. tools/bounded_log_check.py reports it.
-    if (diagFrames < 3) diagFrames++;
-}
-
-glm::mat4 CharacterRenderer::getBoneTransform(const pipeline::M2Bone& bone, float animTime, float globalSeqTime,
-                                               int sequenceIndex, const std::vector<uint32_t>& globalSeqDurations) {
-    // Resolve global sequences: bones with globalSequence >= 0 use sequence 0
-    // with time wrapped at the global sequence duration, independent of the
-    // character's current animation.
-    glm::vec3 translation = m2_track::sampleVec3(
-        bone.translation, sequenceIndex, animTime, globalSeqTime,
-        globalSeqDurations, glm::vec3(0.0f));
-    glm::quat rotation = m2_track::sampleQuat(
-        bone.rotation, sequenceIndex, animTime, globalSeqTime,
-        globalSeqDurations);
-    glm::vec3 scale = m2_track::sampleVec3(
-        bone.scale, sequenceIndex, animTime, globalSeqTime,
-        globalSeqDurations, glm::vec3(1.0f));
-
-    // M2 bone transform: T(pivot) * T(trans) * R(rot) * S(scale) * T(-pivot).
-    // Build directly instead of chaining glm::translate/rotate/scale (each of
-    // those is a full mat4 multiply). The composed matrix has:
-    //   linear part      = R * diag(scale)     (3 column scales of R)
-    //   translation part = pivot + trans - RS * pivot
-    glm::mat3 R = glm::mat3_cast(rotation);
-    glm::vec3 c0 = R[0] * scale.x;
-    glm::vec3 c1 = R[1] * scale.y;
-    glm::vec3 c2 = R[2] * scale.z;
-    glm::vec3 t  = (bone.pivot + translation)
-                   - (c0 * bone.pivot.x + c1 * bone.pivot.y + c2 * bone.pivot.z);
-    glm::mat4 transform;
-    transform[0] = glm::vec4(c0, 0.0f);
-    transform[1] = glm::vec4(c1, 0.0f);
-    transform[2] = glm::vec4(c2, 0.0f);
-    transform[3] = glm::vec4(t,  1.0f);
-    return transform;
+    });
+    if (changed) instance.boneUploadState.invalidate();
 }
 
 // --- Rendering ---
@@ -2785,7 +2705,7 @@ void CharacterRenderer::prepareRender(uint32_t frameIndex) {
             aci.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
             aci.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
             VmaAllocationInfo allocInfo{};
-            if (vmaCreateBuffer(vkCtx_->getAllocator(), &bci, &aci,
+            if (trackedVmaCreateBuffer(vkCtx_->getAllocator(), &bci, &aci,
                             &instance.boneBuffer[frameIndex], &instance.boneAlloc[frameIndex], &allocInfo) != VK_SUCCESS) {
                 instance.boneBuffer[frameIndex] = VK_NULL_HANDLE;
                 instance.boneAlloc[frameIndex] = VK_NULL_HANDLE;
@@ -2806,12 +2726,12 @@ void CharacterRenderer::prepareRender(uint32_t frameIndex) {
             ai.descriptorPool = boneDescPool_;
             ai.descriptorSetCount = 1;
             ai.pSetLayouts = &boneSetLayout_;
-            VkResult dsRes = vkAllocateDescriptorSets(vkCtx_->getDevice(), &ai, &instance.boneSet[frameIndex]);
+            VkResult dsRes = trackedVkAllocateDescriptorSets(vkCtx_->getDevice(), &ai, &instance.boneSet[frameIndex]);
             if (dsRes != VK_SUCCESS) {
                 LOG_ERROR("CharacterRenderer::prepareRender: bone descriptor alloc failed (instance=",
                           id, ", frame=", frameIndex, ", vk=", static_cast<int>(dsRes), ")");
                 if (instance.boneBuffer[frameIndex]) {
-                    vmaDestroyBuffer(vkCtx_->getAllocator(),
+                    trackedVmaDestroyBuffer(vkCtx_->getAllocator(),
                                      instance.boneBuffer[frameIndex], instance.boneAlloc[frameIndex]);
                     instance.boneBuffer[frameIndex] = VK_NULL_HANDLE;
                     instance.boneAlloc[frameIndex] = VK_NULL_HANDLE;
@@ -2846,8 +2766,12 @@ void CharacterRenderer::setDrawOverrides(DrawOverrides overrides) {
 
 void CharacterRenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const Camera& camera,
                                int drawFilter) {
-    drawsCounted_ = 0;
-    submittedDraws_ = 0;
+    // the deferred blended phase continues the frame's counts (and the draw-filter
+    // numbering) instead of starting them over.
+    if (!blendedPhase_) {
+        drawsCounted_ = 0;
+        submittedDraws_ = 0;
+    }
     if (drawFilter >= 0) lastDrawDescription_.clear();
     if (instances.empty() || !opaquePipeline_) {
         return;
@@ -2869,7 +2793,7 @@ void CharacterRenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet,
         if (detail && !detail->empty()) { lastDrawDescription_ += ' '; lastDrawDescription_ += *detail; }
         return true;
     };
-    const float renderRadius = static_cast<float>(envSizeOrDefault("WOWEE_CHAR_RENDER_RADIUS", 130));
+    static const float renderRadius = static_cast<float>(envSizeOrDefault("WOWEE_CHAR_RENDER_RADIUS", 130)); // 4.72 read once
     const float renderRadiusSq = renderRadius * renderRadius;
     const glm::vec3 camPos = camera.getPosition();
     const float frameTimeSeconds = std::chrono::duration<float>(
@@ -2886,7 +2810,7 @@ void CharacterRenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet,
     if (lastMaterialPoolResetFrame_ != frameIndex) {
         materialRingOffset_[frameSlot] = 0;
         if (materialDescPools_[frameSlot]) {
-            vkResetDescriptorPool(vkCtx_->getDevice(), materialDescPools_[frameSlot], 0);
+            trackedVkResetDescriptorPool(vkCtx_->getDevice(), materialDescPools_[frameSlot], 0);
         }
         materialDescriptorCache_[frameSlot].clear();
         lastMaterialPoolResetFrame_ = frameIndex;
@@ -2926,7 +2850,7 @@ void CharacterRenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet,
         ai.descriptorPool = materialDescPools_[frameSlot];
         ai.descriptorSetCount = 1;
         ai.pSetLayouts = &materialSetLayout_;
-        if (vkAllocateDescriptorSets(vkCtx_->getDevice(), &ai, &set) != VK_SUCCESS)
+        if (trackedVkAllocateDescriptorSets(vkCtx_->getDevice(), &ai, &set) != VK_SUCCESS)
             return VK_NULL_HANDLE;
 
         VkDescriptorBufferInfo bufferInfo{};
@@ -2946,12 +2870,12 @@ void CharacterRenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet,
     };
 
     // Bind per-frame descriptor set (set 0) -- shared across all draws
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+    countedCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                             pipelineLayout_, 0, 1, &perFrameSet, 0, nullptr);
 
     // Start with opaque pipeline
     VkPipeline currentPipeline = opaquePipeline_;
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, currentPipeline);
+    countedCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, currentPipeline);
 
     for (auto& pair : instances) {
         auto& instance = pair.second;
@@ -2973,6 +2897,12 @@ void CharacterRenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet,
 
         // Skip models without GPU buffers
         if (!gpuModel.vertexBuffer) continue;
+        // the deferred blended phase skips a model with no blended batch before binding anything.
+        if (blendedPhase_) {
+            bool anyBlended = gpuModel.data && gpuModel.batchStatics.size() != gpuModel.data->batches.size(); // unknown: look
+            for (const auto& st : gpuModel.batchStatics) if (st.blendMode >= 2) { anyBlended = true; break; }
+            if (!anyBlended) continue;
+        }
         // A missing skin is a loading state, not a white material. Model-level
         // binding below switches every instance over when its body is ready.
         if (gpuModel.bodyTextureRequired && !instance.isSceneModel) {
@@ -3018,7 +2948,7 @@ void CharacterRenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet,
 
             // Bind bone descriptor set (set 2)
             if (instance.boneSet[frameIndex]) {
-                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                countedCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                         pipelineLayout_, 2, 1, &instance.boneSet[frameIndex], 0, nullptr);
             }
         }
@@ -3042,13 +2972,13 @@ void CharacterRenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet,
             const auto flushDraw = [&] {
                 if (!pendingDraw.count) return;
                 if (pendingDraw.pipeline != currentPipeline) {
-                    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pendingDraw.pipeline);
+                    countedCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pendingDraw.pipeline);
                     currentPipeline = pendingDraw.pipeline;
                 }
-                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                countedCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                     pipelineLayout_, 1, 1, &pendingDraw.material, 1, &pendingDraw.offset);
                 vkCmdSetDepthBias(cmd, pendingDraw.bias, 0.0f, 0.0f);
-                vkCmdDrawIndexed(cmd, pendingDraw.count, 1, pendingDraw.first, 0, 0);
+                countedCmdDrawIndexed(cmd, pendingDraw.count, 1, pendingDraw.first, 0, 0);
                 ++submittedDraws_;
                 pendingDraw.count = 0;
             };
@@ -3149,6 +3079,12 @@ void CharacterRenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet,
                 const uint16_t bm = bs.blendMode;
                 if (pass == 0 && bm != 0) continue;  // pass 0: opaque only
                 if (pass == 1 && bm == 0) continue;   // pass 1: non-opaque only
+                // frame-wide transparent pass: the blended batches (mode 2 and up, no depth
+                // write) wait for renderBlendedPass(); that phase draws nothing else.
+                if (deferBlendedPass_ && renderPassOverride_ == VK_NULL_HANDLE) {
+                    if (!blendedPhase_ && pass == 1 && bm >= 2) continue;
+                    if (blendedPhase_ && (pass == 0 || bm < 2)) continue;
+                }
                 if (applyGeosetFilter) {
                     if (instance.activeGeosets.find(batch.submeshId) == instance.activeGeosets.end()) {
                         continue;
@@ -3590,6 +3526,9 @@ void CharacterRenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet,
             } // end pass loop
             flushDraw();
         } else {
+            // the whole-model fallback (an instance fade or a model without batches) belongs
+            // to the depth-writing phase; the deferred blended phase has nothing to add here.
+            if (blendedPhase_) continue;
             // Draw entire model with first texture
             VkTexture* texPtr = !gpuModel.textureIds.empty() ? gpuModel.textureIds[0] : whiteTexture_.get();
             if (!texPtr || !texPtr->isValid()) texPtr = whiteTexture_.get();
@@ -3602,7 +3541,7 @@ void CharacterRenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet,
             VkPipeline fallbackPipeline = (instance.opacity < 0.999f)
                 ? translucentPipeline_ : opaquePipeline_;
             if (fallbackPipeline != currentPipeline) {
-                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, fallbackPipeline);
+                countedCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, fallbackPipeline);
                 currentPipeline = fallbackPipeline;
             }
 
@@ -3642,11 +3581,11 @@ void CharacterRenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet,
             if (!materialSet) continue;
 
             const uint32_t dynamicOffset = matOffset2;
-            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+            countedCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                     pipelineLayout_, 1, 1, &materialSet, 1, &dynamicOffset);
 
             if (!takeDraw("whole-model", gpuModel.indexCount, 0)) continue;
-            vkCmdDrawIndexed(cmd, gpuModel.indexCount, 1, 0, 0, 0);
+            countedCmdDrawIndexed(cmd, gpuModel.indexCount, 1, 0, 0, 0);
             ++submittedDraws_;
         }
     }
@@ -3700,7 +3639,7 @@ bool CharacterRenderer::initializeShadow(VkRenderPass shadowRenderPass) {
         texPoolCI.poolSizeCount = 2;
         texPoolCI.pPoolSizes = texPoolSizes;
         for (uint32_t f = 0; f < kShadowTexPoolFrames; ++f) {
-            if (vkCreateDescriptorPool(device, &texPoolCI, nullptr, &shadowTexPool_[f]) != VK_SUCCESS) {
+            if (trackedVkCreateDescriptorPool(device, &texPoolCI, nullptr, &shadowTexPool_[f]) != VK_SUCCESS) {
                 LOG_ERROR("CharacterRenderer: failed to create shadow texture pool ", f);
                 return false;
             }
@@ -3799,7 +3738,7 @@ void CharacterRenderer::renderShadow(VkCommandBuffer cmd, const glm::mat4& light
     // Rewinding for the second region would update sets already used by the first.
     if (shadowPassIndex == 0) shadowTextureCache_.beginFrameSlot(frameIndex);
 
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowPipeline_);
+    countedCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowPipeline_);
 
     // The receiver sphere is not the light's caster volume: a low sun can
     // project an upstream NPC/attachment into the map from outside that sphere.
@@ -3861,7 +3800,7 @@ void CharacterRenderer::renderShadow(VkCommandBuffer cmd, const glm::mat4& light
                 aci.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
                 aci.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
                 VmaAllocationInfo ai{};
-                if (vmaCreateBuffer(vkCtx_->getAllocator(), &bci, &aci,
+                if (trackedVmaCreateBuffer(vkCtx_->getAllocator(), &bci, &aci,
                     &inst.boneBuffer[frameIndex], &inst.boneAlloc[frameIndex], &ai) != VK_SUCCESS) {
                     inst.boneBuffer[frameIndex] = VK_NULL_HANDLE;
                     inst.boneAlloc[frameIndex] = VK_NULL_HANDLE;
@@ -3882,12 +3821,12 @@ void CharacterRenderer::renderShadow(VkCommandBuffer cmd, const glm::mat4& light
                 dsAI.descriptorPool = boneDescPool_;
                 dsAI.descriptorSetCount = 1;
                 dsAI.pSetLayouts = &boneSetLayout_;
-                VkResult dsRes = vkAllocateDescriptorSets(device, &dsAI, &inst.boneSet[frameIndex]);
+                VkResult dsRes = trackedVkAllocateDescriptorSets(device, &dsAI, &inst.boneSet[frameIndex]);
                 if (dsRes != VK_SUCCESS) {
                     LOG_ERROR("CharacterRenderer[shadow]: bone descriptor allocation failed (instance=",
                               inst.id, ", frame=", frameIndex, ", vk=", static_cast<int>(dsRes), ")");
                     if (inst.boneBuffer[frameIndex]) {
-                        vmaDestroyBuffer(vkCtx_->getAllocator(),
+                        trackedVmaDestroyBuffer(vkCtx_->getAllocator(),
                                          inst.boneBuffer[frameIndex], inst.boneAlloc[frameIndex]);
                         inst.boneBuffer[frameIndex] = VK_NULL_HANDLE;
                         inst.boneAlloc[frameIndex] = VK_NULL_HANDLE;
@@ -3927,7 +3866,7 @@ void CharacterRenderer::renderShadow(VkCommandBuffer cmd, const glm::mat4& light
             // this pipeline layout. M2 shadow submission before this pass can
             // disturb descriptor compatibility.
             VkDescriptorSet sets[2] = {shadowParams_.set, inst.boneSet[frameIndex]};
-            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowPipelineLayout_,
+            countedCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowPipelineLayout_,
                 0, 2, sets, 0, nullptr);
             currentTexSet = shadowParams_.set;
             vkCmdPushConstants(cmd, shadowPipelineLayout_, VK_SHADER_STAGE_VERTEX_BIT, 0, 128, &push);
@@ -3945,11 +3884,11 @@ void CharacterRenderer::renderShadow(VkCommandBuffer cmd, const glm::mat4& light
             if (!pendingCount) return;
             ensureDrawState();
             if (pendingTexture != currentTexSet) {
-                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowPipelineLayout_,
+                countedCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowPipelineLayout_,
                                         0, 1, &pendingTexture, 0, nullptr);
                 currentTexSet = pendingTexture;
             }
-            vkCmdDrawIndexed(cmd, pendingCount, 1, pendingFirst, 0, 0);
+            countedCmdDrawIndexed(cmd, pendingCount, 1, pendingFirst, 0, 0);
             ++submittedBatches;
             submitted = true;
             pendingCount = 0;

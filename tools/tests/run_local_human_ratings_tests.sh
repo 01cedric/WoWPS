@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+TEST_DIR="$(mktemp -d)"
+trap 'rm -rf "$TEST_DIR"' EXIT
+SAN_FLAGS=()
+if [ "${SANITIZE:-0}" = 1 ]; then SAN_FLAGS=(-fsanitize=address,undefined -fno-omit-frame-pointer); fi
+"${CXX:-c++}" -std=c++20 -O0 -g -ffunction-sections -fdata-sections "${SAN_FLAGS[@]}" \
+    -I"$ROOT/include" -I"$ROOT/extern" -I"$ROOT/extern/glm" \
+    "$ROOT/tools/tests/local_human_ratings_test.cpp" "$ROOT/src/pipeline/dbc_loader.cpp" "$ROOT/src/core/logger.cpp" \
+    -Wl,--gc-sections -pthread -o "$TEST_DIR/local_human_ratings_test"
+"$TEST_DIR/local_human_ratings_test"

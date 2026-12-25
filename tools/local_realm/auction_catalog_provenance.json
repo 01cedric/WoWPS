@@ -3,9 +3,9 @@
   "commit": "4e80596cdaa21fa31830522f6f2d7ed8750bfffd",
   "rows": 46096,
   "sourceHashes": {
-    "item_template.sql": "bd4859be01946ca1521f7896f558f665e1e1d98890757a3df30e717b62768cc6",
-    "creature_loot_template.sql": "92ebbddabe4fa8baed2ca553dddf69c061bbdf79831c18da33a5ea526dc347a1",
-    "reference_loot_template.sql": "0018f3dc7fa45479e05fcc4e0f28d10e49d7d016121e709b66e8d31315c65b25"
+    "item_template.sql": "5e6d2f81047958884ffe542236ea8a9e8d444d8836dc22ab54d49257b2bba960",
+    "creature_loot_template.sql": "85bd6f9c40ba91797e523b671e4586b1d5b7092bfbcb9b3f1926bcfb738052ff",
+    "reference_loot_template.sql": "5a0a13ee353566334881100ea323fd315ceb14adaed7e8c197db9d4624c011c0"
   },
   "dropProbabilityPolicy": "Highest known positive ungrouped nonquest normal creature-loot chance; unknown/grouped/reference-only rates carry no probability premium",
   "marketMounts": [

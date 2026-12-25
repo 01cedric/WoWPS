@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstring>
+#include <cstdlib>
 #include <fstream>
 #include <vector>
 
@@ -57,7 +58,136 @@ bool createGpuBuffer(VmaAllocator allocator, VkDeviceSize size, VkBufferUsageFla
     bci.usage = usage;
     VmaAllocationCreateInfo aci{};
     aci.usage = VMA_MEMORY_USAGE_GPU_ONLY;
-    return vmaCreateBuffer(allocator, &bci, &aci, &outBuffer, &outAlloc, nullptr) == VK_SUCCESS;
+    return trackedVmaCreateBuffer(allocator, &bci, &aci, &outBuffer, &outAlloc, nullptr) == VK_SUCCESS;
+}
+
+// Keep the fixed destination allocation; only the temporary copy source changes.
+bool uploadGrassBuffer(VkContext& ctx, VkBuffer destination, const void* data,
+                       VkDeviceSize bytes) {
+    // A barrier on the diagnostic second queue cannot order reads submitted
+    // earlier on graphics. Establish that completion before overwriting a
+    // shared allocation. Normal graphics-queue uploads need no CPU idle.
+    static const bool asyncUploadQueue = [] {
+        const char* v = std::getenv("WOWEE_VK_ASYNC_UPLOAD_QUEUE");
+        return v && *v && *v != '0';
+    }();
+    if (ctx.isInUploadBatch() && ctx.hasDedicatedTransferQueue() && asyncUploadQueue &&
+        !ctx.waitIdleForResourceChange("grass shared-buffer overwrite")) return false;
+    const VmaAllocator allocator = ctx.getAllocator();
+    AllocatedBuffer staging = createBuffer(allocator, bytes,
+        VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VMA_MEMORY_USAGE_CPU_ONLY);
+    if (!staging.buffer || !staging.allocation) {
+        destroyBuffer(allocator, staging);
+        return false;
+    }
+    try {
+        void* mapped = nullptr;
+        const VkResult mapping = vmaMapMemory(allocator, staging.allocation, &mapped);
+        if (mapping != VK_SUCCESS || !mapped) {
+            if (mapping == VK_SUCCESS) vmaUnmapMemory(allocator, staging.allocation);
+            destroyBuffer(allocator, staging);
+            return false;
+        }
+        std::memcpy(mapped, data, bytes);
+        const VkResult flushed = vmaFlushAllocation(allocator, staging.allocation, 0, bytes);
+        vmaUnmapMemory(allocator, staging.allocation);
+        if (flushed != VK_SUCCESS) {
+            destroyBuffer(allocator, staging);
+            return false;
+        }
+        const VkBuffer source = staging.buffer;
+        if (!ctx.isInUploadBatch()) {
+            // Register before recording, so allocation failure cannot destroy
+            // a source referenced by a submitted command. Retain on failed wait.
+            ctx.deferAfterAllFrameFences([allocator, pending = staging]() mutable {
+                destroyBuffer(allocator, pending);
+            });
+            staging = {};
+        }
+        const bool uploaded = ctx.immediateSubmit([&](VkCommandBuffer cmd) {
+            if (ctx.isInUploadBatch()) {
+                // The command buffer exists now. Fallible ownership admission
+                // precedes the copy, and makes a grass-only batch nonempty.
+                ctx.deferStagingCleanup(staging);
+                staging = {};
+            }
+            VkBufferCopy region{};
+            region.size = bytes;
+            VkBufferMemoryBarrier2 barrier{.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2};
+            barrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+            barrier.srcAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+            barrier.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+            barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            barrier.buffer = destination;
+            barrier.size = bytes;
+            VkDependencyInfo dependency{.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+            dependency.bufferMemoryBarrierCount = 1;
+            dependency.pBufferMemoryBarriers = &barrier;
+            cmdPipelineBarrier2(cmd, dependency);
+            vkCmdCopyBuffer(cmd, source, destination, 1, &region);
+            barrier.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+            barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+            barrier.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT;
+            cmdPipelineBarrier2(cmd, dependency);
+        });
+        destroyBuffer(allocator, staging);
+        return uploaded;
+    } catch (...) {
+        destroyBuffer(allocator, staging);
+        throw;
+    }
+}
+
+bool readGrassCounter(VkContext& ctx, VkBuffer source, VkDrawIndexedIndirectCommand& out) {
+    // immediateSubmit only records inside a batch; there is nothing to read yet.
+    if (ctx.isInUploadBatch()) return false;
+    const auto allocator = ctx.getAllocator();
+    auto readback = createBuffer(allocator, sizeof(out), VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                 VMA_MEMORY_USAGE_GPU_TO_CPU);
+    if (!readback.buffer || !readback.allocation) {
+        destroyBuffer(allocator, readback);
+        return false;
+    }
+    const auto buffer = readback.buffer;
+    const auto allocation = readback.allocation;
+    try {
+        ctx.deferAfterAllFrameFences([allocator, pending = readback]() mutable {
+            destroyBuffer(allocator, pending);
+        });
+        readback = {};
+        if (!ctx.immediateSubmit([&](VkCommandBuffer cmd) {
+            VkMemoryBarrier2 barrier{.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+            barrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+            barrier.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+            barrier.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+            barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+            VkDependencyInfo dependency{.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+            dependency.memoryBarrierCount = 1;
+            dependency.pMemoryBarriers = &barrier;
+            cmdPipelineBarrier2(cmd, dependency);
+            VkBufferCopy region{};
+            region.size = sizeof(out);
+            vkCmdCopyBuffer(cmd, source, buffer, 1, &region);
+            barrier.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+            barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            barrier.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+            barrier.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+            cmdPipelineBarrier2(cmd, dependency);
+        })) return false;
+        void* mapped = nullptr;
+        if (vmaMapMemory(allocator, allocation, &mapped) != VK_SUCCESS) return false;
+        const bool valid = mapped &&
+            vmaInvalidateAllocation(allocator, allocation, 0, sizeof(out)) == VK_SUCCESS;
+        if (valid) std::memcpy(&out, mapped, sizeof(out));
+        vmaUnmapMemory(allocator, allocation);
+        return valid;
+    } catch (...) {
+        destroyBuffer(allocator, readback);
+        throw;
+    }
 }
 
 bool createMappedBuffer(VmaAllocator allocator, VkDeviceSize size, VkBufferUsageFlags usage,
@@ -69,7 +199,16 @@ bool createMappedBuffer(VmaAllocator allocator, VkDeviceSize size, VkBufferUsage
     aci.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
     aci.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
     VmaAllocationInfo ai{};
-    if (vmaCreateBuffer(allocator, &bci, &aci, &outBuffer, &outAlloc, &ai) != VK_SUCCESS) {
+    if (trackedVmaCreateBuffer(allocator, &bci, &aci, &outBuffer, &outAlloc, &ai) != VK_SUCCESS) {
+        return false;
+    }
+    // A successful allocation does not prove the requested persistent mapping
+    // exists. Do not publish an unusable uniform buffer to the frame uploader.
+    if (!outBuffer || !outAlloc || !ai.pMappedData) {
+        if (outBuffer || outAlloc) trackedVmaDestroyBuffer(allocator, outBuffer, outAlloc);
+        outBuffer = VK_NULL_HANDLE;
+        outAlloc = nullptr;
+        outMapped = nullptr;
         return false;
     }
     outMapped = ai.pMappedData;
@@ -186,36 +325,7 @@ bool GrassRenderer::setPopulation(const pipeline::GrassBladeSample* blades, size
     }
 
     const VkDeviceSize bytes = sizeof(GrassBladeGPU) * count;
-    AllocatedBuffer staging = createBuffer(vkCtx_->getAllocator(), bytes,
-                                           VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                                           VMA_MEMORY_USAGE_CPU_ONLY);
-    if (staging.buffer == VK_NULL_HANDLE) return false;
-
-    void* mapped = nullptr;
-    if (vmaMapMemory(vkCtx_->getAllocator(), staging.allocation, &mapped) != VK_SUCCESS) {
-        destroyBuffer(vkCtx_->getAllocator(), staging);
-        return false;
-    }
-    std::memcpy(mapped, packed.data(), bytes);
-    vmaUnmapMemory(vkCtx_->getAllocator(), staging.allocation);
-
-    vkCtx_->immediateSubmit([&](VkCommandBuffer cmd) {
-        VkBufferCopy region{};
-        region.size = bytes;
-        vkCmdCopyBuffer(cmd, staging.buffer, sourceBuffer_, 1, &region);
-    });
-
-    // The staging buffer outlives the call. immediateSubmit does not submit
-    // while an upload batch is open - and one is open for the whole frame -
-    // so it records the copy and returns, and destroying the source here freed
-    // memory the GPU had not read yet. Blades came out of that copy holding
-    // whatever the allocator handed back, which is a field that pops in and
-    // out in patches as it is rebuilt.
-    const VmaAllocator allocator = vkCtx_->getAllocator();
-    AllocatedBuffer pending = staging;
-    vkCtx_->deferAfterFrameFence([allocator, pending]() mutable {
-        destroyBuffer(allocator, pending);
-    });
+    if (!uploadGrassBuffer(*vkCtx_, sourceBuffer_, packed.data(), bytes)) return false;
 
     bladeCount_ = static_cast<uint32_t>(count);
     framesSincePopulated_ = 0;
@@ -277,7 +387,7 @@ bool GrassRenderer::createCullPipeline() {
     poolCi.maxSets = kFrames * 2;
     poolCi.poolSizeCount = 2;
     poolCi.pPoolSizes = poolSizes;
-    if (vkCreateDescriptorPool(device, &poolCi, nullptr, &descPool_) != VK_SUCCESS) {
+    if (trackedVkCreateDescriptorPool(device, &poolCi, nullptr, &descPool_) != VK_SUCCESS) {
         return false;
     }
 
@@ -327,7 +437,7 @@ bool GrassRenderer::createCullPipeline() {
         setAi.descriptorPool = descPool_;
         setAi.descriptorSetCount = 1;
         setAi.pSetLayouts = &cullSetLayout_;
-        if (vkAllocateDescriptorSets(device, &setAi, &cullSet_[i]) != VK_SUCCESS) {
+        if (trackedVkAllocateDescriptorSets(device, &setAi, &cullSet_[i]) != VK_SUCCESS) {
             return false;
         }
 
@@ -383,7 +493,7 @@ bool GrassRenderer::createDrawPipeline(VkDescriptorSetLayout perFrameLayout) {
         setAi.descriptorPool = descPool_;
         setAi.descriptorSetCount = 1;
         setAi.pSetLayouts = &drawSetLayout_;
-        if (vkAllocateDescriptorSets(device, &setAi, &drawSet_[i]) != VK_SUCCESS) {
+        if (trackedVkAllocateDescriptorSets(device, &setAi, &drawSet_[i]) != VK_SUCCESS) {
             return false;
         }
         VkDescriptorBufferInfo sourceInfo{
@@ -457,6 +567,7 @@ bool GrassRenderer::buildDrawPipeline() {
 
 void GrassRenderer::dispatchCull(VkCommandBuffer cmd, uint32_t frameIndex, const Camera& camera,
                                  const glm::vec3& rangeCenter) {
+    if (frameIndex < kFrames) cullReady_[frameIndex] = false;
     if (!isReady() || frameIndex >= kFrames || bladeCount_ == 0) return;
 
     // WOWEE_GRASS_DEBUG=1: every couple of seconds, read back how many blades
@@ -468,22 +579,9 @@ void GrassRenderer::dispatchCull(VkCommandBuffer cmd, uint32_t frameIndex, const
     if (debug) {
         static uint32_t tick = 0;
         if (++tick % 120 == 0) {
-            AllocatedBuffer readback = createBuffer(vkCtx_->getAllocator(),
-                                                    sizeof(VkDrawIndexedIndirectCommand),
-                                                    VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                                    VMA_MEMORY_USAGE_GPU_TO_CPU);
-            if (readback.buffer != VK_NULL_HANDLE) {
-                const uint32_t slot = (frameIndex + kFrames - 1) % kFrames;
-                vkCtx_->immediateSubmit([&](VkCommandBuffer copyCmd) {
-                    VkBufferCopy region{};
-                    region.size = sizeof(VkDrawIndexedIndirectCommand);
-                    vkCmdCopyBuffer(copyCmd, indirectBuffer_[slot], readback.buffer, 1, &region);
-                });
-                void* mapped = nullptr;
-                if (vmaMapMemory(vkCtx_->getAllocator(), readback.allocation, &mapped) == VK_SUCCESS) {
-                    VkDrawIndexedIndirectCommand command{};
-                    std::memcpy(&command, mapped, sizeof(command));
-                    vmaUnmapMemory(vkCtx_->getAllocator(), readback.allocation);
+            const uint32_t slot = (frameIndex + kFrames - 1) % kFrames;
+            VkDrawIndexedIndirectCommand command{};
+            if (readGrassCounter(*vkCtx_, indirectBuffer_[slot], command)) {
                     const glm::vec3 camPos = camera.getPosition();
                     LOG_INFO("Grass debug: ", command.instanceCount, " of ", bladeCount_,
                              " kept, player=(", rangeCenter.x, ",", rangeCenter.y,
@@ -500,8 +598,6 @@ void GrassRenderer::dispatchCull(VkCommandBuffer cmd, uint32_t frameIndex, const
                                   << camPos.y << "," << camPos.z << ")\n";
                         debugFile.flush();
                     }
-                }
-                destroyBuffer(vkCtx_->getAllocator(), readback);
             }
         }
     }
@@ -530,6 +626,13 @@ void GrassRenderer::dispatchCull(VkCommandBuffer cmd, uint32_t frameIndex, const
         uniforms.debugFlags = (noFrustum ? 1u : 0u) | (noDistance ? 2u : 0u);
         uniforms.bladeCount = bladeCount_;
         std::memcpy(cullUniformMapped_[frameIndex], &uniforms, sizeof(uniforms));
+        if (vmaFlushAllocation(vkCtx_->getAllocator(), cullUniformAlloc_[frameIndex],
+                               0, sizeof(uniforms)) != VK_SUCCESS) {
+            LOG_ERROR("Grass cull uniform flush failed; skipping this frame");
+            return;
+        }
+    } else {
+        return;
     }
 
     // Reset the compaction counter. Only instanceCount is zeroed; the rest of
@@ -556,10 +659,10 @@ void GrassRenderer::dispatchCull(VkCommandBuffer cmd, uint32_t frameIndex, const
         cmdPipelineBarrier2(cmd, dep);
     }
 
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cullPipeline_);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cullPipelineLayout_, 0, 1,
+    countedCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cullPipeline_);
+    countedCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cullPipelineLayout_, 0, 1,
                             &cullSet_[frameIndex], 0, nullptr);
-    vkCmdDispatch(cmd, (bladeCount_ + 63) / 64, 1, 1);
+    countedCmdDispatch(cmd, (bladeCount_ + 63) / 64, 1, 1);
 
     // Hand the results to the draw: the index list is read by the vertex stage,
     // the command itself by the indirect draw. No host access anywhere.
@@ -576,6 +679,7 @@ void GrassRenderer::dispatchCull(VkCommandBuffer cmd, uint32_t frameIndex, const
         dep.pMemoryBarriers = &barrier;
         cmdPipelineBarrier2(cmd, dep);
     }
+    cullReady_[frameIndex] = true;
 }
 
 bool GrassRenderer::setProfiles(const std::vector<pipeline::GrassProfile>& profiles) {
@@ -595,29 +699,7 @@ bool GrassRenderer::setProfiles(const std::vector<pipeline::GrassProfile>& profi
     }
 
     const VkDeviceSize bytes = sizeof(GrassProfileGPU) * count;
-    AllocatedBuffer staging = createBuffer(vkCtx_->getAllocator(), bytes,
-                                           VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                                           VMA_MEMORY_USAGE_CPU_ONLY);
-    if (staging.buffer == VK_NULL_HANDLE) return false;
-    void* mapped = nullptr;
-    if (vmaMapMemory(vkCtx_->getAllocator(), staging.allocation, &mapped) != VK_SUCCESS) {
-        destroyBuffer(vkCtx_->getAllocator(), staging);
-        return false;
-    }
-    std::memcpy(mapped, packed.data(), bytes);
-    vmaUnmapMemory(vkCtx_->getAllocator(), staging.allocation);
-    vkCtx_->immediateSubmit([&](VkCommandBuffer cmd) {
-        VkBufferCopy region{};
-        region.size = bytes;
-        vkCmdCopyBuffer(cmd, staging.buffer, profileBuffer_, 1, &region);
-    });
-    // Outlives the call, for the same reason setPopulation's does.
-    const VmaAllocator allocator = vkCtx_->getAllocator();
-    AllocatedBuffer pending = staging;
-    vkCtx_->deferAfterFrameFence([allocator, pending]() mutable {
-        destroyBuffer(allocator, pending);
-    });
-    return true;
+    return uploadGrassBuffer(*vkCtx_, profileBuffer_, packed.data(), bytes);
 }
 
 void GrassRenderer::recreatePipelines() {
@@ -646,34 +728,17 @@ void GrassRenderer::reportCullResult() {
     // the value it was created with - which is zero, and indistinguishable
     // from a cull that kept nothing. Wait for both slots to have run.
     if (++framesSincePopulated_ < 4) return;
-    cullReported_ = true;
-
-    AllocatedBuffer readback = createBuffer(vkCtx_->getAllocator(),
-                                            sizeof(VkDrawIndexedIndirectCommand),
-                                            VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                            VMA_MEMORY_USAGE_GPU_TO_CPU);
-    if (readback.buffer == VK_NULL_HANDLE) return;
-
-    vkCtx_->immediateSubmit([&](VkCommandBuffer copyCmd) {
-        VkBufferCopy region{};
-        region.size = sizeof(VkDrawIndexedIndirectCommand);
-        vkCmdCopyBuffer(copyCmd, indirectBuffer_[0], readback.buffer, 1, &region);
-    });
-
-    void* mapped = nullptr;
-    if (vmaMapMemory(vkCtx_->getAllocator(), readback.allocation, &mapped) == VK_SUCCESS) {
-        VkDrawIndexedIndirectCommand command{};
-        std::memcpy(&command, mapped, sizeof(command));
-        vmaUnmapMemory(vkCtx_->getAllocator(), readback.allocation);
+    VkDrawIndexedIndirectCommand command{};
+    if (readGrassCounter(*vkCtx_, indirectBuffer_[0], command)) {
+        cullReported_ = true;
         LOG_INFO("Grass cull result: ", command.instanceCount, " of ", bladeCount_,
                  " blades survived, indexCount=", command.indexCount);
     }
-    destroyBuffer(vkCtx_->getAllocator(), readback);
 }
 
 void GrassRenderer::render(VkCommandBuffer cmd, uint32_t frameIndex,
                            VkDescriptorSet perFrameSet) {
-    if (!isReady() || frameIndex >= kFrames || bladeCount_ == 0) return;
+    if (!isReady() || frameIndex >= kFrames || bladeCount_ == 0 || !cullReady_[frameIndex]) return;
 
     if (!drawReported_) {
         drawReported_ = true;
@@ -681,16 +746,16 @@ void GrassRenderer::render(VkCommandBuffer cmd, uint32_t frameIndex,
                  " blades in the source buffer");
     }
 
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_, 0, 1,
+    countedCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_);
+    countedCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_, 0, 1,
                             &perFrameSet, 0, nullptr);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_, 1, 1,
+    countedCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_, 1, 1,
                             &drawSet_[frameIndex], 0, nullptr);
     const float fade[2] = {cullDistance_ * kFadeStartFraction, cullDistance_};
     vkCmdPushConstants(cmd, pipelineLayout_, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(fade), fade);
     vkCmdBindIndexBuffer(cmd, indexBuffer_, 0, VK_INDEX_TYPE_UINT16);
     // One command, and its instance count came from the GPU.
-    vkCmdDrawIndexedIndirect(cmd, indirectBuffer_[frameIndex], 0, 1,
+    countedCmdDrawIndexedIndirect(cmd, indirectBuffer_[frameIndex], 0, 1,
                              sizeof(VkDrawIndexedIndirectCommand));
 }
 
@@ -711,6 +776,7 @@ void GrassRenderer::shutdown() {
     for (uint32_t i = 0; i < kFrames; ++i) {
         destroy(allocator, cullUniform_[i], cullUniformAlloc_[i]);
         cullUniformMapped_[i] = nullptr;
+        cullReady_[i] = false;
         destroy(allocator, visibleBuffer_[i], visibleAlloc_[i]);
         destroy(allocator, indirectBuffer_[i], indirectAlloc_[i]);
         cullSet_[i] = VK_NULL_HANDLE;

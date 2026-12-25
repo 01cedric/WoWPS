@@ -2,6 +2,7 @@
 #include "psbc_compile.h"
 extern "C" {
 #include "gnm_helpers.h"
+#include "pm4/amdgfxregs.h"
 }
 #include <cassert>
 #include <cstdio>
@@ -25,6 +26,16 @@ int main(int argc, char** argv) {
     PsbcDescriptorBinding frame[] = {{0,6,1,0,16,UINT32_MAX},{1,1,1,16,48,UINT32_MAX}};
     PsbcDescriptorBinding material[] = {{0,1,1,0,48,UINT32_MAX},{1,6,1,48,16,UINT32_MAX},{2,1,1,64,48,UINT32_MAX}};
     PsbcDescriptorSetLayout sets[] = {{2,64,0,frame},{3,112,0,material}};
+    PsbcDescriptorBinding terrain[9]{};
+    unsigned offset = 0;
+    for (unsigned i=0; i<9; ++i) {
+        const unsigned size = i == 7 ? 16u : 48u;
+        terrain[i] = {i, i == 7 ? 6u : 1u, 1, offset, size, UINT32_MAX};
+        offset += size;
+    }
+    PsbcDescriptorBinding m2[] = {{0,1,1,0,48,UINT32_MAX},{2,6,1,48,16,UINT32_MAX}};
+    if (std::string(argv[2]) == "terrain") sets[1] = {9,offset,0,terrain};
+    if (std::string(argv[2]) == "m2") sets[1] = {2,64,0,m2};
     PsbcCompileOptions options{};
     options.target = PSBC_TARGET_PS4_BASE;
     options.stage = vertex ? PSBC_STAGE_VERTEX : PSBC_STAGE_FRAGMENT;
@@ -55,6 +66,13 @@ int main(int argc, char** argv) {
     assert(descriptorTable);
     std::printf("PASS GFX7 shader codeBytes=%u inputs=%u descriptor table valid\n",
                 metadata.shadercodesize, metadata.numinputsemantics);
+    if (!vertex) {
+        const auto* ps = static_cast<const GnmPsShader*>(metadata.stage);
+        assert(ps);
+        const auto reg = ps->registers.spishaderpgmrsrc1ps;
+        std::printf("PS4 static %s codeBytes=%u VGPR=%u SGPR=%u\n",argv[2],metadata.shadercodesize,
+                    (G_00B028_VGPRS(reg)+1)*4,(G_00B028_SGPRS(reg)+1)*8);
+    }
     psbc_free_output(&output);
     psbc_shutdown();
 }

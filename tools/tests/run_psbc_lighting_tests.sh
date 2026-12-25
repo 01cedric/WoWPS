@@ -2,6 +2,8 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 TEST_DIR="$(mktemp -d)"
+trap 'rm -rf "$TEST_DIR"' EXIT
+SPV_DIR="${1:-$ROOT/assets/shaders}"
 # The bundled PSBC is x86-64 SysV, built with libc++. The adapter supplies
 # libc++ hash/error symbols and refuses console OS operations on the host.
 LINK_FLAGS=()
@@ -19,6 +21,8 @@ done
     "$ROOT/ps4/third_party/ps4_vulkan/lib/libpsbc.orbis.a" \
     "$ROOT/ps4/third_party/ps4_vulkan/lib/libopengnm.a" \
     "${LINK_FLAGS[@]}" -lpthread -ldl -lm -lz -o "$TEST_DIR/psbc_lighting_test"
-"$TEST_DIR/psbc_lighting_test" "$ROOT/assets/shaders/celestial.vert.spv" celestial
-"$TEST_DIR/psbc_lighting_test" "$ROOT/assets/shaders/wmo.frag.spv" wmo
-rm -rf "$TEST_DIR"
+"$TEST_DIR/psbc_lighting_test" "$SPV_DIR/celestial.vert.spv" celestial
+"$TEST_DIR/psbc_lighting_test" "$SPV_DIR/wmo.frag.spv" wmo
+for kind in terrain m2 character; do
+    "$TEST_DIR/psbc_lighting_test" "$SPV_DIR/$kind.frag.spv" "$kind"
+done

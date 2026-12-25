@@ -7,7 +7,7 @@ exclusivity from `spell_group` / `spell_group_stack_rules`
 (SpellMgr::LoadSpellGroups / LoadSpellGroupStackRules, :1700-1933). This
 repository's importer used to know rank identity only through the client's own
 SkillLineAbility.SupercededBySpell column, which is populated on 1,059 of
-10,219 rows (docs/CURRENT_IMPLEMENTATION.md section 7.3). The
+10,219 rows. The
 three files are emitted verbatim, validated the way the loaders validate them,
 and consumed by include/game/local_spell_ranks.hpp.
 

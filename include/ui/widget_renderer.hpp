@@ -56,6 +56,7 @@ public:
     /// through the bags.
     void layout(WidgetTree& tree, float screenW, float screenH);
     void draw(WidgetTree& tree, float screenW, float screenH);
+    size_t preloadVisible(WidgetTree& tree, float screenW, float screenH);
 
     /// What is on screen, and what should be but is not - the instrumentation
     /// the FrameXML transition is being carried out with. Draws nothing.
@@ -127,6 +128,7 @@ private:
     /// Descriptor set for an Interface\ path, loading it on first use. Returns
     /// VK_NULL_HANDLE for anything missing, and remembers the failure so a
     /// mistyped path is not re-read every frame.
+    size_t uploadVisible(const std::vector<const Widget*>& order, bool preload);
     VkDescriptorSet texture(const std::string& path, bool add = false);
     /// Already-uploaded texture for a path, without triggering an upload.
     [[nodiscard]] VkDescriptorSet resident(const std::string& path, bool add = false) const;

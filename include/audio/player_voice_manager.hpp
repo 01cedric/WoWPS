@@ -74,7 +74,8 @@ public:
 
     /// Play a spoken error response for the player's race/gender.
     /// raceId: game Race enum value (1=Human .. 11=Draenei); gender: 0=male, 1=female
-    void playError(PlayerErrorSpeech type, uint8_t raceId, uint8_t gender);
+    /// 4.1894 soundFilterId: a death knight's SoundFilter chain (0 = the plain voice).
+    void playError(PlayerErrorSpeech type, uint8_t raceId, uint8_t gender, uint32_t soundFilterId = 0);
 
 private:
     struct SpeechSample {

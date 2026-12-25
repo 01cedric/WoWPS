@@ -1,4 +1,6 @@
 #include "game/local_bots.hpp"
+#include <chrono>
+#include <random>
 #define private public
 #include "game/local_realm.hpp"
 #undef private
@@ -23,7 +25,7 @@ static std::vector<std::vector<uint8_t>> drain(socket_t socket){
     return packets;
 }
 static void deliver(LocalRealm::Impl& g,const std::vector<uint8_t>& bytes){
-    Reader r(bytes.data(),bytes.size());assert(r.u32()==WireMagic && r.u8()==Version);const auto type=Message(r.u8());assert(r.u16()==bytes.size());
+    Reader r(bytes.data(),bytes.size());assert(r.u32()==WireMagic && r.u8()==WireByte);const auto type=Message(r.u8());assert(r.u16()==bytes.size());
     const auto seq=r.u32();const auto token=r.u64();g.handleClient(type,r,g.host,token,seq);
 }
 int main(int argc,char** argv) {
@@ -89,7 +91,9 @@ int main(int argc,char** argv) {
     assert(actor(game,50).health==std::min(1000u,hp+60) && actor(game,50).vehiclePower==energy-20);
     for(int i=0;i<4;++i)game.tick(.25f,players);
     assert(game.execute(p,shot(hull,enemy,5),players,error));
-    assert(p.xp==80);
+    // KillRewarder::_InitXP gives no experience when the rewarded player (GetCharmerOrOwnerPlayerOrPlayerItself) is on a
+    // vehicle ("not if killer is on vehicle"); the kill credit (_RewardKillCredit) still reaches it.
+    assert(p.xp==0);
     assert(actor(game,51).dead && p.quests[0].status==LocalQuestStatus::Complete && p.quests[0].progress[0]==1);
     events=game.combatEvents();assert(std::any_of(events.begin(),events.end(),[&](const auto& e){return e.kind==LocalCombatEventKind::Kill && e.source==hull && !e.actorIsPlayer;}));
     std::cout<<"PASS gunner handoff/reboard preserve resources, repair target validation, driver-independent quest/kill credit\n";
@@ -255,7 +259,7 @@ int main(int argc,char** argv) {
     // Duplicate command, gap, truncated datagram and wrong session never spend again.
     const auto send=[&](uint32_t id,bool truncated=false,uint64_t token=987){
         Writer w;w.u32(id);w.u8(uint8_t(LocalAction::VehicleAbility));w.u64(enemy);w.u32(0);
-        w.u32(0);w.u32(0);w.u32(0);w.u64(hull);if(truncated)w.bytes.pop_back();g.send(Message::Command,token,w,g.host);h.receive();drain(g.socket);
+        w.u32(0);w.u32(0);w.u32(0);w.u64(hull);w.u8(0);/* LAN243 hasDest */if(truncated)w.bytes.pop_back();g.send(Message::Command,token,w,g.host);h.receive();drain(g.socket);
     };
     actor(h.gameplay,50).vehicleCooldownMs={};actor(h.gameplay,50).vehicleGlobalCooldownMs=0;
     send(1);send(3);send(2,true);send(2,false,444);
@@ -264,18 +268,18 @@ int main(int argc,char** argv) {
     std::cout<<"PASS real UDP ability command, NPC energy/cooldown/threat snapshot, replay/gap/truncation/session rejection\n";
     // Instant command kills settle their deferred immutable fact before the
     // authority can take a save snapshot. The queue itself is deliberately
-    // transient, so saving between execute and the next tick must not lose XP
-    // or quest credit.
+    // transient, so saving between execute and the next tick must not lose the
+    // quest credit (no XP: the owner rides the hull, KillRewarder::_InitXP).
     {
         auto& owner=h.saved[1].player;owner.xp=0;owner.quests=base.quests;
         actor(h.gameplay,50)=baseHull;actor(h.gameplay,51)=baseEnemy;
         std::string result;assert(h.runCommand(owner,shot(hull,enemy,5),result));
-        assert(owner.xp==80 && owner.quests[0].status==LocalQuestStatus::Complete && owner.quests[0].progress[0]==1);
+        assert(owner.vehicleGuid==hull && owner.xp==0 && owner.quests[0].status==LocalQuestStatus::Complete && owner.quests[0].progress[0]==1);
         assert(h.saveRealm());
         LocalRealm restoredRealm;auto& restored=*restoredRealm.impl_;
         restored.directory=temp;restored.gameplay.useContent(content);assert(restored.loadRealm());
         const auto* savedOwner=restored.findSaved(owner.guid);assert(savedOwner);
-        assert(savedOwner->player.xp==80 && savedOwner->player.quests[0].status==LocalQuestStatus::Complete &&
+        assert(savedOwner->player.xp==0 && savedOwner->player.quests[0].status==LocalQuestStatus::Complete &&
                savedOwner->player.quests[0].progress[0]==1);
     }
     std::cout<<"PASS instant kill credit is committed before runCommand returns and survives an immediate realm save\n";

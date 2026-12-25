@@ -1,4 +1,6 @@
 #include "game/local_bots.hpp"
+#include <chrono>
+#include <random>
 #define private public
 #include "game/local_realm.hpp"
 #undef private
@@ -32,7 +34,7 @@ static sockaddr_in loopback(uint16_t port){sockaddr_in a{};initAddress(a);a.sin_
 static std::vector<std::vector<uint8_t>> drain(socket_t socket){std::vector<std::vector<uint8_t>> packets;
     for(;;){std::array<uint8_t,MaxPacket+1> bytes{};const auto n=::recvfrom(socket,reinterpret_cast<char*>(bytes.data()),bytes.size(),net::datagramFlags(),nullptr,nullptr);
         if(n<0){assert(net::isWouldBlock(net::lastError()));break;}assert(size_t(n)<=MaxPacket);packets.emplace_back(bytes.begin(),bytes.begin()+n);}return packets;}
-static void deliver(LocalRealm::Impl& guest,const std::vector<uint8_t>& bytes){Reader r(bytes.data(),bytes.size());assert(r.u32()==WireMagic && r.u8()==Version);
+static void deliver(LocalRealm::Impl& guest,const std::vector<uint8_t>& bytes){Reader r(bytes.data(),bytes.size());assert(r.u32()==WireMagic && r.u8()==WireByte);
     const auto kind=Message(r.u8());assert(r.u16()==bytes.size());const auto seq=r.u32();const auto token=r.u64();guest.handleClient(kind,r,guest.host,token,seq);}
 int main(int argc,char** argv){
     assert(argc==2);const auto path=argv[1];

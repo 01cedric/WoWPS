@@ -22,6 +22,8 @@ fixture = r'''
 #include "core/retained_guid_set.hpp"
 #include "game/local_gameplay.hpp"
 #include "game/local_pet.hpp"
+#include "game/local_combat_state.hpp"
+#include "game/local_threat_view.hpp"
 #include <cassert>
 #include <cstdlib>
 #include <iostream>
@@ -50,6 +52,15 @@ struct Fixture {
         const auto& pets() const{return petRows;}
         bool canAttack(const LocalRealmPlayer&,const LocalRealmNpc& n)const{return n.guid%2;}
         bool isAggressive(const LocalRealmPlayer&,const LocalRealmNpc& n)const{return n.guid%3==0;}
+        // 4.1516 refreshPlayers now also asks for visibility, the disposition pair, combat, summon offers, flying
+        // mounts and pet talents; the fixture answers them without allocating.
+        bool npcVisibleTo(const LocalRealmPlayer&,const LocalRealmNpc&)const{return true;}
+        struct Disposition{bool attackable=false,aggressive=false;};
+        Disposition npcDisposition(const LocalRealmPlayer& p,const LocalRealmNpc& n)const{return {canAttack(p,n),isAggressive(p,n)};}
+        bool combatActive(const LocalRealmPlayer&)const{return false;}
+        uint64_t summonOfferFor(uint64_t)const{return 0;}
+        bool mountCanFly(const LocalRealmPlayer&)const{return false;}
+        void projectPetTalents(LocalRealmPlayer&)const{}
     } gameplay;
     LocalRealmPlayer self;
     std::vector<LocalRealmPlayer> players,botPlayers;

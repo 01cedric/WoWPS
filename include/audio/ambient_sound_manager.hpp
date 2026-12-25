@@ -5,6 +5,9 @@
 #include <string>
 #include <cstdint>
 #include <glm/vec3.hpp>
+#include <unordered_map>
+
+#include "audio/sound_tables.hpp"
 
 namespace wowee {
 namespace pipeline {
@@ -29,6 +32,9 @@ public:
     // Weather control
     enum class WeatherType { NONE, RAIN_LIGHT, RAIN_MEDIUM, RAIN_HEAVY, SNOW_LIGHT, SNOW_MEDIUM, SNOW_HEAVY };
     void setWeather(WeatherType type);
+    /// 4.1894 the WeatherState SMSG_WEATHER sent (Weather.dbc row id); 0 when fine or unknown.
+    void setWeatherState(uint32_t state);
+    [[nodiscard]] uint32_t getWeatherState() const { return weatherState_; }
     [[nodiscard]] WeatherType getCurrentWeather() const { return currentWeather_; }
 
     // Zone ambience control
@@ -61,6 +67,11 @@ public:
     };
     void setCityType(CityType type);
     [[nodiscard]] CityType getCurrentCity() const { return currentCity_; }
+    // the current area's original ambience (AreaTable.AmbienceID -> SoundAmbience day / night ->
+    // SoundEntries files, resolved by ZoneManager::getAmbiencePaths); nullptr / empty when the area chain has
+    // none. While set it replaces the hand-classified zone and city loops outdoors.
+    // indoor=true: a WMOAreaTable bed that plays while inside the WMO group (the area bed stops indoors).
+    void setAreaAmbience(const std::vector<std::string>* day, const std::vector<std::string>* night, bool indoor = false);
 
     // Emitter management
     enum class AmbientType {
@@ -74,10 +85,18 @@ public:
         WIND,
         BIRD_DAY,
         CRICKET_NIGHT,
-        OWL_NIGHT
+        OWL_NIGHT,
+        TABLE_SOUND   ///< 4.1868 a SoundEntries row named by the client tables (liquids, SoundEmitters)
     };
 
     uint64_t addEmitter(const glm::vec3& position, AmbientType type, uint64_t owner = 0);
+    /// 4.1868 A liquid surface's ambience: LiquidType.SoundID of an MH2O liquid, or the SoundWaterType
+    /// row of an MCLQ liquid kind (0 water, 1 ocean, 2 magma, 3 slime). False when no table names a sound.
+    bool addLiquidEmitter(const glm::vec3& position, uint32_t liquidType, uint64_t owner);
+    /// 4.1868 The map the player is on: its fixed SoundEmitters.dbc emitters (waterfalls, machinery,
+    /// ...) replace the previous map's. 0xFFFFFFFF clears them.
+    void setMap(uint32_t mapId);
+    [[nodiscard]] const SoundTables& tables() const { return tables_; }
     void removeEmitters(uint64_t owner);
 
     // Time of day control (0-24 hours)
@@ -98,6 +117,8 @@ private:
         bool active;
         float lastPlayTime;
         float loopInterval;  // For periodic/looping sounds
+        uint32_t soundId = 0;  // 4.1868 TABLE_SOUND: the SoundEntries row
+        float maxDistance = 0.0f;  // 4.1868 TABLE_SOUND: SoundEntries DistanceCutoff (0 = the water range)
     };
 
     struct AmbientSample {
@@ -169,6 +190,12 @@ private:
 
     // Active emitters
     std::vector<AmbientEmitter> emitters_;
+    // the client tables behind TABLE_SOUND emitters, and their samples by SoundEntries id.
+    SoundTables tables_;
+    std::unordered_map<uint32_t, std::vector<AmbientSample>> tableSamples_;
+    uint32_t currentMapId_ = 0xFFFFFFFFu;
+    pipeline::AssetManager* assets_ = nullptr;
+    const std::vector<AmbientSample>& tableSample(uint32_t soundId);
     uint64_t nextEmitterId_ = 1;
 
     // State tracking
@@ -182,6 +209,11 @@ private:
     float weatherLoopTime_ = 0.0f;
     float oceanLoopTime_ = 0.0f;
     float zoneLoopTime_ = 0.0f;
+    std::vector<std::string> areaAmbience_[2]; // 4.1503 day, night
+    float areaAmbienceLoopTime_ = 0.0f;
+    uint32_t areaAmbienceSound_ = 0;
+    bool areaAmbienceIndoor_ = false;   // 4.1507
+    bool areaAmbienceNight_ = false;    // 4.1507 the half of the bed that is looping
     float cityLoopTime_ = 0.0f;
     float bellTollTime_ = 0.0f;
     bool wasIndoor_ = false;
@@ -189,6 +221,7 @@ private:
     bool wasSwimming_ = false;
     bool initialized_ = false;
     WeatherType currentWeather_ = WeatherType::NONE;
+    uint32_t weatherState_ = 0;   // 4.1894
     uint32_t currentZoneId_ = 0;
     ZoneType currentZone_ = ZoneType::NONE;
     CityType currentCity_ = CityType::NONE;

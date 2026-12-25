@@ -25,13 +25,35 @@ class ReviewedOriginalContentTests(unittest.TestCase):
         cls.content, cls.report = MODULE.compile_content(cls.source_bytes, COMMIT, cls.world)
 
     def test_actual_source_installs_reviewed_sets(self):
-        self.assertEqual(len(self.content["gameObjects"]), 861)
-        self.assertEqual(len(self.content["worldEvents"]), 9)
+        # 2.42: go_bells / go_darkmoon_faire_music are audio-only GameObjectScripts
+        # (PlayDirectSound/PlayDirectMusic, no gameplay effect) - allowlisted to
+        # install as plain decorative GameObjects instead of being blocked for
+        # having a C++ scriptname.
+        # 2.43: Blastenheimer 5000 Ultra Cannon (180515) is a type-10 GOOBER
+        # whose entire SmartAI (source_type 1) resolves to a cosmetic no-op
+        # (On Gossip Hello -> CREATE_TIMED_EVENT -> On Timed Event Triggered
+        # -> SEND_GO_CUSTOM_ANIM); allowlisted the same way.
+        # 2.84: the Lunar Festival (holiday 327) is scheduled; its lantern
+        # installs (864 -> 865).
+        self.assertEqual(len(self.content["gameObjects"]), 865)
+        # go_bells belongs to a calendar event with no other installed member
+        # before now; installing it materializes that event too (9 -> 10).
+        # 2.84: + Lunar Festival (7) and Noblegarden (9), which runs without
+        # an installed object here (10 -> 12).
+        # 2.88: + Love is in the Air, Children's Week, Harvest Festival,
+        # Pirates' Day, the Darkmoon Faire in Mulgore and Terokkar with their
+        # builds, the Brewfest builds (from the world script archive) - 22.
+        # 4.967 + six Call to Arms weekends (28); 4.1307-4.1337: + WorldState and script-started events and the
+        # holidays' stage-0 intervals (75). 4.1703 the Sun's Reach Phase 1 (101) moves to forcedEvents with 102-115 (74).
+        # 4.1795 + the current arena season's event (Arena Season 8, 60: ArenaSeasonMgr starts it at the load) (75).
+        # P16 (5f1eb52a) + What the Cold Wind Brings... (92), an open-ended interval (game_event end_time NULL) (76).
+        self.assertEqual(len(self.content["worldEvents"]), 76)
+        self.assertEqual(self.content["forcedEvents"], list(range(101, 116)))
         self.assertEqual(len(self.content["gameObjectPools"]), 14)
         self.assertEqual(self.report["counts"], {
-            "sourceGameObjects": 944, "installedGameObjects": 861, "installedDecorations": 606,
+            "sourceGameObjects": 944, "installedGameObjects": 865, "installedDecorations": 610,
             "installedChairs": 79, "installedChests": 67, "installedResources": 109, "installedPools": 14,
-            "installedCalendarEvents": 9, "blockedGameObjects": 83, "gameplayVerified": 0})
+            "installedCalendarEvents": 76, "blockedGameObjects": 79, "gameplayVerified": 0})
         ids = {row["id"] for row in self.content["gameObjects"]}
         self.assertTrue({26785,26786,26794,26795,26796,26797,26798,26799}.issubset(ids))
 
@@ -49,7 +71,7 @@ class ReviewedOriginalContentTests(unittest.TestCase):
         source = json.loads(gzip.decompress(self.source_bytes))
         spawns = {row["guid"]: row for row in source["tables"]["gameobject"]}
         templates = {row["entry"]: row for row in source["tables"]["gameobject_template"]}
-        expected_kind = {5: {"decorative"}, 8: {"decorative"}, 7: {"chair"}, 3: {"chest", "resource"}}
+        expected_kind = {5: {"decorative"}, 8: {"decorative"}, 7: {"chair"}, 3: {"chest", "resource"}, 10: {"decorative"}}
         for row in self.content["gameObjects"]:
             spawn, template = spawns[row["id"]], templates[row["entry"]]
             self.assertEqual((row["entry"], row["displayId"], row["name"]), (spawn["id"], template["displayid"], template["name"]))
@@ -96,12 +118,24 @@ class ReviewedOriginalContentTests(unittest.TestCase):
         self.assertTrue(clipped[20383]["regionClipped"])
 
     def test_interval_event_uses_original_fixed_schedule(self):
-        interval = [e for e in self.content["worldEvents"] if e["clock"] == "interval"]
-        self.assertEqual(len(interval), 1)
-        self.assertEqual(interval[0]["name"], "Arena Tournament")
-        self.assertEqual(interval[0]["intervalStartSeconds"], interval[0]["intervalEndSeconds"])
-        gated = [o for o in self.content["gameObjects"] if o.get("requiredPhaseMask") == interval[0]["activePhaseMask"]]
+        interval = {e["name"]: e for e in self.content["worldEvents"] if e["clock"] == "interval"}
+        # 2.42: go_bells (AzerothCore go_scripts.cpp, audio-only) belongs to
+        # the "Hourly Bells" game_event - a real recurring interval (every 60
+        # min, 1 min long), unlike Arena Tournament's single fixed window
+        # (occurrenceMinutes/lengthMinutes long enough that start==end).
+        # 4.1337 the holidays' stage-0 intervals (Brew of the Month, fishing events, ...) joined these two.
+        self.assertTrue({"Arena Tournament", "Hourly Bells"} <= set(interval))
+        # P16 and What the Cold Wind Brings... (92: every hour for 30 min).
+        self.assertEqual(len(interval), 44)
+        arena = interval["Arena Tournament"]
+        self.assertEqual(arena["intervalStartSeconds"], arena["intervalEndSeconds"])
+        gated = [o for o in self.content["gameObjects"] if o.get("requiredPhaseMask") == arena["activePhaseMask"]]
         self.assertEqual(len(gated), 129)
+        bells = interval["Hourly Bells"]
+        self.assertEqual((bells["occurrenceMinutes"], bells["lengthMinutes"]), (60, 1))
+        self.assertLess(bells["intervalStartSeconds"], bells["intervalEndSeconds"])
+        gated_bells = [o for o in self.content["gameObjects"] if o.get("requiredPhaseMask") == bells["activePhaseMask"]]
+        self.assertEqual([o["id"] for o in gated_bells], [26743])
 
     def test_supported_event_membership_becomes_phase_gated(self):
         objects = {row["id"]: row for row in self.content["gameObjects"]}
@@ -115,11 +149,31 @@ class ReviewedOriginalContentTests(unittest.TestCase):
         source = json.loads(gzip.decompress(self.source_bytes))
         templates = {row["entry"]: row for row in source["tables"]["gameobject_template"]}
         smart = {row["entryorguid"] for row in source["tables"]["smart_scripts"] if row["source_type"] == 1}
+        # 2.42: go_bells / go_darkmoon_faire_music are an allowlisted
+        # exception - audio-only GameObjectScripts (PlayDirectSound /
+        # PlayDirectMusic) with no gameplay effect either way.
+        # 2.43: Blastenheimer 5000 Ultra Cannon (180515) is a second, entry-
+        # scoped exception - a type-10 GOOBER with real smart_scripts rows,
+        # but every one of them resolves to a cosmetic no-op (see
+        # COSMETIC_SMART_GOOBERS' docstring in the compiler). Every other
+        # installed row must still carry no scriptname/ainame at all and no
+        # smart_scripts rows of its own.
+        audio_only = MODULE.AUDIO_ONLY_SCRIPTS
+        cosmetic_goobers = MODULE.COSMETIC_SMART_GOOBERS
         for row in self.content["gameObjects"]:
             template = templates[row["entry"]]
+            if row["entry"] in cosmetic_goobers:
+                self.assertEqual(template["type"], 10)
+                self.assertIn(row["entry"], smart)
+                self.assertEqual(template["ainame"], "SmartGameObjectAI")
+                self.assertFalse(template["scriptname"])
+                continue
             self.assertIn(template["type"], (3, 5, 7, 8))
             self.assertNotIn(row["entry"], smart)
-            self.assertFalse(template["scriptname"] or template["ainame"])
+            if template["scriptname"] in audio_only:
+                self.assertFalse(template["ainame"])
+            else:
+                self.assertFalse(template["scriptname"] or template["ainame"])
         blocked_types = {templates[row["entry"]]["type"] for row in self.report["blocked"] if row["entry"] in templates}
         installed = {row["id"] for row in self.content["gameObjects"]}
         self.assertTrue(all(row["guid"] not in installed for row in self.report["blocked"]))

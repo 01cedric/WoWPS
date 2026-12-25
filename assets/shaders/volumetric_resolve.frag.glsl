@@ -63,14 +63,21 @@ float shaftExposure(float mu) {
 // removes that directional structure without a time seed or texture fetch.
 float volumePixelOffset(vec2 uv) {
     uvec2 pixel = uvec2(uv * vec2(textureSize(sceneDepth,0)));
-    uint seed = pixel.x * 0x9e3779b9u ^ pixel.y * 0x85ebca6bu;
+    // Interleave the four quarter phases of each 2x2 low-resolution cell.
+    // Hash the cell, not the frame. Adjacent rays now cover complementary
+    // depths instead of occasionally leaving a whole cluster undersampled.
+    uint stridePixels = uint(max(v.sunDirection.w,1.0));
+    uint x = pixel.x / stridePixels;
+    uint y = pixel.y / stridePixels;
+    uint phase = ((x ^ y) & 1u)*2u + (y & 1u);
+    uint seed = (x >> 1u) * 0x9e3779b9u ^ (y >> 1u) * 0x85ebca6bu;
     seed ^= seed >> 16u;
     seed *= 0x7feb352du;
     seed ^= seed >> 15u;
     seed *= 0x846ca68bu;
     seed ^= seed >> 16u;
     // Top 24 bits convert exactly to float and remain strictly below one.
-    return float(seed >> 8u) * (1.0 / 16777216.0);
+    return float((seed >> 8u) ^ (phase << 22u)) * (1.0 / 16777216.0);
 }
 
 // Integrate a depth crossing only when BOTH stratum endpoints occupy the
@@ -233,9 +240,11 @@ float volumeCoordinate(float pixel, int sceneSize, int volumeSize, int factor) {
 // the footprint advances. Invalid depth layers contribute no weight or light.
 float volumeFilterWeight(float distance) {
     float x = abs(distance);
-    if (x < 0.5) return 0.75-x*x;
+    // A broader C1 partition of unity with the same 3x3 support. Keep
+    // foreground and background separate using the full-resolution guide.
+    if (x < 0.5) return 0.625-0.5*x*x;
     float tail = max(1.5-x,0.0);
-    return 0.5*tail*tail;
+    return 0.5*tail*tail*(2.0-tail);
 }
 void main() {
     ivec2 sceneSize = textureSize(sceneDepth,0);
@@ -295,7 +304,12 @@ void main() {
         // reciprocals. Clamp both at the original capped march range.
         float guideW = max(baseW+depthW*guideDepth,minimumW);
         float predictedW = max(baseW+depthW*predictedDepth,minimumW);
-        if (abs(predictedW-guideW)<=max(0.0005*guideW*predictedW,0.0002*guideW)) {
+        float mismatch=abs(predictedW-guideW);
+        float tolerance=max(0.0005*guideW*predictedW,0.0002*guideW);
+        if (mismatch<=tolerance) {
+            // Fade grazing samples out before the hard silhouette cutoff.
+            // Never admit a background sample across the depth boundary.
+            weight *= 1.0-smoothstep(tolerance*0.70,tolerance,mismatch);
             sum += tap.r*weight;
             validWeight += weight;
         }

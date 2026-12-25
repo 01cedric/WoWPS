@@ -30,11 +30,23 @@ int main(int argc,char** argv) {
     assert(loaded.setPartyMembership({{1,{1,2}}}));const auto fresh=enterInstance(loaded,a);assert(fresh!=first && fresh!=rebuilt);
     assert(loaded.instances().back().groupId!=owner && loaded.instances().back().groupId!=game.instances().back().groupId);
     // Restoring a transaction checkpoint preserves existing bindings and discards a failed first allocation.
-    const auto before=game.instances();assert(game.setPartyMembership({{4,{1,2}},{2,{6,7}}}));
-    const auto failed=enterInstance(game,a);assert(game.restoreInstances(before,result));
+    // 3.00: the checkpoint holds the hourly entry times too, as the realm's portal rollback does.
+    const auto before=game.instances();const auto beforeEntries=game.instanceEntryTimes();assert(game.setPartyMembership({{4,{1,2}},{2,{6,7}}}));
+    const auto failed=enterInstance(game,a);assert(game.restoreInstanceEntryTimes(beforeEntries,result)&&game.restoreInstances(before,result));
     assert(game.setPartyMembership({{4,{1,2}},{5,{3,4}},{2,{6,7}}}));
     const auto other=enterInstance(game,p[2]);assert(other==failed);
     assert(enterInstance(game,a)!=other);assert(enterInstance(game,p[5])==second);
+    // Shared namespace: a released PvP id remains consumed across a Dungeon
+    // rollback, while the old Dungeon-only rollback/reuse contract above holds.
+    assert(game.setClientMaps({{0,0,0,0,"World fixture"},{489,3,20,0,"BG fixture"}},result));
+    const auto pvpCheckpoint=game.instances();const auto pvpEntries=game.instanceEntryTimes();
+    uint32_t pvpWorld=0;
+    assert(game.reservePvpInstance(90,489,false,{{90,0},{91,1}},pvpWorld,result));
+    assert(game.releasePvpInstance(90,{},result));
+    assert(game.restoreInstanceEntryTimes(pvpEntries,result)&&game.restoreInstances(pvpCheckpoint,result));
+    auto afterPvp=rewardPlayer(90); // A fresh actor, not a sixth hourly entry by a.
+    assert(game.setPartyMembership({{6,{90,91}}}));
+    assert(enterInstance(game,afterPvp)>pvpWorld);
     // Entrance, life, cooldown and boolean mode checks reject without allocating.
     const auto count=game.instances().size();entrance(a);a.x=100;
     assert(!game.execute(a,{LocalAction::EnterPortal,0,45},{&a},result));entrance(a);a.dead=true;

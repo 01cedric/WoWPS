@@ -88,7 +88,7 @@ bool HiZSystem::createPyramidImage() {
         VmaAllocationCreateInfo allocCi{};
         allocCi.usage = VMA_MEMORY_USAGE_GPU_ONLY;
 
-        if (vmaCreateImage(alloc, &imgCi, &allocCi, &pyramidImage_[f], &pyramidAlloc_[f], nullptr) != VK_SUCCESS) {
+        if (trackedVmaCreateImage(alloc, &imgCi, &allocCi, &pyramidImage_[f], &pyramidAlloc_[f], nullptr) != VK_SUCCESS) {
             LOG_ERROR("HiZSystem: failed to create pyramid image for frame ", f);
             return false;
         }
@@ -137,7 +137,7 @@ bool HiZSystem::createPyramidImage() {
     samplerCi.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     samplerCi.maxLod = static_cast<float>(mipLevels_);
 
-    if (vkCreateSampler(device, &samplerCi, nullptr, &depthSampler_) != VK_SUCCESS) {
+    if (trackedVkCreateSampler(device, &samplerCi, nullptr, &depthSampler_) != VK_SUCCESS) {
         LOG_ERROR("HiZSystem: failed to create sampler");
         return false;
     }
@@ -160,7 +160,7 @@ void HiZSystem::destroyPyramidImage() {
 
         if (pyramidViewAll_[f]) { vkDestroyImageView(device, pyramidViewAll_[f], nullptr); pyramidViewAll_[f] = VK_NULL_HANDLE; }
         if (depthSamplerView_[f]) { vkDestroyImageView(device, depthSamplerView_[f], nullptr); depthSamplerView_[f] = VK_NULL_HANDLE; }
-        if (pyramidImage_[f]) { vmaDestroyImage(alloc, pyramidImage_[f], pyramidAlloc_[f]); pyramidImage_[f] = VK_NULL_HANDLE; }
+        if (pyramidImage_[f]) { trackedVmaDestroyImage(alloc, pyramidImage_[f], pyramidAlloc_[f]); pyramidImage_[f] = VK_NULL_HANDLE; }
     }
 }
 
@@ -272,7 +272,7 @@ bool HiZSystem::createDescriptors() {
     poolCi.maxSets = totalSets;
     poolCi.poolSizeCount = 2;
     poolCi.pPoolSizes = poolSizes;
-    if (vkCreateDescriptorPool(device, &poolCi, nullptr, &buildDescPool_) != VK_SUCCESS) {
+    if (trackedVkCreateDescriptorPool(device, &poolCi, nullptr, &buildDescPool_) != VK_SUCCESS) {
         LOG_ERROR("HiZSystem: failed to create descriptor pool");
         return false;
     }
@@ -306,7 +306,7 @@ bool HiZSystem::createDescriptors() {
             allocInfo.descriptorPool = buildDescPool_;
             allocInfo.descriptorSetCount = 1;
             allocInfo.pSetLayouts = &buildSetLayout_;
-            if (vkAllocateDescriptorSets(device, &allocInfo, &buildDescSets_[f][mip]) != VK_SUCCESS) {
+            if (trackedVkAllocateDescriptorSets(device, &allocInfo, &buildDescSets_[f][mip]) != VK_SUCCESS) {
                 LOG_ERROR("HiZSystem: failed to allocate build desc set frame=", f, " mip=", mip);
                 return false;
             }
@@ -352,7 +352,7 @@ bool HiZSystem::createDescriptors() {
             allocInfo.descriptorPool = buildDescPool_;
             allocInfo.descriptorSetCount = 1;
             allocInfo.pSetLayouts = &hizSetLayout_;
-            if (vkAllocateDescriptorSets(device, &allocInfo, &hizDescSet_[f]) != VK_SUCCESS) {
+            if (trackedVkAllocateDescriptorSets(device, &allocInfo, &hizDescSet_[f]) != VK_SUCCESS) {
                 LOG_ERROR("HiZSystem: failed to allocate HiZ sampling desc set for frame ", f);
                 return false;
             }
@@ -443,7 +443,7 @@ void HiZSystem::buildPyramid(VkCommandBuffer cmd, uint32_t frameIndex, VkImage d
         cmdPipelineBarrier2(cmd, barrierDep);
     }
 
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, buildPipeline_);
+    countedCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, buildPipeline_);
 
     // Build each mip level sequentially
     uint32_t mipW = pyramidWidth_;
@@ -451,7 +451,7 @@ void HiZSystem::buildPyramid(VkCommandBuffer cmd, uint32_t frameIndex, VkImage d
 
     for (uint32_t mip = 0; mip < mipLevels_; mip++) {
         // Bind descriptor set for this mip level
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+        countedCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
             buildPipelineLayout_, 0, 1, &buildDescSets_[frameIndex][mip], 0, nullptr);
 
         // Push constants: destination size + mip level
@@ -465,7 +465,7 @@ void HiZSystem::buildPyramid(VkCommandBuffer cmd, uint32_t frameIndex, VkImage d
         // Dispatch compute
         uint32_t groupsX = (mipW + 7) / 8;
         uint32_t groupsY = (mipH + 7) / 8;
-        vkCmdDispatch(cmd, groupsX, groupsY, 1);
+        countedCmdDispatch(cmd, groupsX, groupsY, 1);
 
         // Barrier between mip levels: ensure writes to mip N are visible before reads for mip N+1
         if (mip + 1 < mipLevels_) {

@@ -1015,6 +1015,11 @@ local kRemoved = {
     "VideoOptionsEffectsPanelFullScreenGlow",
     "VideoOptionsEffectsPanelDeathEffect",
     "VideoOptionsEffectsPanelSpecularLighting",
+    -- 4.1896 Texture Resolution (baseMip) and Projected Textures: textures are
+    -- loaded at the size the streaming budget allows, with no player mip bias,
+    -- and spell ground effects have no separate projected-texture switch.
+    "VideoOptionsEffectsPanelTextureResolution",
+    "VideoOptionsEffectsPanelProjectedTextures",
 
     -- This camera does not tilt with the ground, does not bob, does not pivot
     -- at the ground, and uses one collision rule above and below water.

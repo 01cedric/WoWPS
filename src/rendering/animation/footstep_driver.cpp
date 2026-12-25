@@ -133,6 +133,9 @@ audio::FootstepSurface FootstepDriver::resolveFootstepSurface(Renderer* renderer
 
     cachedFootstepPosition_ = p;
     cachedFootstepUpdateTimer_ = 0.0f;
+    cachedTerrainType_.reset();
+    cachedSplash_ = false;
+    auto* groundTerrain = renderer->getTerrainManager();
 
     if (cameraController->isSwimming()) {
         cachedFootstepSurface_ = audio::FootstepSurface::WATER;
@@ -143,6 +146,9 @@ audio::FootstepSurface FootstepDriver::resolveFootstepSurface(Renderer* renderer
     if (waterRenderer) {
         auto waterH = waterRenderer->getWaterHeightAt(p.x, p.y);
         if (waterH && p.z < (*waterH + 0.25f)) {
+            // shallow water: the ground's FootstepTerrainLookup row plays its splash column.
+            if (groundTerrain) cachedTerrainType_ = groundTerrain->getDominantTerrainTypeAt(p.x, p.y);
+            cachedSplash_ = cachedTerrainType_.has_value();
             cachedFootstepSurface_ = audio::FootstepSurface::WATER;
             return audio::FootstepSurface::WATER;
         }
@@ -163,7 +169,31 @@ audio::FootstepSurface FootstepDriver::resolveFootstepSurface(Renderer* renderer
 
     audio::FootstepSurface surface = audio::FootstepSurface::STONE;
 
+    // the original chain first: the dominant MCLY layer's effect id -> GroundEffectTexture.TerrainType
+    // (TerrainType.dbc ids). The sample banks are this client's seven surfaces, so the twelve terrain types are
+    // folded onto them; deviation: Sand and Soggy have no own bank here and use the dirt set, Leaves and DustyGrass the
+    // grass set (the original picks per-type FootstepTerrainLookup sounds). Layers without a ground effect keep the
+    // texture-name guess below.
+    bool fromTerrainType = false;
     if (terrainManager) {
+        if (auto terrainType = terrainManager->getDominantTerrainTypeAt(p.x, p.y)) {
+            fromTerrainType = true;
+            cachedTerrainType_ = terrainType;   // 4.1868 FootstepTerrainLookup is tried first
+            switch (*terrainType) {
+                case 0: surface = audio::FootstepSurface::DIRT; break;   // Dirt
+                case 1: surface = audio::FootstepSurface::METAL; break;  // Metallic
+                case 2: surface = audio::FootstepSurface::STONE; break;  // Stone
+                case 3: surface = audio::FootstepSurface::SNOW; break;   // Snow
+                case 4: surface = audio::FootstepSurface::WOOD; break;   // Wood
+                case 5: case 6: case 9: surface = audio::FootstepSurface::GRASS; break; // Grass, Leaves, DustyGrass
+                case 7: case 8: surface = audio::FootstepSurface::DIRT; break;  // Sand, Soggy
+                case 11: surface = audio::FootstepSurface::WATER; break; // Water
+                default: fromTerrainType = false; break;                 // 10 None, unknown
+            }
+        }
+    }
+
+    if (terrainManager && !fromTerrainType) {
         auto texture = terrainManager->getDominantTextureAt(p.x, p.y);
         if (texture) {
             std::string t = *texture;
@@ -181,8 +211,8 @@ audio::FootstepSurface FootstepDriver::resolveFootstepSurface(Renderer* renderer
     return surface;
 }
 
-void FootstepDriver::playWaterStepExtras(Renderer* renderer) const {
-    if (renderer->getAudioCoordinator()->getMovementSoundManager()) {
+void FootstepDriver::playWaterStepExtras(Renderer* renderer, bool soundLayer) const {
+    if (soundLayer && renderer->getAudioCoordinator()->getMovementSoundManager()) {
         renderer->getAudioCoordinator()->getMovementSoundManager()->playWaterFootstep(audio::MovementSoundManager::CharacterSize::MEDIUM);
     }
     auto* swimEffects = renderer->getSwimEffects();
@@ -314,9 +344,14 @@ void FootstepDriver::update(float deltaTime, Renderer* renderer,
             shouldTriggerFootstepEvent(animId, animTimeMs, animDurationMs,
                                        characterRenderer->getFootstepEventTimes(characterInstanceId))) {
             auto surface = resolveFootstepSurface(renderer);
-            footstepManager->playFootstep(surface, cameraController->isSprinting());
+            const bool sprinting = cameraController->isSprinting();
+            // the original's FootstepTerrainLookup sound first; the surface banks when no row names
+            // the model and ground (WMO floors, unknown ground, models without a footstep id).
+            const bool fromTable = cachedTerrainType_ &&
+                footstepManager->playTerrainFootstep(*cachedTerrainType_, cachedSplash_, sprinting);
+            if (!fromTable) footstepManager->playFootstep(surface, sprinting);
             if (surface == audio::FootstepSurface::WATER) {
-                playWaterStepExtras(renderer);
+                playWaterStepExtras(renderer, !(fromTable && cachedSplash_));
             } else {
                 spawnFootprint(renderer, characterRenderer, characterInstanceId,
                                nextPlayerFootLeft_, FootprintFallback::BIPED);

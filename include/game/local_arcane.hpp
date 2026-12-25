@@ -4,6 +4,7 @@
 #include <algorithm>
 
 namespace wowee::game {
+inline int32_t localTalentCastModifier(const LocalRealmPlayer&,const LocalWorldContent&,const LocalSpellDefinition&,uint8_t,bool); // local_talents.hpp
 inline const LocalSpellDefinition* localArcaneBlastAura(const LocalWorldContent& c) {
     const auto* d=c.spell(36032);
     return d&&d->arcaneBlastProfile==2&&d->triggeredOnly&&d->clientSpell&&
@@ -25,7 +26,10 @@ inline int32_t localArcaneBlastCostPct(const LocalRealmPlayer& p,const LocalWorl
 inline uint32_t localArcaneBlastDamage(const LocalRealmPlayer& p,const LocalWorldContent& c,
                                      const LocalSpellDefinition& d,uint32_t amount) {
     if(!d.clientSpell||d.unsupportedReason.size()||!(d.schoolMask&64u))return amount;
-    return uint32_t(std::min(uint64_t(1000000),uint64_t(amount)*(100+15*localArcaneBlastStacks(p,c))/100));
+    const auto stacks=localArcaneBlastStacks(p,c);if(!stacks)return amount;
+    // the aura's EFFECT1 amount with the caster's flat EFFECT1 modifier (Glyph of Arcane Blast +3).
+    const int32_t per=15+std::max(0,localTalentCastModifier(p,c,*localArcaneBlastAura(c),3,false));
+    return uint32_t(std::min(uint64_t(1000000),uint64_t(amount)*uint64_t(100+per*stacks)/100));
 }
 inline bool localArcaneBlastCanApply(const LocalRealmPlayer& p,const LocalWorldContent& c,
                                     const LocalSpellDefinition& d) {

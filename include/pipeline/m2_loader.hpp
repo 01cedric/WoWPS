@@ -181,6 +181,22 @@ struct M2Camera {
     M2AnimationTrack roll;
 };
 
+// M2Light (wowdev M2 lights): a point (type 1) or directional (type 0) light
+// riding a bone, with animated colour, intensity, attenuation and visibility.
+// The client lights the model and the geometry near it with the point ones.
+struct M2Light {
+    uint16_t type = 1;
+    int16_t bone = -1;
+    glm::vec3 position{0.0f};
+    M2AnimationTrack ambientColor;      // vec3
+    M2AnimationTrack ambientIntensity;  // float
+    M2AnimationTrack diffuseColor;      // vec3
+    M2AnimationTrack diffuseIntensity;  // float
+    M2AnimationTrack attenuationStart;  // float
+    M2AnimationTrack attenuationEnd;    // float
+    M2AnimationTrack visibility;        // byte (0/1)
+};
+
 // FBlock: particle lifetime curve (color/alpha/scale over particle life)
 struct M2FBlock {
     std::vector<float> timestamps;      // Normalized 0..1
@@ -270,6 +286,10 @@ struct M2Model {
     std::vector<M2Batch> batches;
     std::vector<M2Texture> textures;
     std::vector<uint16_t> textureLookup;  // Batch texture index lookup
+    // M2 tex_unit_lookup_table (texture coordinate combos): a batch's
+    // textureUnit indexes it; -1 is sphere environment mapping, 0 the first
+    // UV set, 1 the second (texture_coord_set.hpp).
+    std::vector<int16_t> textureCoordLookup;
     std::vector<M2Material> materials;    // Render flags / blend modes
 
     // Texture transforms (UV animation)
@@ -303,6 +323,7 @@ struct M2Model {
     // Attachment points (for weapon/effect anchoring)
     std::vector<M2Attachment> attachments;
     std::vector<M2Camera> cameras;
+    std::vector<M2Light> lights;            // M2Light (WotLK models)
     std::vector<uint16_t> attachmentLookup; // attachment ID → index
 
     // Particle emitters

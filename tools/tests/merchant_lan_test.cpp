@@ -1,10 +1,13 @@
 // Exercise the actual realm transport, save and transaction implementation.
 // Access is widened only in this test TU; no production test API is needed.
 #include "game/local_bots.hpp"
+#include <chrono>
+#include <random>
 #define private public
 #include "game/local_realm.hpp"
 #undef private
 #include "../../src/game/local_realm.cpp"
+#include <algorithm>
 #include <cassert>
 #include <iostream>
 
@@ -24,7 +27,7 @@ static std::vector<std::vector<uint8_t>> drain(socket_t socket) {
     return packets;
 }
 static void deliver(LocalRealm::Impl& guest,const std::vector<uint8_t>& bytes) {
-    Reader r(bytes.data(),bytes.size());assert(r.u32()==WireMagic && r.u8()==Version);
+    Reader r(bytes.data(),bytes.size());assert(r.u32()==WireMagic && r.u8()==WireByte);
     const auto type=Message(r.u8());assert(r.u16()==bytes.size());
     const auto seq=r.u32();const auto token=r.u64();
     guest.handleClient(type,r,guest.host,token,seq);
@@ -105,8 +108,13 @@ int main() {
         assert(scanner.gameplay.vendorRemaining(h.self,6270,20)==1);
         // Valid checksum, invalid stock: reject without changing loaded state.
         std::vector<uint8_t> bytes;assert(readFile(h.directory+"/realm.wprs",bytes,MaxSaveSize));
-        const auto rowStart=bytes.size()-4-28;
-        std::fill(bytes.begin()+rowStart,bytes.begin()+rowStart+8,0); // zero physical GUID
+        // The vendor stock row is no longer the save's last record (mail, pets,
+        // object states, world events and pending kills follow it): find the
+        // row by its guid, entry and item instead of its distance from the end.
+        Writer row;row.u64(limited.guid);row.u32(limited.entry);row.u32(6270);
+        const auto found=std::search(bytes.begin(),bytes.end()-4,row.bytes.begin(),row.bytes.end());
+        assert(found!=bytes.end()-4);
+        std::fill(found,found+8,0); // zero physical GUID
         Writer sum;sum.u32(checksum(bytes.data(),bytes.size()-4));
         std::copy(sum.bytes.begin(),sum.bytes.end(),bytes.end()-4);
         const auto before=scanner.gameplay.savedVendorStock();

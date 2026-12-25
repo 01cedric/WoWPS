@@ -179,7 +179,7 @@ void PlayerVoiceManager::ensureLibrary(uint8_t raceId, uint8_t gender) {
              static_cast<int>(raceId), " gender=", static_cast<int>(gender));
 }
 
-void PlayerVoiceManager::playError(PlayerErrorSpeech type, uint8_t raceId, uint8_t gender) {
+void PlayerVoiceManager::playError(PlayerErrorSpeech type, uint8_t raceId, uint8_t gender, uint32_t soundFilterId) {
     if (!enabled_ || !assetManager_) return;
     if (!AudioEngine::instance().isInitialized()) return;
 
@@ -198,7 +198,10 @@ void PlayerVoiceManager::playError(PlayerErrorSpeech type, uint8_t raceId, uint8
     std::uniform_int_distribution<size_t> dist(0, samples.size() - 1);
     const auto& sample = samples[dist(rng_)];
 
-    if (AudioEngine::instance().playSound2D(sample.data, volumeScale_, 1.0f)) {
+    const bool played = soundFilterId
+        ? AudioEngine::instance().playSound2DFiltered(sample.data, volumeScale_, soundFilterId)
+        : AudioEngine::instance().playSound2D(sample.data, volumeScale_, 1.0f);
+    if (played) {
         lastPlayTime_ = now;
     }
 }

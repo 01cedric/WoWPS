@@ -5,7 +5,9 @@ TEST_DIR="$(mktemp -d)"
 trap 'rm -rf "$TEST_DIR"' EXIT
 SAN_FLAGS=()
 if [ "${SANITIZE:-0}" = 1 ]; then SAN_FLAGS=(-fsanitize=address,undefined -fno-omit-frame-pointer); fi
-"${CXX:-c++}" -std=c++20 -O1 -g -ffunction-sections -fdata-sections "${SAN_FLAGS[@]}" \
+COMPILER=("${CXX:-c++}")
+if [ "${WOWPS_TEST_OBJECT_CACHE:-0}" = 1 ]; then COMPILER=(python3 "$ROOT/tools/tests/runtime_object_cache.py" --compiler "${CXX:-c++}" --); fi
+"${COMPILER[@]}" -std=c++20 -O1 -g -ffunction-sections -fdata-sections "${SAN_FLAGS[@]}" \
     -I"$ROOT/include" -I"$ROOT/extern" -I"$ROOT/extern/glm" \
     "$ROOT/tools/tests/local_script_sequence_test.cpp" "$ROOT/src/game/local_gameplay.cpp" "$ROOT/src/game/local_melee.cpp" \
     "$ROOT/src/game/local_services.cpp" "$ROOT/src/game/local_travel.cpp" \

@@ -81,15 +81,21 @@ bool AssetManager::initialize(const std::string& dataPath_) {
     // below is the desktop's.
     {
         std::string error;
-        for (const std::string& dir : {dataPath + "/Data", dataPath}) {
+        // Each location is opened independently. Never mix expansions.
+        for (const std::string& dir : {dataPath + "/gamefiles/wotlk/Data", dataPath + "/Data", dataPath}) {
             std::error_code ec;
             if (!std::filesystem::is_directory(dir, ec)) continue;
             mpqSource_ = MpqAssetSource::open(dir, &error);
+            if (mpqSource_ && mpqSource_->expansion() != "wotlk") {
+                LOG_ERROR("Wrong MPQ profile in ", dir, ": ", mpqSource_->expansion(), ", expected wotlk");
+                mpqSource_.reset();
+                return false;
+            }
             if (mpqSource_) break;
         }
         if (!mpqSource_) {
             LOG_ERROR("No readable MPQ archives under ", dataPath, "/Data (", error, ")");
-            LOG_ERROR("Put your WotLK client's Data directory, locale folder included, at that path");
+            LOG_ERROR("Put your WotLK client's Data directory, locale folder included, under /data/wow_ps/gamefiles/wotlk/Data (an older /data/wow_ps/Data is also read in place)");
             return false;
         }
         initialized = true;
@@ -214,7 +220,9 @@ AssetManager::Ps4Headroom AssetManager::refreshPs4CacheBudget() const {
     // kernel call from a streaming worker, and each answer was then thrown
     // away. Sample it on a short interval instead and let every read in that
     // window share the answer.
-    static constexpr uint64_t kSampleIntervalMs = 250;
+    // Recheck sooner during streaming bursts, without a syscall per asset.
+    const auto previous = ps4HeadroomBytes_.load(std::memory_order_relaxed);
+    const uint64_t kSampleIntervalMs = previous < 96ull * 1024 * 1024 ? 40 : 200;
     const uint64_t now = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count());
@@ -946,6 +954,16 @@ std::vector<uint8_t> AssetManager::readFileBounded(const std::string& path, size
     const size_t fileSize = data.size();
     const size_t budget = getFileCacheBudget();
     const bool mayCache = useCache && fileSize > 0 && fileSize < budget / 2;
+#ifdef WOWEE_PS4
+    // Above the large-allocation threshold the cache copy is a second
+    // flexible mapping. Recheck large reads after decompression, since other
+    // streaming jobs may have consumed the earlier sample in the meantime.
+    if (mayCache && fileSize >= 512u * 1024) {
+        const auto free = platform::ps4::queryAvailableCpuMemory();
+        if (free.measured && free.bytes < platform::ps4::kCpuStreamResumeHeadroom + fileSize)
+            return data;
+    }
+#endif
     if (mayCache) {
         try {
             auto cached = std::make_shared<const std::vector<uint8_t>>(data);

@@ -4,8 +4,11 @@
 #include <cstddef>
 #include <string>
 #include <string_view>
+#include <tuple>
+#include <vector>
 #include "game/local_ui_changes.hpp"
 #include "ui/local_pad_focus.hpp"
+#include "ui/pad_binding_wheel.hpp"
 struct lua_State;
 namespace wowee::game { class LocalRealm; class GameHandler; }
 namespace wowee::addons {
@@ -216,7 +219,14 @@ public:
     bool padBarFocused() const {return padFocus_.lane!=ui::LocalPadFocus::Lane::None;}
     void clearPadBarFocus(){padFocus_.clear();}
     bool toggleGameMenu();
+    /// Whether ConsolePort is loaded and so owns the pad, as it would with a
+    /// PC mapper (addons/consoleport_bridge.hpp). Asked once a frame by
+    /// navigateBars, which also puts the pad layer into or out of mapper mode;
+    /// while it is true neither pad lane here runs.
+    bool consolePortDrivesPad() const { return consolePortActive_; }
 private:
+    bool refreshConsolePort();
+    bool consolePortActive_ = false;
     static int command(lua_State* L);
     static int partyCommand(lua_State* L);
     static int socialCommand(lua_State* L);
@@ -239,6 +249,11 @@ private:
     /// One frame of the map's own controls: the right stick's cursor over the
     /// map, and Cross where that cursor is. True whenever the map has the pad.
     bool padWorldMapFrame();
+    /// P19 One frame of the binding wheel (ui/pad_binding_wheel.hpp): L2 and R2 held together.
+    /// True while it is open, so nothing else reads the pad.
+    bool padBindingWheel();
+    ui::PadBindingWheel padWheel_;
+    bool padWheelLoaded_=false;
     LuaEngine* engine_=nullptr;
     game::GameHandler* handler_=nullptr;
     std::function<game::LocalRealm*()> realm_;
@@ -248,12 +263,28 @@ private:
     std::function<void(uint64_t)> greeting_;
     game::LocalUiChanges changes_;
     uint64_t npc_=0, lastTarget_=0, revision_=0;
+    // the quest log last published (owner, then {id, status, objective counts} in log order) for
+    // QUEST_ACCEPTED / QUEST_WATCH_UPDATE.
+    // the spellbook's skill line tabs as last published (General, then the class's lines) and the
+    // spells known then, for GetSpellTabInfo and LEARNED_SPELL_IN_TAB.
+    struct SpellBookTabView { std::string name, icon; std::vector<uint32_t> spells; };
+    std::vector<SpellBookTabView> spellBookTabs_;
+    uint64_t spellEventOwner_=0; std::vector<uint32_t> spellEventKnown_;
+    uint64_t questEventOwner_=0;
+    // the swing / auto-repeat state last seen, for PLAYER_ENTER/LEAVE_COMBAT and START/STOP_AUTOREPEAT_SPELL.
+    uint64_t combatEventOwner_=0; bool combatSwinging_=false, combatRepeating_=false;
+    std::vector<std::tuple<uint32_t,uint8_t,std::vector<uint16_t>>> questEventLog_;
     uint64_t partyRevision_=0, partyRosterRevision_=0, socialRevision_=UINT64_MAX;
+    uint64_t stableRevision_=UINT64_MAX;
+    game::LocalRealm* stableUiRealm_=nullptr;
     uint32_t partyInvite_=0;
-    enum class DialoguePhase { None, Gossip, Detail, Progress, Reward, Merchant, Bank, Trainer, Mail };
+    uint64_t resurrectOffer_=0; // 4.34 the caster whose RESURRECT_REQUEST is shown
+    uint64_t summonOffer_=0; // 4.368 the summoner whose CONFIRM_SUMMON is shown
+    enum class DialoguePhase { None, Gossip, Detail, Progress, Reward, Merchant, Bank, Trainer, Mail, Stable };
     DialoguePhase phase_=DialoguePhase::None;
     uint32_t craftSkill_=0;
     uint32_t selected_=0, pendingQuest_=0;
+    uint32_t questShareShown_=0; // 4.1005 the shared quest whose details QuestFrame shows
     uint32_t gossipRevision_=0; // 2.40: the gossip page revision the frame shows
     bool pendingTurnIn_=false;
     float missingNpcSeconds_=0, pendingQuestSeconds_=0, merchantRefreshSeconds_=0;

@@ -7,22 +7,27 @@
 #include <limits>
 #include <string>
 #include <vector>
+#include "game/local_holiday_dates.hpp"
 
 namespace wowee::game {
 
-inline constexpr size_t kLocalMaxWorldEvents = 32;
+inline constexpr size_t kLocalMaxWorldEvents = 80; // 4.1299 the still recurring intervals too (32 before); one LAN snapshot datagram holds 80
 inline constexpr size_t kLocalMaxWorldEventActions = 8;
 inline constexpr size_t kLocalMaxHolidayDurations = 10;
 inline constexpr uint32_t kLocalWorldEventMaxInitialDelayMs = 7u * 24u * 60u * 60u * 1000u;
 inline constexpr uint32_t kLocalWorldEventMaxActiveMs = 7u * 24u * 60u * 60u * 1000u;
 inline constexpr uint32_t kLocalWorldEventMaxCooldownMs = 30u * 24u * 60u * 60u * 1000u;
 
-enum class LocalWorldEventClock : uint8_t { Simulation = 0, Holiday = 1, Interval = 2 };
+// WorldState: an internal game event AzerothCore's WorldState starts at the world's load and the realm keeps
+// active (the Sun's Reach starting phase).
+// Script: an internal event only a ported script starts (setForcedWorldEvent); its schedule itself never runs.
+enum class LocalWorldEventClock : uint8_t { Simulation = 0, Holiday = 1, Interval = 2, WorldState = 3, Script = 4 };
 
 /// Holiday and Interval schedules follow the host's local wall clock and are
 /// recomputed rather than advanced or restored from a save.
 inline bool localWorldEventWallClock(LocalWorldEventClock clock) {
-    return clock==LocalWorldEventClock::Holiday || clock==LocalWorldEventClock::Interval;
+    return clock==LocalWorldEventClock::Holiday || clock==LocalWorldEventClock::Interval || clock==LocalWorldEventClock::WorldState ||
+        clock==LocalWorldEventClock::Script;
 }
 /// Interval bounds: game_event.start_time/end_time as local calendar seconds
 /// since 1970-01-01, 1970..2400, and occurence/length in minutes.
@@ -36,6 +41,13 @@ inline constexpr uint32_t kLocalIntervalMaxMinutes = 100u * 366u * 24u * 60u;
 struct LocalHolidayDefinition {
     uint32_t id = 0;
     std::array<uint32_t,kLocalMaxHolidayDurations> durationHours{};
+    // the rest of the row SMSG_CALENDAR_SEND_CALENDAR copies: Date[26]
+    // (packed), Region, Looping, CalendarFlags[10], TextureFilename, Priority,
+    // CalendarFilterType.
+    std::array<uint32_t,26> dates{};
+    uint32_t region = 0, looping = 0, priority = 0, filterType = 0;
+    std::array<uint32_t,kLocalMaxHolidayDurations> calendarFlags{};
+    std::string texture;
     bool operator==(const LocalHolidayDefinition&) const = default;
 };
 
@@ -100,6 +112,13 @@ inline bool validLocalWorldEventSchedule(const LocalWorldEventSchedule& event) {
             event.intervalEndSeconds>=kLocalIntervalMinSeconds && event.intervalEndSeconds<=kLocalIntervalMaxSeconds &&
             event.occurrenceMinutes>=1 && event.occurrenceMinutes<=kLocalIntervalMaxMinutes &&
             event.lengthMinutes>=1 && event.lengthMinutes<=kLocalIntervalMaxMinutes;
+    }
+    if(event.clock==LocalWorldEventClock::WorldState || event.clock==LocalWorldEventClock::Script) {
+        // a Script event may carry its game_event length (the run a SmartAI GAME_EVENT_START gives it).
+        const bool lengthOnly=!event.intervalStartSeconds && !event.intervalEndSeconds && !event.occurrenceMinutes &&
+            event.lengthMinutes<=kLocalIntervalMaxMinutes && event.clock==LocalWorldEventClock::Script;
+        return !event.holidayId && !event.holidayStage && !event.initialDelayMs && !event.activeDurationMs && !event.cooldownMs &&
+            !event.repeat && event.startActionIds.empty() && event.endActionIds.empty() && (noInterval || lengthOnly);
     }
     if(!noInterval)return false;
     if(event.holidayId || event.holidayStage || event.activeDurationMs < 50 || event.activeDurationMs > kLocalWorldEventMaxActiveMs ||
@@ -178,27 +197,19 @@ inline bool validLocalCalendarTime(const LocalCalendarTime& time) {
         time.hour<24&&time.minute<60&&time.second<60;
 }
 
+// GameEventMgr::LoadHolidayDates through HolidayDateCalculator (local_holiday_dates.hpp): the rule
+// holidays' start in `year` - Darkmoon Faire its four dates of the year (first Sunday of the location's months,
+// two days earlier), the others HolidayDateCalculator::CalculateHolidayDate. A holiday without a rule has none.
 inline void localHolidayBaseStarts(uint32_t holidayId,int year,std::vector<int64_t>& starts) {
-    const auto fixed=[&](unsigned month,unsigned day){starts.push_back(localDateSeconds(year,month,day));};
-    switch(holidayId) {
-        case 341: fixed(6,21); break; // Midsummer Fire Festival
-        case 141: fixed(12,15); break; // Feast of Winter Veil
-        case 324: fixed(10,18); break; // Hallow's End
-        case 409: fixed(11,1); break; // Day of the Dead
-        case 372: fixed(9,13); break; // Brewfest preparation; stage offset selects the festival
-        case 404: { // Pilgrim's Bounty: Sunday before the fourth Thursday in November.
-            const unsigned firstThursday=1+(4+7-localWeekday(year,11,1))%7;
-            starts.push_back(localDateSeconds(year,11,firstThursday+21)-4*86400LL);
-            break;
+    for(const auto& rule:localHolidayRules()) {
+        if(rule.holidayId!=holidayId)continue;
+        if(rule.type==LocalHolidayCalc::DarkmoonFaire) {
+            for(const uint32_t packed:localHolidayDarkmoonDates(rule.month,year,1,rule.offset))
+                starts.push_back(localDateSeconds(2000+int((packed>>24)&0x1F),((packed>>20)&0xF)+1,((packed>>14)&0x3F)+1));
+        } else {
+            const std::tm date=localHolidayDate(rule,year);
+            starts.push_back(localDateSeconds(date.tm_year+1900,unsigned(date.tm_mon+1),unsigned(date.tm_mday)));
         }
-        case 374: { // Darkmoon Faire: build begins two days before each first Sunday.
-            for(unsigned month: {3u,6u,9u,12u}) {
-                const unsigned firstSunday=1+(7-localWeekday(year,month,1))%7;
-                starts.push_back(localDateSeconds(year,month,firstSunday)-2*86400LL);
-            }
-            break;
-        }
-        default: break;
     }
 }
 
@@ -215,6 +226,21 @@ inline bool localHolidayEventActive(const LocalWorldEventSchedule& event,
     uint64_t offsetHours=0;for(size_t i=0;i<stage;++i)offsetHours+=holiday->durationHours[i];
     if(offsetHours>24u*365u || duration>24u*60u)return false;
     const int64_t current=localDateSeconds(now.year,now.month,now.day,now.hour,now.minute,now.second);
+    // GameEventMgr::SetHolidayEventTime for a Looping holiday (the battleground Call to Arms weekends):
+    // the occurrence is the sum of its stage durations and the start HolidayDateCalculator::FindLoopingStartTime,
+    // Date[0] plus the stage offset rolled forward by whole occurrences.
+    if(holiday->looping) {
+        uint64_t occurrenceHours=0;
+        for(const auto hours:holiday->durationHours){if(!hours)break;occurrenceHours+=hours;}
+        const uint32_t packed=holiday->dates[0];
+        if(!packed||!occurrenceHours||occurrenceHours>24u*365u)return false;
+        int64_t start=localDateSeconds(2000+int((packed>>24)&0x1F),((packed>>20)&0xF)+1,((packed>>14)&0x3F)+1,
+                                       (packed>>6)&0x1F,packed&0x3F)+int64_t(offsetHours)*3600;
+        const int64_t period=int64_t(occurrenceHours)*3600;
+        if(start<current)start+=((current-start)/period)*period;
+        resolved=true;
+        return current>=start&&current<start+int64_t(duration)*3600;
+    }
     bool hasRule=false;
     for(int year=now.year-1;year<=now.year+1;++year) {
         std::vector<int64_t> starts;localHolidayBaseStarts(event.holidayId,year,starts);hasRule=hasRule||!starts.empty();

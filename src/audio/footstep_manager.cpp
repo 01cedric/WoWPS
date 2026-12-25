@@ -60,7 +60,27 @@ bool FootstepManager::initialize(pipeline::AssetManager* assets) {
     preloadSurface(hugeSurfaces, FootstepSurface::SNOW, hugeFootstepPaths("Snow"), "huge");
     preloadSurface(hugeSurfaces, FootstepSurface::WATER, hugeWaterFootstepPaths(), "huge");
 
-    LOG_INFO("Footstep manager initialized (", sampleCount, " clips)");
+    // FootstepTerrainLookup and the tables that lead to it.
+    tables_ = SoundTables{};
+    tableSamples_.clear();
+    {
+        auto dbc = [&](const char* name) { return assetManager->loadDBCOptional(name); };
+        auto soundEntries = dbc("SoundEntries.dbc");
+        auto lookup = dbc("FootstepTerrainLookup.dbc");
+        auto terrainType = dbc("TerrainType.dbc");
+        auto terrainTypeSounds = dbc("TerrainTypeSounds.dbc");
+        auto chrRaces = dbc("ChrRaces.dbc");
+        auto displayInfo = dbc("CreatureDisplayInfo.dbc");
+        auto modelData = dbc("CreatureModelData.dbc");
+        auto soundData = dbc("CreatureSoundData.dbc");
+        tables_.loadSoundEntries(soundEntries.get());
+        tables_.loadFootsteps(lookup.get(), terrainType.get(), terrainTypeSounds.get());
+        tables_.loadCreatureSounds(chrRaces.get(), displayInfo.get(), modelData.get(), soundData.get());
+        if (playerRace_) playerFootstepId_ = tables_.footstepIdForRace(playerRace_, playerFemale_);
+    }
+
+    LOG_INFO("Footstep manager initialized (", sampleCount, " clips",
+             tables_.hasFootsteps() ? ", FootstepTerrainLookup" : "", ")");
     return sampleCount > 0;
 }
 
@@ -99,6 +119,51 @@ void FootstepManager::playMountFootstep(FootstepSurface surface, FootstepBank ba
     // on-foot steps, and soften padded paws (wolf/tiger/raptor) slightly.
     const float volumeMul = (bank == FootstepBank::CHARACTER) ? 0.85f : 1.0f;
     playRandomStep(surface, bank, 0.06f, volumeMul);
+}
+
+void FootstepManager::setPlayerModel(uint8_t race, bool female) {
+    if (race == playerRace_ && female == playerFemale_ && (playerFootstepId_ || !race)) return;
+    playerRace_ = race;
+    playerFemale_ = female;
+    playerFootstepId_ = tables_.footstepIdForRace(race, female);
+}
+
+bool FootstepManager::playTerrainFootstep(uint32_t terrainTypeId, bool splash, bool sprinting) {
+    if (!assetManager || !playerFootstepId_ || !AudioEngine::instance().isInitialized()) return false;
+    const uint32_t soundId = tables_.footstepSound(playerFootstepId_, terrainTypeId, splash);
+    if (!soundId) return false;
+
+    auto it = tableSamples_.find(soundId);
+    if (it == tableSamples_.end()) {
+        std::vector<Sample> clips;
+        if (const auto* entry = tables_.entry(soundId)) {
+            for (const std::string& path : entry->paths) {
+                if (!assetManager->fileExists(path)) continue;
+                auto data = assetManager->readFile(path);
+                if (!data.empty()) clips.push_back({path, std::move(data)});
+            }
+        }
+        it = tableSamples_.emplace(soundId, std::move(clips)).first;
+    }
+    if (it->second.empty()) return false;
+
+    auto now = std::chrono::steady_clock::now();
+    const float minInterval = sprinting ? 0.09f : 0.14f;
+    if (lastPlayTime.time_since_epoch().count() != 0 &&
+        std::chrono::duration<float>(now - lastPlayTime).count() < minInterval) {
+        return true;   // a step was due and is skipped by the cadence guard - not a reason to fall back
+    }
+    std::uniform_int_distribution<size_t> clipDist(0, it->second.size() - 1);
+    std::uniform_real_distribution<float> pitchDist(0.97f, 1.05f);
+    const auto* entry = tables_.entry(soundId);
+    const float entryVolume = entry && entry->volume > 0.0f ? entry->volume : 1.0f;
+    float volume = entryVolume * (sprinting ? 1.0f : 0.88f) * volumeScale;
+    volume = std::clamp(volume, 0.1f, 1.0f);
+    if (AudioEngine::instance().playSound2D(it->second[clipDist(rng)].data, volume, pitchDist(rng))) {
+        lastPlayTime = now;
+        return true;
+    }
+    return false;
 }
 
 void FootstepManager::preloadSurface(SurfaceSamples* bank, FootstepSurface surface,

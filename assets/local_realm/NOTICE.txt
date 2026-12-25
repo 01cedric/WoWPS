@@ -20,20 +20,20 @@ The corresponding source distribution includes:
   tools/local_realm/melee_source_sql.tar.gz   exact class/race base-stat SQL
   tools/local_realm/import_melee_catalog.py   compiled melee metadata conversion
   tools/local_realm/import_resource_catalog.py compiled class/item pool conversion
-  docs/implementation_inventory/resource_source.json pool source counts/hashes
-  docs/implementation_inventory/melee_source.json source counts and hashes
+  tools/local_realm/provenance/resource_source.json pool source counts/hashes
+  tools/local_realm/provenance/melee_source.json source counts and hashes
 
 The conversion selects rows, bounds gameplay values, excludes unsupported
 objectives, and adapts eligible quest rewards. The converters document and
 implement these modifications. Runtime row counts and input hashes are retained
-in the data and catalog manifest. See the root README.md for reproduction.
+in the data and catalog manifest. The import scripts above rebuild the catalog.
 
 No Blizzard client MPQ archives are included in this content pack. Client
 terrain, models, textures, sounds and DBC files are supplied separately by users.
 Upstream C++ and SmartAI encounter scripts are not executed by this catalog.
 
 Regeneration metadata: tools/local_realm/import_regeneration_catalog.py
-Source revisions and hashes: docs/implementation_inventory/regeneration_source.json
+Source revisions and hashes: tools/local_realm/provenance/regeneration_source.json
 
 Graveyard links: graveyard_links.json records provenance for
 704 graveyard_zone links from the same pinned revision. Exact source SQL is

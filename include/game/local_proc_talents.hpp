@@ -1,5 +1,6 @@
 #pragma once
 #include "game/local_proc_rules.hpp"
+#include "game/local_area_aura.hpp"
 #include "game/local_spell_amount.hpp"
 #include "game/local_spell_ranks.hpp"
 namespace wowee::game {
@@ -23,6 +24,45 @@ inline bool localProcChildTalentReady(const LocalRealmPlayer& p,const LocalWorld
         parent->proc.effect==LocalProcEffect::ApplyOwnerAura && parent->proc.spellId==child.id &&
         (localClearcastingChild(child)?parent->clearcastingProfile+2==child.clearcastingProfile:
             child.periodicHealMaxHealthPct?parent->proc.amount==child.periodicHealMaxHealthPct:
+            child.procParentTalentId==465?parent->proc.amount==100&&child.buffStatPctEach[4]==100: // 4.527
+            child.procParentTalentId==272?parent->proc.amount==1&&child.spellModCharges==1: // 4.528
+            child.procParentTalentId==2027?parent->proc.amount==uint32_t(child.buffStatPctEach[4])&&child.buffStatPctEach[4]>0: // 4.529
+            child.procParentTalentId==155?parent->proc.amount==uint32_t(child.buffDamageDonePct)&&child.buffDamageDonePct>0: // 4.530
+            child.procParentTalentId==789?parent->proc.amount==20&&child.buffCastSpeedPct==20: // 4.531
+            child.procParentTalentId==2231?parent->proc.amount==uint32_t(child.buffDamageDonePct)&&child.buffDamageDonePct>0: // 4.532
+            child.procParentTalentId==1878?parent->proc.amount==uint32_t(child.buffCastSpeedPct)&&child.buffCastSpeedPct>0: // 4.533
+            child.procParentTalentId==1813?parent->proc.amount==uint32_t(child.passiveMeleeCritPct)&&child.passiveMeleeCritPct>0: // 4.534
+            child.procParentTalentId==2285?parent->proc.amount==uint32_t(child.buffDamageDonePct)&&child.buffDamageDonePct>0: // 4.535
+            child.procParentTalentId==1768?parent->proc.amount==uint32_t(child.buffManaSpiritRegenPct)&&child.buffManaSpiritRegenPct>0: // 4.536
+            child.procParentTalentId==986?parent->proc.amount==uint32_t(child.buffDamageDonePct)&&child.buffDamageDonePct>0: // 4.537
+            child.procParentTalentId==1944?parent->proc.amount==uint32_t(child.buffDamageDonePct)&&child.buffDamageDonePct>0: // 4.538
+            child.procParentTalentId==1402?parent->proc.amount==uint32_t(child.buffDamageDonePct)&&child.buffDamageDonePct>0: // 4.539
+            child.procParentTalentId==1790?child.buffDamageTakenPct<0&&parent->proc.amount==uint32_t(-int32_t(child.buffDamageTakenPct)): // 4.540
+            child.procParentTalentId==1858?child.buffDamageTakenPct<0&&parent->proc.amount==uint32_t(-int32_t(child.buffDamageTakenPct)): // 4.541
+            child.procParentTalentId==1765?parent->proc.amount==100&&child.buffAttackerCritReductionPct==100: // 4.542
+            child.procParentTalentId==1745?parent->proc.amount==500&&child.passiveCastModifiers[0].amount==-500: // 4.543
+            child.procParentTalentId==1817?parent->proc.amount==100&&child.spellModCharges==1&&child.passiveCastModifiers[0].amount==-100: // 4.549
+            child.procParentTalentId==1866?parent->proc.amount==100&&child.spellModCharges==1&&child.passiveCastModifiers[0].amount==-100: // 4.550
+            child.procParentTalentId==2133?parent->proc.amount==15&&child.spellModCharges==1&&child.passiveCastModifiers[0].amount==15: // 4.551
+            child.procParentTalentId==1888?child.spellModCharges==3&&parent->proc.amount==uint32_t(-child.passiveCastModifiers[0].amount): // 4.552
+            child.procParentTalentId==1854?parent->proc.amount==100&&child.spellModCharges==1&&child.passiveCastModifiers[1].amount==-100000: // 4.553
+            child.procParentTalentId==1871?parent->proc.amount==100&&child.spellModCharges==1&&child.passiveCastModifiers[0].amount==-100: // 4.554
+            child.procParentTalentId==1850?parent->proc.amount>=33&&parent->proc.amount<=100&&child.spellModCharges==1&&child.passiveCastModifiers[0].amount==-100: // 4.555
+            child.procParentTalentId==574?parent->proc.amount==40&&child.spellModCharges==2&&child.passiveCastModifiers[0].amount==-40: // 4.569
+            child.procParentTalentId==1849?parent->proc.amount==100&&child.spellModCharges==1&&child.passiveCastModifiers[0].amount==-100: // 4.570
+            child.procParentTalentId==1819?child.spellModCharges==1&&parent->proc.amount==uint32_t(child.passiveCastModifiers[0].amount): // 4.571
+            child.procParentTalentId==2176?child.spellModCharges==1&&parent->proc.amount==uint32_t(-child.passiveCastModifiers[0].amount): // 4.572
+            child.procParentTalentId==1766?parent->proc.amount==100&&child.spellModCharges==1&&child.passiveCastModifiers[0].amount==-100: // 4.573
+            child.procParentTalentId==1904?child.spellModCharges==1&&parent->proc.amount==uint32_t(-child.passiveCastModifiers[0].amount): // 4.574
+            child.procParentTalentId==2063?parent->proc.amount==30&&child.spellModCharges==2&&child.passiveCastModifiers[0].amount==-30: // 4.576
+            child.procParentTalentId==1992?parent->proc.amount==100&&child.spellModCharges==1&&child.passiveCastModifiers[0].amount==-1000: // 4.577
+            child.procParentTalentId==1662?parent->proc.amount==100&&child.proc.charges==1&&child.ignoreAuraStateMask[0]==0x20000000u: // 4.578
+            child.procParentTalentId==321?parent->proc.amount==100&&child.passiveCastModifiers[0].amount==100&&child.passiveMechanicDuration[1].first==26: // 4.579
+            child.procParentTalentId==1426?parent->proc.amount==100&&child.proc.charges==4&&child.procExtraAttackSpell==32746: // 4.580
+            child.procParentTalentId==1645?parent->proc.amount==uint32_t(child.passiveMeleeCritPct)&&child.passiveMeleeCritPct>0: // 4.584
+            child.procParentTalentId==1421?parent->proc.amount==100&&child.proc.charges==5&&child.buffBlockPct>0: // 4.585
+            child.procParentTalentId==1652?parent->proc.amount==uint32_t(child.buffDamageDonePct)&&child.buffDamageDonePct>0&&child.buffDamageDoneMask==1: // 4.587
+            child.procParentTalentId==2283?parent->proc.amount==100&&child.spellModCharges==1&&child.passiveCastModifiers[0].amount==25: // 4.589
             parent->proc.amount==child.meleeHastePct) && localPassiveProcPrerequisites(p,c,*parent);
 }
 inline bool localEarthShield(const LocalSpellDefinition& d) {
@@ -37,15 +77,17 @@ inline bool localProcTalentPrerequisite(const LocalRealmPlayer& p,const LocalWor
     return std::any_of(p.talents.begin(),p.talents.end(),[&](const auto& t){return t.first==root->talentId&&t.second>=root->talentRank;});
 }
 inline uint32_t localProcPushbackReduction(const LocalRealmPlayer& p,const LocalWorldContent& c,const LocalSpellDefinition& cast) {
-    if(!(cast.schoolMask&126))return 0; // Earth Shield aura 149 uses magic-school mask 126.
     uint32_t percent=0;
     for(const auto& aura:p.statAuras) {
         const auto* d=c.spell(aura.spellId);
         if(!aura.remainingMs||aura.mapId!=p.mapId||aura.instanceId!=p.instanceId||!d||
            !d->unsupportedReason.empty()||!validLocalProc(*d)||(d->proc.charges&&!aura.procCharges))continue;
-        percent=std::max(percent,uint32_t(d->proc.pushbackPercent));
+        // Earth Shield aura 149 uses magic-school mask 126.
+        if(cast.schoolMask&126)percent=std::max(percent,uint32_t(d->proc.pushbackPercent));
+        percent=std::max(percent,uint32_t(d->buffPushbackPct)); // 4.54 Barkskin (mask 127)
     }
-    return percent;
+    // Concentration Aura's area REDUCE_PUSHBACK adds to the total.
+    return std::min(100u,percent+localAreaAuraPushbackReduction(p,c));
 }
 inline uint32_t localProcAmountAtApplication(const LocalRealmPlayer& caster,const LocalWorldContent& c,
                                             const LocalSpellDefinition& parent,const LocalProcDefinition* branch=nullptr) {
@@ -54,7 +96,7 @@ inline uint32_t localProcAmountAtApplication(const LocalRealmPlayer& caster,cons
         return localBaseMana(caster)*20/100;
     // Percent-max-health heals retain the reviewed percent, not a health
     // snapshot or spell-power/talent-scaled flat amount.
-    if(proc.effect==LocalProcEffect::Ignite||proc.effect==LocalProcEffect::HealOwnerPctMaxHealth||proc.effect==LocalProcEffect::ApplyOwnerAura||proc.effect==LocalProcEffect::ConsumeOwnerAuraCharge||proc.effect==LocalProcEffect::ConsumeSpellCostCharge)return proc.amount;
+    if(proc.effect==LocalProcEffect::Ignite||proc.effect==LocalProcEffect::HealOwnerPctMaxHealth||proc.effect==LocalProcEffect::ApplyOwnerAura||proc.effect==LocalProcEffect::ConsumeOwnerAuraCharge||proc.effect==LocalProcEffect::ConsumeSpellCostCharge||proc.effect==LocalProcEffect::ExtraAttack||proc.effect==LocalProcEffect::HealOwnerPctDamage)return proc.amount;
     LocalSpellDefinition leaf;leaf.id=proc.spellId;leaf.spellFamily=proc.spellFamily;leaf.spellFamilyFlags=proc.spellFamilyFlags;
     // Earth Shield's scripted healing calculation uses its parent spell for
     // healing bonuses; the emitted event still identifies actual child 379.
@@ -63,7 +105,16 @@ inline uint32_t localProcAmountAtApplication(const LocalRealmPlayer& caster,cons
     amount=uint32_t(localSpellAmountModifier(caster,c,leaf,float(amount),3));
     if(proc.effect==LocalProcEffect::DamageAttacker||proc.effect==LocalProcEffect::MeleeDamageShield||proc.effect==LocalProcEffect::HealOwner)
         amount=localSpellAmountAfterTalents(caster,c,leaf,amount,false);
+    // spell_sha_earth_shield::CalculateAmount: Glyph of Earth Shield AddPct(20).
+    if(proc.effect==LocalProcEffect::HealOwner&&localEarthShield(parent)&&localGlyphAuraActive(caster,c,kLocalGlyphOfEarthShield))
+        amount=uint32_t(std::min<uint64_t>(1000000,uint64_t(amount)+uint64_t(amount)*20/100));
     return amount;
+}
+// P13 spell_sha_lightning_shield / spell_sha_static_shock cast the rank's damage spell (26364 ...) at each proc: CalcValue
+// and SpellDamageBonusDone's SPELLMOD_DAMAGE of what the shaman holds then (Energized Shield 24499's +305, a talent learned
+// since) - not an amount fixed when the shield was cast.
+inline bool localLightningShieldProc(const LocalSpellDefinition& d) {
+    return d.proc.effect==LocalProcEffect::DamageAttacker&&d.spellFamily==11&&(d.spellFamilyFlags[0]&0x400u);
 }
 // Pre-Save23 auras never carried talent-adjusted proc amounts. Retain their
 // unmodified base instead of retroactively applying newly learned bonuses.

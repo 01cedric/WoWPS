@@ -112,6 +112,12 @@ def patch(catalog: Path, tables, spawned_guids):
         elif r['action_type'] == 233 and r['action_param1'] and r['action_param2'] and r['action_param2'] >= r['action_param1'] and \
                 r['action_param2'] - r['action_param1'] < 64:
             scripted.update(range(r['action_param1'], r['action_param2'] + 1))
+    # 3.04: the paths the hand-ported C++ creature scripts move along
+    # (creature_ports.json "paths", MotionMaster::MoveWaypoint).
+    ports = HERE / 'creature_ports.json'
+    if ports.exists():
+        for port in json.loads(ports.read_text())['ports']:
+            scripted.update(port.get('paths', []))
     motion, used, counts = [], set(), Counter()
     for c in tables['creature']:
         guid = c['guid']
@@ -165,7 +171,7 @@ def main():
     parser.add_argument('--world-archive', type=Path, default=HERE / 'world_source_sql.tar.gz')
     parser.add_argument('--script-archive', type=Path, default=HERE / 'world_script_source_sql.tar.gz')
     parser.add_argument('--catalog', type=Path, default=HERE.parent.parent / 'assets/local_realm/catalog')
-    parser.add_argument('--output-report', type=Path, default=HERE.parent.parent / 'docs/MOTION_CATALOG_REPORT.json')
+    parser.add_argument('--output-report', type=Path, default=HERE.parent.parent / 'tools/tests/fixtures/MOTION_CATALOG_REPORT.json')
     args = parser.parse_args()
     result = patch(args.catalog, load_tables(args.world_archive, args.script_archive), spawned_guids_of(args.catalog))
     args.output_report.write_text(json.dumps(result, indent=1) + '\n')

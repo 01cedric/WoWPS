@@ -1,7 +1,12 @@
 // lua_system_api.cpp - System, time, sound, locale, map, addons, instances, and utilities Lua API bindings.
 // Extracted from lua_engine.cpp as part of §5.1 (Tame LuaEngine).
+#include "game/battlefield_flags.hpp"
+#include "game/account_data_cache.hpp"
+#include <map>
 #include <array>
 #include "game/local_realm.hpp"
+#include "game/local_instance_content.hpp"
+#include "game/local_arena_team_ui.hpp"
 #include "rendering/ps4_world_budget.hpp"
 #include "rendering/render_setting_bridge.hpp"
 #include "rendering/shadow_quality.hpp"
@@ -15,6 +20,8 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <unordered_map>
+#include <limits>
 #include <ranges>
 #include <set>
 #include <utility>
@@ -230,25 +237,10 @@ static double calendarInviteStatusFor(const wowee::game::CalendarData& cal,
 }
 
 static int lua_CombatLog_Object_IsA(lua_State* L) {
+    // game::CombatLogStore::objectIsA: each constrained category of the mask must match.
     const auto flags = static_cast<uint32_t>(luaL_optnumber(L, 1, 0));
     const auto mask  = static_cast<uint32_t>(luaL_optnumber(L, 2, 0));
-
-    static constexpr uint32_t kCategories[] = {
-        0x0000000Fu,  // affiliation: mine / party / raid / outsider
-        0x000000F0u,  // reaction: friendly / neutral / hostile
-        0x00000300u,  // control: player / npc
-        0x0000FC00u,  // type: player / npc / pet / guardian / object
-    };
-    for (const uint32_t cat : kCategories) {
-        const uint32_t wanted = mask & cat;
-        if (wanted == 0) continue;            // unconstrained
-        if ((flags & wanted) == 0) { lua_pushboolean(L, 0); return 1; }
-    }
-    // The special bits are non-exclusive, so every one asked for must be present.
-    const uint32_t special = mask & 0xFFFF0000u;
-    if (special != 0 && (flags & special) != special) { lua_pushboolean(L, 0); return 1; }
-
-    lua_pushboolean(L, 1);
+    lua_pushboolean(L, wowee::game::CombatLogStore::objectIsA(flags, mask) ? 1 : 0);
     return 1;
 }
 
@@ -292,7 +284,11 @@ static int lua_PlaySound(lua_State* L) {
     std::string sound;
     if (lua_isnumber(L, 1)) {
         uint32_t id = static_cast<uint32_t>(lua_tonumber(L, 1));
-        // Map common WoW sound IDs to named sounds
+        // The real sound first: a numeric PlaySound names a
+        // SoundEntries.dbc row by id, so it plays that row as its name would.
+        // Before this every id outside the seven below played nothing.
+        if (sfx->playById(id)) return 0;
+        // Map common WoW sound IDs to named sounds (fallback without the dbc)
         switch (id) {
             case 856: case 1115: sfx->playButtonClick(); return 0; // igMainMenuOption
             case 840: sfx->playQuestActivate(); return 0;          // igQuestListOpen
@@ -428,6 +424,22 @@ static int lua_PlaySound(lua_State* L) {
 /// One caller in the interface, on the login screen, and a great many in
 /// addons: it is how an addon ships a sound of its own. Reads and caches the
 /// same way PlaySound does, because a path and a name are both just keys.
+/// 4.1547 PlayMusic(file) / StopMusic(): the interface's own music track,
+/// played over the zone playlist until StopMusic; the playlist then resumes.
+static int lua_PlayMusic(lua_State* L) {
+    auto* svc = getLuaServices(L);
+    auto* ac = svc ? svc->audioCoordinator : nullptr;
+    const char* path = luaL_optstring(L, 1, "");
+    if (ac && path && *path) ac->playScriptMusic(path);
+    return 0;
+}
+
+static int lua_StopMusic(lua_State* L) {
+    auto* svc = getLuaServices(L);
+    if (auto* ac = svc ? svc->audioCoordinator : nullptr) ac->stopScriptMusic();
+    return 0;
+}
+
 static int lua_PlaySoundFile(lua_State* L) {
     auto* svc = getLuaServices(L);
     auto* ac = svc ? svc->audioCoordinator : nullptr;
@@ -538,7 +550,12 @@ static std::string cvarStorePath() {
 /// other option the player had set.
 static void saveStoredCVars();
 
+// set once loadStoredCVars has run: the file is written only from the
+// store from then on, so a key the store lacks is absent from the file too.
+static bool g_storedCVarsLoaded = false;
+
 static void loadStoredCVars() {
+    g_storedCVarsLoaded = true;
     std::ifstream in(cvarStorePath());
     if (!in.is_open()) return;
     std::string line;
@@ -758,7 +775,17 @@ static void applySoundCVars(lua_State* L) {
 /// opened. Nothing looked broken: the button worked, it just always agreed
 /// with wherever the controls already were.
 
+// RegisterCVar(name, default): a CVar an addon or the interface brings, with its default.
+static std::unordered_map<std::string, std::string>& registeredCVarDefaults() {
+    static std::unordered_map<std::string, std::string> defaults;
+    return defaults;
+}
+
 static void pushCvarDefault(lua_State* L, const std::string& n) {
+    if (auto it = registeredCVarDefaults().find(n); it != registeredCVarDefaults().end()) {
+        lua_pushstring(L, it->second.c_str());
+        return;
+    }
     // Return sensible defaults for commonly queried CVars
     // The sound ones read back as on and at full, which is what this client
     // starts as. Volume up/down step from whatever is read here, so answering
@@ -1315,7 +1342,50 @@ const ClientCVarBinding* findClientCVar(const std::string& lowerName) {
     return nullptr;
 }
 
+/// 4.1497 the CVars that ride in the realm's account data (config-cache.wtf). This client's own settings (the
+/// ext*, wowps* and wowee* names) stay on this machine; the reference client sends the CVars flagged
+/// CVAR_ACCOUNT / CVAR_CHARACTER, which this store does not record - every other stored CVar goes to the account's
+/// slot 0 (deviation: per-character CVars are not split off into slot 1, which is read but not written).
+static bool accountSyncedCVar(const std::string& key) {
+    return !(key.rfind("ext", 0) == 0 || key.rfind("wowps", 0) == 0 || key.rfind("wowee", 0) == 0);
+}
+static void applyCVarSideEffects(lua_State* L, const std::string& key, const std::string& value);
+static uint32_t s_appliedCVarRevision[2] = {0, 0};
+/// 4.1497 a copy of slot 0 / 1 the realm sent this session (only newer copies are fetched) over the stored CVars,
+/// the account's first and the character's over it.
+static void applyAccountCVars(lua_State* L) {
+    auto* gh = getGameHandler(L);
+    if (!gh) return;
+    namespace ad = wowee::game::account_data;
+    bool changed = false;
+    for (uint32_t slot : {uint32_t(ad::GlobalConfig), uint32_t(ad::CharacterConfig)}) {
+        const uint32_t revision = gh->getAccountDataRevision(slot);
+        uint32_t& applied = s_appliedCVarRevision[slot];
+        if (revision == applied) continue;
+        applied = revision;
+        const auto& data = gh->getAccountDataSlot(slot);
+        if (!data.loaded) continue;
+        for (const auto& [key, value] : ad::parseConfig(data.data)) {
+            if (!accountSyncedCVar(key)) continue;
+            auto it = cvarStore().find(key);
+            if (it != cvarStore().end() && it->second == value) continue;
+            cvarStore()[key] = value;
+            applyCVarSideEffects(L, key, value);
+            changed = true;
+        }
+    }
+    if (changed) saveStoredCVars();
+}
+static void queueAccountCVars(lua_State* L) {
+    auto* gh = getGameHandler(L);
+    if (!gh || !gh->externalAccountDataSync()) return;
+    std::map<std::string, std::string> synced;
+    for (const auto& [key, value] : cvarStore()) if (accountSyncedCVar(key)) synced[key] = value;
+    gh->queueAccountDataUpload(wowee::game::account_data::GlobalConfig, wowee::game::account_data::writeConfig(synced));
+}
+
 static int lua_GetCVar(lua_State* L) {
+    applyAccountCVars(L); // 4.1497
     const char* name = luaL_checkstring(L, 1);
     // Folded to lower case, because the client's CVar names are not
     // case-sensitive and the interface does not spell them consistently.
@@ -1788,17 +1858,25 @@ std::string storedCVarValue(const std::string& key, const std::string& fallback)
     // Renderer initialization can query before loadStoredCVars(). Never read
     // a legacy inspection value directly from disk through this fallback.
     if (wanted == "extvolumetricdebug") return "0";
-
-    std::ifstream in(cvarStorePath());
-    if (!in.is_open()) return fallback;
-    std::string line;
-    while (std::getline(in, line)) {
-        const size_t eq = line.find('=');
-        if (eq == std::string::npos || eq == 0) continue;
-        std::string k = line.substr(0, eq);
-        toLowerInPlace(k);
-        if (k == wanted) return line.substr(eq + 1);
+    // the file was opened and scanned on every miss - per nameplate and
+    // per water pass each frame for a CVar nobody set. After the load the
+    // store is the whole answer; before it the file is parsed once.
+    if (g_storedCVarsLoaded) return fallback;
+    static std::unordered_map<std::string, std::string> early;
+    static bool earlyRead = false;
+    if (!earlyRead) {
+        earlyRead = true;
+        std::ifstream in(cvarStorePath());
+        std::string line;
+        while (in.is_open() && std::getline(in, line)) {
+            const size_t eq = line.find('=');
+            if (eq == std::string::npos || eq == 0) continue;
+            std::string k = line.substr(0, eq);
+            toLowerInPlace(k);
+            early.emplace(std::move(k), line.substr(eq + 1));
+        }
     }
+    if (auto it = early.find(wanted); it != early.end()) return it->second;
     return fallback;
 }
 
@@ -1895,6 +1973,7 @@ static int lua_SetCVar(lua_State* L) {
     // would be invisible to a read of "uiscale".
     std::string key(name);
     toLowerInPlace(key);
+    applyAccountCVars(L); // 4.1497 a newer realm copy first, so this write lands over it
     const auto existing = cvarStore().find(key);
     const bool changed = (existing == cvarStore().end() || existing->second != value);
     cvarStore()[key] = value;
@@ -1902,6 +1981,11 @@ static int lua_SetCVar(lua_State* L) {
     // moves, and most of those calls set the value it already has.
     if (changed) saveStoredCVars();
     applyCVarSideEffects(L, key, value);
+    if (changed && accountSyncedCVar(key)) queueAccountCVars(L); // 4.1497 to the realm's config-cache.wtf
+    // 4.1966 "Show Tutorials" turned off: the 3.3.5a client marks every tutorial seen on the account, AC
+    // WorldSession::HandleTutorialClear (CMSG_TUTORIAL_CLEAR, no payload; all MAX_ACCOUNT_TUTORIAL_VALUES words 0xFFFFFFFF).
+    if (changed && key == "showtutorials" && value == "0")
+        if (auto* gh = getGameHandler(L)) gh->sendTutorialClear();
     // Announced, because nine frames listen for it - the options panels redraw
     // themselves from this rather than from the click that caused it.
     // Through the engine in the registry, which is where it puts itself; the
@@ -1913,6 +1997,32 @@ static int lua_SetCVar(lua_State* L) {
     return 0;
 }
 
+
+/// 4.1896 RegisterCVar(name [, default]) - known from now on, answering `default` until set.
+/// Registering again keeps the first default and never touches a stored value.
+static int lua_RegisterCVar(lua_State* L) {
+    const char* name = luaL_checkstring(L, 1);
+    std::string key(name);
+    toLowerInPlace(key);
+    const char* def = lua_isnoneornil(L, 2) ? "" : lua_tostring(L, 2);
+    registeredCVarDefaults().emplace(key, def ? def : "");
+    return 0;
+}
+
+/// 4.1896 GetCVarInfo(name) -> value, defaultValue, isStoredServerAccount, isStoredServerCharacter.
+/// The two account flags answer whether the realm's config cache carries the CVar.
+static int lua_GetCVarInfo(lua_State* L) {
+    const char* name = luaL_checkstring(L, 1);
+    std::string key(name);
+    toLowerInPlace(key);
+    lua_pushcfunction(L, lua_GetCVar);
+    lua_pushstring(L, name);
+    lua_call(L, 1, 1);
+    pushCvarDefault(L, key);
+    lua_pushboolean(L, accountSyncedCVar(key) ? 1 : 0);
+    lua_pushboolean(L, 0);
+    return 4;
+}
 
 static int lua_GetNumAddOns(lua_State* L) {
     lua_getfield(L, LUA_REGISTRYINDEX, "wowee_addon_count");
@@ -2098,12 +2208,27 @@ static int lua_GetZoneText(lua_State* L) {
 }
 
 // GetSubZoneText() → subzone name (same as zone for now - server doesn't always send subzone)
-static int lua_GetSubZoneText(lua_State* L) {
-    return lua_GetZoneText(L);  // Best-effort: zone and subzone often overlap
+// the subzone: the AreaTable area under the player when it is not the zone itself (Goldshire in
+// Elwynn Forest), else the empty string, as the 3.3.5a client answers. It returned the zone's name, so
+// zonetext.lua's subzone banner repeated the zone and never named a town.
+static std::string liveSubZoneName(lua_State* L, game::GameHandler* gh) {
+    auto* svc = getLuaServices(L);
+    if (!gh || !svc || !svc->getLiveAreaId || !svc->getLiveZoneId) return {};
+    const uint32_t areaId = svc->getLiveAreaId();
+    if (!areaId || areaId == svc->getLiveZoneId()) return {};
+    return gh->getWhoAreaName(areaId);
 }
 
-// GetMinimapZoneText() → zone name displayed near minimap
+static int lua_GetSubZoneText(lua_State* L) {
+    const std::string name = liveSubZoneName(L, getGameHandler(L));
+    lua_pushstring(L, name.c_str());
+    return 1;
+}
+
+// GetMinimapZoneText() → the subzone when there is one, else the zone (MinimapZoneText above the minimap).
 static int lua_GetMinimapZoneText(lua_State* L) {
+    const std::string name = liveSubZoneName(L, getGameHandler(L));
+    if (!name.empty()) { lua_pushstring(L, name.c_str()); return 1; }
     return lua_GetZoneText(L);
 }
 
@@ -2785,6 +2910,49 @@ static int lua_wow_gettime(lua_State* L) {
 static int lua_ReturnFalse(lua_State* L) { lua_pushboolean(L, 0); return 1; }
 static int lua_ReturnTrue(lua_State* L)  { lua_pushboolean(L, 1); return 1; }
 static int lua_ReturnNil(lua_State* L)   { lua_pushnil(L); return 1; }
+
+// Blizzard_GMSurveyUI. Question and answer indexes are 1-based; the rank an answer is
+// submitted with is its GMSurveyAnswers Sort_Index (game/gm_survey.hpp).
+static int lua_GMSurveyQuestion(lua_State* L) {
+    auto* gh = getGameHandler(L);
+    const auto* q = gh ? gh->gmSurvey().question(static_cast<int>(luaL_checknumber(L, 1))) : nullptr;
+    if (!q) { lua_pushnil(L); return 1; }
+    lua_pushstring(L, q->text.c_str());
+    lua_pushnumber(L, q->id);
+    return 2;
+}
+static int lua_GMSurveyNumAnswers(lua_State* L) {
+    auto* gh = getGameHandler(L);
+    lua_pushnumber(L, gh ? gh->gmSurvey().numAnswers(static_cast<int>(luaL_checknumber(L, 1))) : 0);
+    return 1;
+}
+static int lua_GMSurveyAnswer(lua_State* L) {
+    auto* gh = getGameHandler(L);
+    const auto* a = gh ? gh->gmSurvey().answer(static_cast<int>(luaL_checknumber(L, 1)),
+                                               static_cast<int>(luaL_checknumber(L, 2))) : nullptr;
+    if (!a) { lua_pushnil(L); return 1; }
+    lua_pushstring(L, a->text.c_str());
+    lua_pushnumber(L, a->sortIndex);
+    return 2;
+}
+static int lua_GMSurveyAnswerSubmit(lua_State* L) {
+    auto* gh = getGameHandler(L);
+    if (!gh) return 0;
+    const int question = static_cast<int>(luaL_checknumber(L, 1));
+    const auto rank = static_cast<uint8_t>(luaL_optnumber(L, 2, 0));
+    const char* comment = luaL_optstring(L, 3, "");
+    gh->gmSurvey().answerSubmit(question, rank, comment ? comment : "");
+    return 0;
+}
+static int lua_GMSurveyCommentSubmit(lua_State* L) {
+    auto* gh = getGameHandler(L);
+    if (gh) gh->gmSurvey().commentSubmit(luaL_optstring(L, 1, ""));
+    return 0;
+}
+static int lua_GMSurveySubmit(lua_State* L) {
+    if (auto* gh = getGameHandler(L)) gh->submitGmSurvey();
+    return 0;
+}
 static int lua_ReturnZero(lua_State* L)  { lua_pushnumber(L, 0.0); return 1; }
 
 /// Which row the skill list has selected, which is UI state rather than
@@ -2993,18 +3161,57 @@ static int lua_GetBattlefieldPosition(lua_State* L) {
 /// whichever is not held - so with both carried the order says which is which,
 /// and with one carried it does not. Rather than guess, that case answers zero
 /// and the frame hides: no flag on the map is a smaller lie than the wrong one.
+static std::vector<wowee::game::BattlefieldFlags::Flag> battlefieldFlags(game::GameHandler* gh) {
+    if (!gh) return {};
+    std::vector<wowee::game::BattlefieldFlags::Carrier> carriers;
+    for (const auto& p : gh->getBgPlayerPositions())
+        if (p.group == 1) carriers.push_back({p.guid, p.wowX, p.wowY});
+    return wowee::game::BattlefieldFlags::resolve(carriers, [gh](uint64_t guid) {
+        auto entity = gh->getEntityManager().getEntity(guid);
+        if (!entity) return -1;
+        const uint32_t bytes0 = entity->getField(game::fieldIndex(game::UF::UNIT_FIELD_BYTES_0));
+        return wowee::game::BattlefieldFlags::teamOfRace(static_cast<uint8_t>(bytes0 & 0xFF));
+    });
+}
+
+// GetBattlefieldVehicleInfo(i) -> x, y, unitName, isPossessed, vehicleType, orientation,
+// isPlayer, isAlive; x and y as fractions across the map, like the flag positions.
+static int lua_GetBattlefieldVehicleInfo(lua_State* L) {
+    auto* gh = getGameHandler(L);
+    auto* svc = getLuaServices(L);
+    const int index = static_cast<int>(luaL_optnumber(L, 1, 0));
+    if (!gh) return luaReturnNil(L);
+    const auto list = gh->battlefieldVehicles();
+    if (index < 1 || index > static_cast<int>(list.size())) return luaReturnNil(L);
+    const auto& v = list[static_cast<size_t>(index - 1)];
+    float u = 0.0f, w = 0.0f;
+    // Entity positions in world coordinates, as GetPlayerMapPosition passes them.
+    if (!svc || !svc->mapUVForWorldPos || !svc->mapUVForWorldPos(v.x, v.y, 0.0f, u, w)) return luaReturnNil(L);
+    lua_pushnumber(L, u);
+    lua_pushnumber(L, w);
+    lua_pushstring(L, v.name.c_str());
+    lua_pushboolean(L, v.possessed);
+    lua_pushstring(L, v.vehicleType.c_str());
+    lua_pushnumber(L, v.orientation);
+    lua_pushboolean(L, v.isPlayer);
+    lua_pushboolean(L, v.alive);
+    return 8;
+}
+
 static int lua_GetBattlefieldFlagPosition(lua_State* L) {
     auto* gh = getGameHandler(L);
     auto* svc = getLuaServices(L);
     const int index = static_cast<int>(luaL_optnumber(L, 1, 0));
+    const auto flags = battlefieldFlags(gh);
     float u = 0.0f, v = 0.0f;
-    const auto* p = bgEntryAt(gh, 1, index);
-    if (p && bgCount(gh, 1) == 2 && svc && svc->mapUVForWorldPos &&
-        svc->mapUVForWorldPos(p->wowX, p->wowY, 0.0f, u, v)) {
-        lua_pushnumber(L, u);
-        lua_pushnumber(L, v);
-        lua_pushstring(L, index == 1 ? "AllianceFlag" : "HordeFlag");
-        return 3;
+    if (index >= 1 && index <= static_cast<int>(flags.size()) && svc && svc->mapUVForWorldPos) {
+        const auto& f = flags[static_cast<size_t>(index - 1)];
+        if (svc->mapUVForWorldPos(f.x, f.y, 0.0f, u, v)) {
+            lua_pushnumber(L, u);
+            lua_pushnumber(L, v);
+            lua_pushstring(L, f.token.c_str());
+            return 3;
+        }
     }
     lua_pushnumber(L, 0.0);
     lua_pushnumber(L, 0.0);
@@ -3494,6 +3701,9 @@ static int lua_SetChatColorNameByClass(lua_State* L) {
     if (type.empty()) return 0;
     if (lua_toboolean(L, 2)) chatColorByClass().insert(type);
     else chatColorByClass().erase(type);
+    // ChatFrame's UPDATE_CHAT_COLOR_NAME_BY_CLASS (type, colorNameByClass) keeps ChatTypeInfo in step.
+    if (auto* gh = getGameHandler(L))
+        gh->fireAddonEvent("UPDATE_CHAT_COLOR_NAME_BY_CLASS", {type, wowee::game::eventBool(lua_toboolean(L, 2) != 0)});
     return 0;
 }
 static int lua_GetChatColorNameByClass(lua_State* L) {
@@ -3574,6 +3784,13 @@ static std::vector<WorldStateLine> worldStateLines(game::GameHandler* gh) {
         else         snprintf(buf, sizeof(buf), "%s: %u", label, score);
         out.push_back({buf});
     }
+    // Native WSG's typed host clock. External world states keep their existing
+    // presentation; this authored text line is not an Original layout claim.
+    if(const auto remaining=gh->getLocalWsgRemainingMs()) {
+        const uint32_t seconds=(*remaining+999)/1000;
+        snprintf(buf,sizeof(buf),"Time remaining: %u:%02u",seconds/60,seconds%60);
+        out.push_back({buf});
+    }
     return out;
 }
 
@@ -3589,9 +3806,11 @@ static int lua_GetNumWorldStateUI(lua_State* L) {
 // uiType 0 keeps worldstateframe.lua out of its world-PvP branch, which is the
 // one gated on a CVar and on IsSubZonePVPPOI. state 1 means "show, no flash".
 static int lua_GetWorldStateUIInfo(lua_State* L) {
-    const int index = static_cast<int>(luaL_optinteger(L, 1, 0));
     const auto lines = worldStateLines(getGameHandler(L));
-    if (index < 1 || index > static_cast<int>(lines.size())) return 0;
+    const double requested=luaL_optnumber(L,1,0);
+    if(!std::isfinite(requested)||std::floor(requested)!=requested||
+       requested<1||requested>double(lines.size()))return 0;
+    const int index=int(requested);
 
     lua_pushinteger(L, 0);                              // uiType
     lua_pushinteger(L, 1);                              // state
@@ -3872,7 +4091,7 @@ static int lua_HasLFGRestrictions(lua_State* L) {
 // an error rather than an answer of "none".
 static int lua_GetLFGProposal(lua_State* L) {
     auto* gh = getGameHandler(L);
-    const bool pending = gh && gh->getLfgState() == game::LfgState::Proposal;
+    const bool pending = gh && gh->getLfgProposalId() && gh->getLfgState() == game::LfgState::Proposal;
     if (!pending) { for (int i = 0; i < 11; ++i) lua_pushnil(L); return 11; }
 
     // Nils here are not survivable, which only showed once the dialog could
@@ -3887,9 +4106,14 @@ static int lua_GetLFGProposal(lua_State* L) {
         if (d.id == dungeonId) { dungeon = &d; break; }
     }
 
-    // The role the player queued as. The dialog names it and picks its icon
-    // from it, and these are the tokens GetTexCoordsForRole indexes by.
-    const uint8_t roles = gh->getLfgOfferedRoles();
+    // Multiple roles can be offered, but the match assigns exactly one.
+    uint8_t roles = gh->getLfgOfferedRoles();
+    bool responded = false;
+    for (const auto& member : gh->getLfgProposalMembers()) if (member.isSelf) {
+        roles = static_cast<uint8_t>(member.role);
+        responded = member.answered;
+        break;
+    }
     const char* role = (roles & 0x02) ? "TANK"
                      : (roles & 0x04) ? "HEALER"
                                       : "DAMAGER";
@@ -3905,7 +4129,7 @@ static int lua_GetLFGProposal(lua_State* L) {
     // path is built from.
     lua_pushstring(L, dungeon ? dungeon->texture.c_str() : "");  // 5: texture
     lua_pushstring(L, role);                                     // 6: role
-    lua_pushboolean(L, 0);                                       // 7: hasResponded
+    lua_pushboolean(L, responded);                               // 7: hasResponded
     // Encounter progress is not parsed out of the proposal, and zero is the
     // honest answer - it reads as "nothing cleared yet", which is what a fresh
     // pop is, and keeps the dialog off its in-progress layout.
@@ -4021,7 +4245,15 @@ static int lua_GetPVPTimer(lua_State* L) { lua_pushnumber(L, 0); return 1; }
 // Zero is the right answer here rather than the usual trap: arenaframe compares
 // it with == and ~= against NO_ARENA_SEASON, which is itself 0, so a nil would
 // fail both tests instead of meaning "no season".
-static int lua_GetCurrentArenaSeason(lua_State* L) { lua_pushnumber(L, 0); return 1; }
+// the season's number while one is in progress (world states 3191 and 3901, game_handler.hpp), else 0 -
+// ArenaFrame.lua then shows ARENA_MASTER_NO_SEASON_TEXT.
+static int lua_GetCurrentArenaSeason(lua_State* L) {
+    auto* gh = getGameHandler(L);
+    const auto progress = gh ? gh->getWorldState(game::GameHandler::kWorldStateArenaSeasonProgress) : std::nullopt;
+    const auto season = gh ? gh->getWorldState(game::GameHandler::kWorldStateArenaSeasonId) : std::nullopt;
+    lua_pushnumber(L, progress.value_or(0) && season ? *season : 0);
+    return 1;
+}
 
 // GetPVPRankProgress() → how far through the current rank, 0..1.
 // Fed straight to HonorFrameProgressBar:SetValue, which needs a number.
@@ -4041,10 +4273,7 @@ static int lua_ArenaTeamRoster(lua_State* L) {
 // GetArenaTeamRosterInfo(teamIndex, memberIndex) →
 //   name, rank, level, class, online, played, win, seasonPlayed, seasonWin, rating
 //
-// The six counts are numbers rather than nil: the panel subtracts them the line
-// after - `loss = played - win` - so a nil raises there. Class stays nil, which
-// the panel does test before using, and rank and level are zero because the
-// roster carries neither.
+// The count fields remain numeric because the panel subtracts wins from games.
 static int lua_GetArenaTeamRosterInfo(lua_State* L) {
     auto* gh = getGameHandler(L);
     const uint32_t teamId = arenaTeamIdAtIndex(gh, static_cast<int>(luaL_optnumber(L, 1, 0)));
@@ -4055,9 +4284,15 @@ static int lua_GetArenaTeamRosterInfo(lua_State* L) {
     const auto& m = roster->members[static_cast<size_t>(member) - 1];
 
     lua_pushstring(L, m.name.c_str());       // 1: name
-    lua_pushnumber(L, 0);                    // 2: rank
-    lua_pushnumber(L, 0);                    // 3: level
-    lua_pushnil(L);                          // 4: class
+    lua_pushnumber(L, m.isCaptain ? 0 : 1);   // 2: rank (captain, member)
+    lua_pushnumber(L, m.level);               // 3: level
+    static constexpr const char* classTokens[12] = {
+        nullptr, "WARRIOR", "PALADIN", "HUNTER", "ROGUE", "PRIEST",
+        "DEATHKNIGHT", "SHAMAN", "MAGE", "WARLOCK", nullptr, "DRUID"
+    };
+    if (m.classId < std::size(classTokens) && classTokens[m.classId])
+        lua_pushstring(L, classTokens[m.classId]);
+    else lua_pushnil(L);                     // 4: class token
     lua_pushboolean(L, m.online ? 1 : 0);    // 5: online
     lua_pushnumber(L, m.weekGames);          // 6: played
     lua_pushnumber(L, m.weekWins);           // 7: win
@@ -4071,14 +4306,38 @@ static int lua_GetArenaTeamRosterInfo(lua_State* L) {
 // own state - nothing is sent for either.
 static int lua_GetArenaTeamRosterSelection(lua_State* L) { lua_pushnumber(L, 0); return 1; }
 static int lua_SetArenaTeamRosterSelection(lua_State* L) { (void)L; return 0; }
-static int lua_CloseArenaTeamRoster(lua_State* L) { (void)L; return 0; }
+static int lua_CloseArenaTeamRoster(lua_State* L) {
+    if (auto* gh = getGameHandler(L)) gh->closeArenaTeamRoster();
+    return 0;
+}
 
-// Team captaincy is not reported by anything this client parses, so no team
-// reads as the player's to run.
-static int lua_IsArenaTeamCaptain(lua_State* L) { lua_pushboolean(L, 0); return 1; }
+// IsArenaTeamCaptain(teamIndex) - local teams carry an authenticated captain
+// GUID in the owner deck. Network rosters carry the corresponding captain bit.
+static int lua_IsArenaTeamCaptain(lua_State* L) {
+    auto* gh=getGameHandler(L);
+    const auto index=static_cast<int>(luaL_optnumber(L,1,0));
+    const auto teamId=arenaTeamIdAtIndex(gh,index);
+    bool captain=false;
+    if(gh&&teamId) {
+        if(auto* realm=gh->localServiceRealm();realm&&realm->ready()) {
+            const auto* player=realm->localPlayer();
+            if(player)captain=localArenaTeamCaptain(realm->arenaTeamView(),player->guid,teamId);
+        } else if(const auto* roster=gh->getArenaTeamRoster(teamId)) {
+            for(const auto& member:roster->members)
+                if(member.guid==gh->getPlayerGuid())captain=member.isCaptain;
+        }
+    }
+    lua_pushboolean(L,captain?1:0);return 1;
+}
 
 // Closing the battlemaster's window, which is a client-side dismissal.
-static int lua_CloseBattlefield(lua_State* L) { (void)L; return 0; }
+static int lua_CloseBattlefield(lua_State* L) {
+    auto* gh = getGameHandler(L);
+    if (gh && gh->localServiceRealm()) gh->closeLocalBattlemaster();
+    // BattlefieldFrame / ArenaFrame hide on BATTLEFIELDS_CLOSED, which the client raises as the list closes.
+    if (gh) gh->fireAddonEvent("BATTLEFIELDS_CLOSED", {});
+    return 0;
+}
 
 // Leaving a vehicle, and whether its aim can be raised or lowered. Vehicles
 // are not modelled here, so neither is possible.
@@ -4093,18 +4352,27 @@ static int lua_CanExitVehicle(lua_State* L) {
     return 1;
 }
 static int lua_IsVehicleAimAngleAdjustable(lua_State* L) {
-    auto* gh=getGameHandler(L);const auto v=localVehicleView(gh?gh->localServiceRealm():nullptr);
+    auto* gh=getGameHandler(L);
+    // the external realm: Vehicle.dbc's pitch limits of the driven vehicle (GameHandler::externalVehicleAim).
+    if(gh && !gh->isLocalExploration()){const auto a=gh->externalVehicleAim();if(a.available && a.pitchMax>a.pitchMin)lua_pushnumber(L,1);else lua_pushnil(L);return 1;}
+    const auto v=localVehicleView(gh?gh->localServiceRealm():nullptr);
     // 3.3.5's skin adds this value to one: it requires 1/nil, not true/false.
     if(v.alive() && v.aimed() && v.kit->maxPitch>v.kit->minPitch)lua_pushnumber(L,1);else lua_pushnil(L);return 1;
 }
 static int lua_VehicleAimGetNormAngle(lua_State* L) {
-    auto* gh=getGameHandler(L);const auto v=localVehicleView(gh?gh->localServiceRealm():nullptr);
+    auto* gh=getGameHandler(L);
+    if(gh && !gh->isLocalExploration()){const auto a=gh->externalVehicleAim();const float w=a.available?a.pitchMax-a.pitchMin:0;
+        lua_pushnumber(L,w>0?std::clamp((a.pitch-a.pitchMin)/w,0.f,1.f):0);return 1;}
+    const auto v=localVehicleView(gh?gh->localServiceRealm():nullptr);
     const float width=v.active()?v.kit->maxPitch-v.kit->minPitch:0;
     lua_pushnumber(L,width>0?std::clamp((v.hull->vehicleAim[v.player->vehicleSeat][1]-v.kit->minPitch)/width,0.f,1.f):0);return 1;
 }
 static int lua_VehicleAimRequestNormAngle(lua_State* L) {
-    auto* gh=getGameHandler(L);const auto v=localVehicleView(gh?gh->localServiceRealm():nullptr);
+    auto* gh=getGameHandler(L);
     const float value=float(luaL_optnumber(L,1,0));
+    if(gh && !gh->isLocalExploration()){const auto a=gh->externalVehicleAim();
+        if(a.available && std::isfinite(value))gh->requestExternalVehiclePitch(a.pitchMin+std::clamp(value,0.f,1.f)*(a.pitchMax-a.pitchMin));return 0;}
+    const auto v=localVehicleView(gh?gh->localServiceRealm():nullptr);
     if(v.alive() && v.aimed() && std::isfinite(value)) {
         const auto& aim=gh->localVehicleAimInput();
         const bool sameSeat=aim.owner==v.player->guid && aim.vehicle==v.hull->guid && aim.seat==v.player->vehicleSeat;
@@ -4156,11 +4424,27 @@ static int lua_GetArenaTeam(lua_State* L) {
     lua_pushnumber(L, t.weekWins);          // 5: teamWins
     lua_pushnumber(L, t.seasonGames);       // 6: seasonTeamPlayed
     lua_pushnumber(L, t.seasonWins);        // 7: seasonTeamWins
-    // Per-player totals come with the roster, not the team summary.
-    lua_pushnumber(L, 0);                   // 8: playerPlayed
-    lua_pushnumber(L, 0);                   // 9: seasonPlayerPlayed
+    // The local owner's team deck already contains these personal counters;
+    // network mode obtains them from the separately requested roster.
+    uint32_t playerGames=0,playerSeasonGames=0,playerRating=0;
+    if (auto* realm=gh->localServiceRealm();realm&&realm->ready()) {
+        if (const auto* player=realm->localPlayer()) {
+            const auto& view=realm->arenaTeamView();
+            const auto team=std::find_if(view.teams.begin(),view.teams.end(),[&](const auto& row){return row.id==t.teamId;});
+            if (team!=view.teams.end()) {
+                const auto member=std::find_if(team->members.begin(),team->members.end(),[&](const auto& row){return row.guid==player->guid;});
+                if (member!=team->members.end()) {playerGames=member->weekGames;playerSeasonGames=member->seasonGames;playerRating=member->personalRating;}
+            }
+        }
+    } else if (const auto* roster=gh->getArenaTeamRoster(t.teamId)) {
+        const auto member=std::find_if(roster->members.begin(),roster->members.end(),
+            [gh](const auto& row){return row.guid==gh->getPlayerGuid();});
+        if(member!=roster->members.end()) {playerGames=member->weekGames;playerSeasonGames=member->seasonGames;playerRating=member->personalRating;}
+    }
+    lua_pushnumber(L, playerGames);      // 8: playerPlayed
+    lua_pushnumber(L, playerSeasonGames); // 9: seasonPlayerPlayed
     lua_pushnumber(L, t.rank);              // 10: teamRank
-    lua_pushnumber(L, 0);                   // 11: playerRating
+    lua_pushnumber(L, playerRating);    // 11: playerRating
     for (int i = 0; i < 11; ++i) lua_pushnumber(L, 0);  // 12-22: tabard
     return 22;
 }
@@ -4260,7 +4544,7 @@ static int lua_IsInLFGDungeon(lua_State* L) {
 
 // LFGTeleport(out) - out to the dungeon's entrance, or back in.
 static int lua_LFGTeleport(lua_State* L) {
-    if (auto* gh = getGameHandler(L)) gh->lfgTeleport(lua_toboolean(L, 1) != 0);
+    if (auto* gh = getGameHandler(L)) gh->lfgTeleport(lua_toboolean(L, 1) == 0);
     return 0;
 }
 
@@ -4275,7 +4559,7 @@ static int lua_LFGTeleport(lua_State* L) {
 // each read as "not an arena". That is right until the player is in one.
 static int lua_IsBattlefieldArena(lua_State* L) {
     auto* gh = getGameHandler(L);
-    lua_pushboolean(L, gh && gh->isArenaMap(gh->getCurrentMapId()) ? 1 : 0);
+    lua_pushboolean(L, gh && (gh->isLocalBattlemasterArena() || gh->isArenaMap(gh->getCurrentMapId())) ? 1 : 0);
     return 1;
 }
 
@@ -4293,8 +4577,17 @@ static int lua_IsActiveBattlefieldArena(lua_State* L) {
 }
 
 // CanHearthAndResurrectFromArea() → whether the zone offers the combined
-// hearth-and-release button. Only world PvP zones do, and none are tracked.
-static int lua_CanHearthAndResurrectFromArea(lua_State* L) { lua_pushboolean(L, 0); return 1; }
+// hearth-and-release button. 4.1665 AREA_FLAG_WINTERGRASP_2 (0x08000000) marks
+// exactly zone 4197 and its subareas in AreaTable.dbc, so the zone id decides.
+static int lua_CanHearthAndResurrectFromArea(lua_State* L) {
+    auto* gh = getGameHandler(L);
+    lua_pushboolean(L, gh && gh->getWorldStateZoneId() == 4197 ? 1 : 0); return 1;
+}
+// HearthAndResurrectFromArea() → sends CMSG_HEARTH_AND_RESURRECT (or the LAN command).
+static int lua_HearthAndResurrectFromArea(lua_State* L) {
+    if (auto* gh = getGameHandler(L); gh && gh->getWorldStateZoneId() == 4197) gh->hearthAndResurrect();
+    return 0;
+}
 
 // GetWorldPVPQueueStatus(i) → status, mapName, queueID
 //
@@ -4365,12 +4658,58 @@ static int lua_ShowMiniWorldMapArrowFrame(lua_State* L) { (void)L; return 0; }
 // Lua - it would add a line per iteration from an entry that does not exist,
 // stop only on the per-frame cap, and be re-armed by the OnUpdate that
 // scheduled it, every frame, for as long as the log was open.
-static int lua_CombatLogGetNumEntries(lua_State* L) { lua_pushnumber(L, 0); return 1; }
-static int lua_CombatLogGetCurrentEntry(lua_State* L) { (void)L; return luaReturnNil(L); }
-static int lua_CombatLogAdvanceEntry(lua_State* L) { (void)L; return luaReturnNil(L); }
-static int lua_CombatLogSetCurrentEntry(lua_State* L) { (void)L; return 0; }
-static int lua_CombatLogAddFilter(lua_State* L) { (void)L; return 0; }
-static int lua_CombatLogResetFilter(lua_State* L) { (void)L; return 0; }
+// now over game::CombatLogStore, which keeps every COMBAT_LOG_EVENT_UNFILTERED for the
+// retention time; GetCurrentEntry still answers nil when there is no entry, for the reason above.
+static wowee::game::CombatLogStore* combatLogStoreOf(lua_State* L) {
+    auto* gh = getGameHandler(L);
+    return gh ? &gh->combatLogStore() : nullptr;
+}
+static int lua_CombatLogGetNumEntries(lua_State* L) {
+    auto* store = combatLogStoreOf(L);
+    lua_pushnumber(L, store ? static_cast<lua_Number>(store->numEntries(lua_toboolean(L, 1) != 0)) : 0);
+    return 1;
+}
+static int lua_CombatLogGetCurrentEntry(lua_State* L) {
+    auto* store = combatLogStoreOf(L);
+    const auto* e = store ? store->current() : nullptr;
+    if (!e) return luaReturnNil(L);
+    const auto args = e->args();
+    for (size_t i = 0; i < args.size(); ++i) {
+        // Flags and timestamps as numbers, the rest as the strings the event carries.
+        if (i == 0 || i == 4 || i == 7) lua_pushnumber(L, std::atof(args[i].c_str()));
+        else lua_pushstring(L, args[i].c_str());
+    }
+    return static_cast<int>(args.size());
+}
+static int lua_CombatLogAdvanceEntry(lua_State* L) {
+    auto* store = combatLogStoreOf(L);
+    const bool ok = store && store->advance(static_cast<int>(luaL_optnumber(L, 1, 1)), lua_toboolean(L, 2) != 0);
+    if (!ok) return luaReturnNil(L);
+    lua_pushboolean(L, 1);
+    return 1;
+}
+static int lua_CombatLogSetCurrentEntry(lua_State* L) {
+    if (auto* store = combatLogStoreOf(L))
+        store->setCurrent(static_cast<int>(luaL_optnumber(L, 1, 0)), lua_toboolean(L, 2) != 0);
+    return 0;
+}
+static int lua_CombatLogAddFilter(lua_State* L) {
+    auto str = [L](int i) { const char* s = lua_isnoneornil(L, i) ? nullptr : lua_tostring(L, i); return std::string(s ? s : ""); };
+    if (auto* store = combatLogStoreOf(L)) store->addFilter(str(1), str(2), str(3));
+    return 0;
+}
+static int lua_CombatLogResetFilter(lua_State* L) {
+    if (auto* store = combatLogStoreOf(L)) store->resetFilter();
+    return 0;
+}
+static int lua_CombatLogClearEntries(lua_State* L) {
+    if (auto* store = combatLogStoreOf(L)) store->clear();
+    return 0;
+}
+static int lua_CombatLogSetRetentionTime(lua_State* L) {
+    if (auto* store = combatLogStoreOf(L)) store->setRetention(luaL_optnumber(L, 1, 300));
+    return 0;
+}
 
 // CombatTextSetActiveUnit(unit) - which unit the floating combat text follows.
 // It tells the client where to aim the events it already sends; the events do
@@ -4521,18 +4860,37 @@ static int lua_SetSelectedBattlefield(lua_State* L) {
     return 0;
 }
 
-// JoinBattlefield(index, asGroup, isArena) - queue for it.
+// JoinBattlefield(index, asGroup, rated). ArenaFrame maps indices1/2/3 to2/3/5.
 //
 // The index names an instance of the selected battleground, and zero means the
 // first available one - which is what both join buttons pass.
 static int lua_JoinBattlefield(lua_State* L) {
     auto* gh = getGameHandler(L);
     if (!gh) return 0;
-    const int index = static_cast<int>(luaL_optnumber(L, 1, 0));
+    const auto choice=luaL_optnumber(L,1,0);
+    if(!std::isfinite(choice) || choice<0 || choice>std::numeric_limits<int>::max() || choice!=std::floor(choice))return 0;
+    const int index = static_cast<int>(choice);
     const bool asGroup = lua_toboolean(L, 2) != 0;
+    const bool rated=lua_toboolean(L,3)!=0;
+
+    if(gh->localServiceRealm()) {
+        if(!gh->getLocalBattlemasterGuid())return 0;
+        if(gh->isLocalBattlemasterArena()) {
+            if(index<1 || index>3)return 0; // Host requires persisted team/MMR authority.
+            const auto& offered=gh->getAvailableBgs();
+            if(offered.size()!=1)return 0;
+            constexpr uint8_t sizes[]{2,3,5};
+            gh->joinBattlefield(gh->getLocalBattlemasterGuid(),offered.front().bgTypeId,0,asGroup,sizes[index-1],rated);
+            return 0;
+        }
+        if(rated)return 0;
+    }
 
     const auto& bgs = gh->getAvailableBgs();
     uint32_t bgTypeId = selectedBattlegroundTypeId();
+    // A newly opened NPC dialog owns its current single offered profile,
+    // not the static selection left by a previously visited PvP tab.
+    if (gh->getLocalBattlemasterGuid() && bgs.size() == 1) bgTypeId = bgs.front().bgTypeId;
     // Nothing selected can still happen - a queue asked for before the panel
     // has told anyone what it is showing - and one battleground on offer is
     // then not a guess.
@@ -4544,21 +4902,38 @@ static int lua_JoinBattlefield(lua_State* L) {
         return 0;
     }
 
+    // the arena list (BATTLEGROUND_AA, type 6, from an arena battlemaster's SMSG_BATTLEFIELD_LIST): the 3.3.5a
+    // ArenaFrame's JoinBattlefield(index, asGroup, rated) is CMSG_BATTLEMASTER_JOIN_ARENA with the slot index - 1
+    // (2v2, 3v3, 5v5), not CMSG_BATTLEMASTER_JOIN. External realm; the local realm returned above.
+    if (!gh->localServiceRealm() && bgTypeId == 6) {
+        uint64_t arenaMaster = 0;   // the battlemaster the arena list came from
+        for (const auto& bg : bgs) if (bg.bgTypeId == 6) arenaMaster = bg.battlemasterGuid;
+        if (arenaMaster == 0 && gh->isGossipWindowOpen()) arenaMaster = gh->getCurrentGossip().npcGuid;
+        if (index >= 1 && index <= 3)
+            gh->sendBattlemasterJoinArena(arenaMaster, static_cast<uint8_t>(index - 1), asGroup, rated);
+        return 0;
+    }
+
     uint32_t instanceId = 0;
+    bool selectedOffer=false;
     for (const auto& bg : bgs) {
         if (bg.bgTypeId != bgTypeId) continue;
-        if (index > 0 && index <= static_cast<int>(bg.instanceIds.size())) {
+        selectedOffer=true;
+        if(index>static_cast<int>(bg.instanceIds.size()))return 0;
+        if (index > 0) {
             instanceId = bg.instanceIds[static_cast<size_t>(index) - 1];
         }
         break;
     }
+    if(!selectedOffer)return 0;
 
     // The battlemaster, when there is one to name. Queueing from the panel is
     // done standing anywhere, and the guid then belongs to whoever was last
     // spoken to - a vendor, a flight master - which is not a battlemaster and
     // is not what the real client sends. Nought is.
     const uint64_t battlemaster =
-        gh->isGossipWindowOpen() ? gh->getCurrentGossip().npcGuid : 0;
+        gh->localServiceRealm() ? gh->getLocalBattlemasterGuid() :
+        (gh->isGossipWindowOpen() ? gh->getCurrentGossip().npcGuid : 0);
     LOG_INFO("CMSG_BATTLEMASTER_JOIN: bgTypeId=", bgTypeId, " instance=", instanceId,
              " asGroup=", asGroup, " battlemaster=0x", std::hex, battlemaster, std::dec);
     gh->joinBattlefield(battlemaster, bgTypeId, instanceId, asGroup);
@@ -4675,10 +5050,18 @@ static int lua_RunMacro(lua_State* L) {
 
 // TriggerTutorial(id) - show one of the interface's tutorial pop-outs.
 //
-// Tutorials are a saved per-account set of which have been seen, and none of
-// that is kept here, so nothing is shown. Answered rather than left missing
-// because the bag bar fires it whenever a bag is picked up.
-static int lua_TriggerTutorial(lua_State* L) { (void)L; return 0; }
+// raised as TUTORIAL_TRIGGER(id), which TutorialFrame.xml hands to TutorialFrame_NewTutorial; that function
+// drops a tutorial already seen (IsTutorialFlagged: FlagTutorial's set and, on an external realm, the account bits of
+// SMSG_TUTORIAL_FLAGS) or already queued, so this only stands in for the client's own gate, the showTutorials setting
+// the options panel turns off (InterfaceOptionsPanels.xml calls TriggerTutorial right after turning it back on). The
+// callers are the stock interface's: the bag bar on picking up a bag (MainMenuBarBagButtons.lua:162) and that panel.
+static int lua_TriggerTutorial(lua_State* L) {
+    const int id = static_cast<int>(luaL_optnumber(L, 1, 0));
+    if (id <= 0) return 0;
+    if (auto it = cvarStore().find("showtutorials"); it != cvarStore().end() && it->second == "0") return 0;
+    if (auto* gh = getGameHandler(L)) gh->fireAddonEvent("TUTORIAL_TRIGGER", {std::to_string(id)});
+    return 0;
+}
 
 // Quit() - leave the game, as the game menu's Exit button does.
 //
@@ -5219,6 +5602,11 @@ void registerSystemLuaAPI(lua_State* L) {
                 {"IsVehicleAimAngleAdjustable",  lua_IsVehicleAimAngleAdjustable},
                 {"HasKey",                       lua_HasKey},
                 {"GetArenaTeam",             lua_GetArenaTeam},
+                {"GetNumArenaTeams", [](lua_State* L) -> int {
+            auto* gh=getGameHandler(L);
+            lua_pushnumber(L,gh?static_cast<lua_Number>(gh->getArenaTeamStats().size()):0);
+            return 1;
+        }},
                 {"GetRandomBGHonorCurrencyBonuses",  lua_GetRandomBGHonorCurrencyBonuses},
                 {"GetHolidayBGHonorCurrencyBonuses", lua_BattlegroundHonorBonusesNone},
                 {"GetBattlefieldInstanceInfo",       lua_GetBattlefieldInstanceInfo},
@@ -5248,6 +5636,7 @@ void registerSystemLuaAPI(lua_State* L) {
                 {"IsBattlefieldArena",       lua_IsBattlefieldArena},
                 {"IsActiveBattlefieldArena", lua_IsActiveBattlefieldArena},
                 {"CanHearthAndResurrectFromArea", lua_CanHearthAndResurrectFromArea},
+                {"HearthAndResurrectFromArea", lua_HearthAndResurrectFromArea}, // 4.1665
                 {"GetWorldPVPQueueStatus",   lua_GetWorldPVPQueueStatus},
                 {"LeaveBattlefield",         lua_LeaveBattlefield},
                 {"CreateWorldMapArrowFrame",   lua_CreateWorldMapArrowFrame},
@@ -5266,6 +5655,8 @@ void registerSystemLuaAPI(lua_State* L) {
                 {"CombatLogSetCurrentEntry",       lua_CombatLogSetCurrentEntry},
                 {"CombatLogAddFilter",             lua_CombatLogAddFilter},
                 {"CombatLogResetFilter",           lua_CombatLogResetFilter},
+                {"CombatLogClearEntries",          lua_CombatLogClearEntries},
+                {"CombatLogSetRetentionTime",      lua_CombatLogSetRetentionTime},
                 {"GetBattlefieldInfo",       lua_GetBattlefieldInfo},
                 {"SetSelectedBattlefield",   lua_SetSelectedBattlefield},
                 {"GetSelectedBattlefield",   lua_GetSelectedBattlefield},
@@ -5338,16 +5729,20 @@ void registerSystemLuaAPI(lua_State* L) {
         }},
                 {"TurnInGuildCharter",       lua_ReturnNothing},
                 // Original vehicle controls share the acknowledged native aim.
-                {"VehicleAimUpStart", [](lua_State* L)->int {if(auto* gh=getGameHandler(L))gh->setLocalVehicleAimDirection(1);return 0;}},
-                {"VehicleAimUpStop", [](lua_State* L)->int {if(auto* gh=getGameHandler(L))gh->setLocalVehicleAimDirection(0);return 0;}},
-                {"VehicleAimDownStart", [](lua_State* L)->int {if(auto* gh=getGameHandler(L))gh->setLocalVehicleAimDirection(-1);return 0;}},
-                {"VehicleAimDownStop", [](lua_State* L)->int {if(auto* gh=getGameHandler(L))gh->setLocalVehicleAimDirection(0);return 0;}},
+                {"VehicleAimUpStart", [](lua_State* L)->int {if(auto* gh=getGameHandler(L)){if(gh->isLocalExploration())gh->setLocalVehicleAimDirection(1);else gh->setExternalVehicleAimDirection(1);}return 0;}},
+                {"VehicleAimUpStop", [](lua_State* L)->int {if(auto* gh=getGameHandler(L)){if(gh->isLocalExploration())gh->setLocalVehicleAimDirection(0);else gh->setExternalVehicleAimDirection(0);}return 0;}},
+                {"VehicleAimDownStart", [](lua_State* L)->int {if(auto* gh=getGameHandler(L)){if(gh->isLocalExploration())gh->setLocalVehicleAimDirection(-1);else gh->setExternalVehicleAimDirection(-1);}return 0;}},
+                {"VehicleAimDownStop", [](lua_State* L)->int {if(auto* gh=getGameHandler(L)){if(gh->isLocalExploration())gh->setLocalVehicleAimDirection(0);else gh->setExternalVehicleAimDirection(0);}return 0;}},
                 {"VehicleAimRequestNormAngle",lua_VehicleAimRequestNormAngle},
                 {"CanSwitchVehicleSeat",lua_CanSwitchVehicleSeat},
                 {"UnitSwitchToVehicleSeat", [](lua_State* L)->int {
                     auto* gh=getGameHandler(L);const char* unit=luaL_optstring(L,1,"");const int seat=int(luaL_optnumber(L,2,0))-1;
-                    if(gh && std::strcmp(unit,"player")==0 && seat>=0 && seat<8)
-                        if(auto* realm=gh->localServiceRealm())realm->switchVehicleSeat(uint8_t(seat));return 0;
+                    if (gh && std::strcmp(unit,"player")==0 && seat>=0 && seat<8) {
+                        if (auto* realm=gh->localServiceRealm())
+                            realm->switchVehicleSeat(uint8_t(seat));
+                        else gh->sendVehicleSwitchSeat(int8_t(seat)); // 4.1502 CMSG_REQUEST_VEHICLE_SWITCH_SEAT
+                    }
+                    return 0;
                 }},
                 {"CanEjectPassengerFromSeat",lua_ReturnFalse},
                 {"EjectPassengerFromSeat",lua_ReturnNothing},
@@ -5359,10 +5754,10 @@ void registerSystemLuaAPI(lua_State* L) {
                 // CMSG_REQUEST_VEHICLE_EXIT was already written and had no
                 // caller outside this client's own bar.
                 {"VehicleNextSeat", [](lua_State* L) -> int {
-            if(auto* gh=getGameHandler(L))if(auto* realm=gh->localServiceRealm())realm->cycleVehicleSeat(1);return 0;
+            if(auto* gh=getGameHandler(L)){if(auto* realm=gh->localServiceRealm())realm->cycleVehicleSeat(1);else gh->sendVehicleCycleSeat(true);}return 0; // 4.1502
         }},
                 {"VehiclePrevSeat", [](lua_State* L) -> int {
-            if(auto* gh=getGameHandler(L))if(auto* realm=gh->localServiceRealm())realm->cycleVehicleSeat(-1);return 0;
+            if(auto* gh=getGameHandler(L)){if(auto* realm=gh->localServiceRealm())realm->cycleVehicleSeat(-1);else gh->sendVehicleCycleSeat(false);}return 0; // 4.1502
         }},
                 {"VehicleExit", [](lua_State* L) -> int {
             if (auto* gh = getGameHandler(L)) gh->sendRequestVehicleExit();
@@ -5395,7 +5790,7 @@ void registerSystemLuaAPI(lua_State* L) {
         }},
                 {"GetRaidDifficulty", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
-            lua_pushnumber(L, (gh ? gh->getInstanceDifficulty() : 0u) + 1u);
+            lua_pushnumber(L, (gh ? gh->getRaidDifficulty() : 0u) + 1u); // 4.1051
             return 1;
         }},
                 {"GetChatTypeIndex",         lua_ReturnOne},
@@ -5437,7 +5832,12 @@ void registerSystemLuaAPI(lua_State* L) {
             lua_pushnumber(L, 0);
             return 1;
         }},
-                {"GetNumArenaOpponents",     lua_ReturnZero},
+                // the arenaN slots handed out this match.
+                {"GetNumArenaOpponents", [](lua_State* L) -> int {
+            auto* gh = getGameHandler(L);
+            lua_pushnumber(L, gh ? gh->arenaOpponents().count() : 0);
+            return 1;
+        }},
                 {"GetCurrentMultisampleFormat", lua_GetCurrentMultisampleFormat},
                 // These hand back a list, not a value: the caller walks it with
                 // select("#", ...) and reads it in groups. One number makes the
@@ -5549,6 +5949,14 @@ void registerSystemLuaAPI(lua_State* L) {
             shown[1] = lua_toboolean(L, 2) != 0;   // Bottom Right
             shown[2] = lua_toboolean(L, 3) != 0;   // Right
             shown[3] = lua_toboolean(L, 4) != 0;   // Right 2
+            // and kept on the external realm for the next login: CMSG_SET_ACTIONBAR_TOGGLES, one bit per
+            // bar (the four above, then ALWAYS_SHOW_MULTIBARS as bit 4), the byte the 3.3.5a client writes.
+            if (auto* gh = getGameHandler(L)) {
+                uint8_t mask = 0;
+                for (int i = 0; i < 4; ++i) if (shown[i]) mask |= uint8_t(1u << i);
+                if (lua_toboolean(L, 5)) mask |= 0x10;
+                gh->sendActionBarToggles(mask);
+            }
             // The fifth is ALWAYS_SHOW_MULTIBARS, which asks for the empty
             // slots of a shown bar to stay visible. This client draws its bars
             // whole, so there is nothing for it to change - read here so it is
@@ -5639,6 +6047,10 @@ void registerSystemLuaAPI(lua_State* L) {
             for (const auto& a : gh->getPlayerAuras()) {
                 if (a.spellId == c.spellId) { active = true; break; }
             }
+            // a critter is the creature following: the field's spell, or the local realm's companion.
+            if (!active && !mounts)
+                active = (gh->getActiveCritterGuid() != 0 && gh->getActiveCritterSpellId() == c.spellId) ||
+                         gh->localActiveCritterSpell() == c.spellId;
             lua_pushboolean(L, active ? 1 : 0);
             return 5;
         }},
@@ -5796,6 +6208,11 @@ void registerSystemLuaAPI(lua_State* L) {
                 // before one is queued.
                 {"FlagTutorial", [](lua_State* L) -> int {
             flagTutorial(static_cast<int>(luaL_optnumber(L, 1, 0)));
+            // the external realm keeps the account's tutorial bits (CMSG_TUTORIAL_FLAG, the flag's index).
+            if (auto* gh = getGameHandler(L)) {
+                const int id = static_cast<int>(luaL_optnumber(L, 1, 0));
+                if (id > 0) gh->sendTutorialFlag(static_cast<uint32_t>(id));
+            }
             return 0;
         }},
                 // Walking the tutorials already seen. Both answer an id or
@@ -5818,8 +6235,11 @@ void registerSystemLuaAPI(lua_State* L) {
             return 0;
         }},
                 {"IsTutorialFlagged", [](lua_State* L) -> int {
-            lua_pushboolean(L, tutorialFlagged(
-                static_cast<int>(luaL_optnumber(L, 1, 0))) ? 1 : 0);
+            // on the external realm the account's own bits from SMSG_TUTORIAL_FLAGS count as well.
+            const int id = static_cast<int>(luaL_optnumber(L, 1, 0));
+            auto* gh = getGameHandler(L);
+            const bool server = gh && id > 0 && gh->serverTutorialFlagged(static_cast<uint32_t>(id));
+            lua_pushboolean(L, (server || tutorialFlagged(id)) ? 1 : 0);
             return 1;
         }},
                 // GetDebugStats() fills the debug stats overlay, which is one
@@ -5837,8 +6257,14 @@ void registerSystemLuaAPI(lua_State* L) {
                 // so there is never one in progress: nil questions means the
                 // frame counts zero of them and draws empty, which is what an
                 // account with no survey pending should see.
-                {"GMSurveyQuestion",            lua_ReturnNil},
-                {"GMSurveyAnswer",              lua_ReturnNil},
+                // the survey AzerothCore offers after a GM's answer
+                // (GMSURVEY_DISPLAY), from the client's GMSurvey* tables.
+                {"GMSurveyQuestion",            lua_GMSurveyQuestion},
+                {"GMSurveyNumAnswers",          lua_GMSurveyNumAnswers},
+                {"GMSurveyAnswer",              lua_GMSurveyAnswer},
+                {"GMSurveyAnswerSubmit",        lua_GMSurveyAnswerSubmit},
+                {"GMSurveyCommentSubmit",       lua_GMSurveyCommentSubmit},
+                {"GMSurveySubmit",              lua_GMSurveySubmit},
                 // Movie recording, which is a Mac client feature this build
                 // does not have. Its siblings above already answer; these are
                 // the ones MacOptionsFrame reaches as it loads, so each one
@@ -5875,7 +6301,6 @@ void registerSystemLuaAPI(lua_State* L) {
             lua_pushnumber(L, done);
             return 1;
         }},
-                {"GetMultiCastTotemSpells",  lua_ReturnNil},
                 {"GetVoiceStatus",           lua_ReturnFalse},
                 {"GetMuteStatus",            lua_ReturnFalse},
                 {"GetActiveVoiceChannel",    lua_ReturnNil},
@@ -5936,7 +6361,7 @@ void registerSystemLuaAPI(lua_State* L) {
                 {"IsAttackAction", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
             const int slot = static_cast<int>(luaL_optnumber(L, 1, 0)) - 1;
-            if(gh && gh->localVehicleUiAvailable() && localVehicleActionIndex(slot+1)>=0)return lua_ReturnFalse(L);
+            if(gh && gh->localBonusPageActive() && localVehicleActionIndex(slot+1)>=0)return lua_ReturnFalse(L);
             if (!gh || slot < 0) { lua_pushboolean(L, 0); return 1; }
             const auto& bar = gh->getActionBar();
             // 6603 is Auto Attack, the one action that flashes the button red
@@ -5950,7 +6375,7 @@ void registerSystemLuaAPI(lua_State* L) {
                 {"IsConsumableAction", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
             const int slot = static_cast<int>(luaL_optnumber(L, 1, 0)) - 1;
-            if(gh && gh->localVehicleUiAvailable() && localVehicleActionIndex(slot+1)>=0)return lua_ReturnFalse(L);
+            if(gh && gh->localBonusPageActive() && localVehicleActionIndex(slot+1)>=0)return lua_ReturnFalse(L);
             if (!gh || slot < 0) { lua_pushboolean(L, 0); return 1; }
             const auto& bar = gh->getActionBar();
             bool consumable = false;
@@ -5965,7 +6390,7 @@ void registerSystemLuaAPI(lua_State* L) {
                 {"IsEquippedAction", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
             const int slot = static_cast<int>(luaL_optnumber(L, 1, 0)) - 1;
-            if(gh && gh->localVehicleUiAvailable() && localVehicleActionIndex(slot+1)>=0)return lua_ReturnFalse(L);
+            if(gh && gh->localBonusPageActive() && localVehicleActionIndex(slot+1)>=0)return lua_ReturnFalse(L);
             if (!gh || slot < 0) { lua_pushboolean(L, 0); return 1; }
             const auto& bar = gh->getActionBar();
             bool worn = false;
@@ -5983,7 +6408,7 @@ void registerSystemLuaAPI(lua_State* L) {
                 {"IsStackableAction", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
             const int slot = static_cast<int>(luaL_optnumber(L, 1, 0)) - 1;
-            if(gh && gh->localVehicleUiAvailable() && localVehicleActionIndex(slot+1)>=0)return lua_ReturnFalse(L);
+            if(gh && gh->localBonusPageActive() && localVehicleActionIndex(slot+1)>=0)return lua_ReturnFalse(L);
             if (!gh || slot < 0) { lua_pushboolean(L, 0); return 1; }
             const auto& bar = gh->getActionBar();
             bool stackable = false;
@@ -6140,7 +6565,7 @@ void registerSystemLuaAPI(lua_State* L) {
                 {"HasDebugZoneMap",          lua_ReturnFalse},
                 {"CanQueueForWintergrasp",   lua_ReturnFalse},
                 {"CancelSkillUps",           lua_ReturnNothing},
-                {"ConvertToRaid",            lua_ReturnNothing},
+                {"ConvertToRaid",            [](lua_State* L) -> int { if (auto* gh = getGameHandler(L)) gh->convertToRaid(); return 0; }}, // 4.866
                 {"FillLocalizedClassList",   lua_ReturnNothing},
                 // Sends the request rather than doing nothing. The reply is
                 // parsed, fires GUILD_EVENT_LOG_UPDATE and friendsframe
@@ -6210,8 +6635,13 @@ void registerSystemLuaAPI(lua_State* L) {
                 // giving these the projection, not just filling them in.
                 {"GetCorpseMapPosition",     lua_GetBattlefieldPosition},
                 {"GetDeathReleasePosition",  lua_GetBattlefieldPosition},
-                {"GetNumBattlefieldVehicles", lua_ReturnZero},
-                {"GetBattlefieldVehicleInfo", lua_ReturnNil},
+                // the vehicles in view on a battlefield (game::BattlefieldVehicles).
+                {"GetNumBattlefieldVehicles", [](lua_State* L) -> int {
+            auto* gh = getGameHandler(L);
+            lua_pushnumber(L, gh ? static_cast<lua_Number>(gh->battlefieldVehicles().size()) : 0);
+            return 1;
+        }},
+                {"GetBattlefieldVehicleInfo", lua_GetBattlefieldVehicleInfo},
                 {"GetChatWindowInfo",        lua_GetChatWindowInfo},
                 // What a chat window listens to, and the whole reason chat
                 // shows anything. ChatFrame_OnLoad registers a chat frame for
@@ -6326,13 +6756,10 @@ void registerSystemLuaAPI(lua_State* L) {
             saveInterfaceState();
             return 0;
         }},
+                // game::BattlefieldFlags: both carriers by packet order, a lone
+                // carrier by its own team (a Horde player carries the Alliance flag).
                 {"GetNumBattlefieldFlagPositions", [](lua_State* L) -> int {
-            // Only when both are carried, for the reason the accessor gives:
-            // one carrier cannot be told from the other, and the loop this
-            // bounds draws a named flag texture per entry.
-            auto* gh = getGameHandler(L);
-            const int n = bgCount(gh, 1);
-            lua_pushnumber(L, n == 2 ? 2 : 0);
+            lua_pushnumber(L, static_cast<lua_Number>(battlefieldFlags(getGameHandler(L)).size()));
             return 1;
         }},
                 {"GetBattlefieldFlagPosition",     lua_GetBattlefieldFlagPosition},
@@ -6354,7 +6781,7 @@ void registerSystemLuaAPI(lua_State* L) {
                 // three warrior stances 1 to 3, 0 for the travel forms.
                 {"GetBonusBarOffset", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
-            lua_pushnumber(L,gh && gh->localVehicleUiAvailable()?kLocalVehicleBonusOffset:
+            lua_pushnumber(L,gh && gh->localBonusPageActive()?kLocalVehicleBonusOffset: // P16 the override bar too
                 gh?static_cast<double>(gh->getBonusActionBarOffset()):0.0);
             return 1;
         }},
@@ -6437,7 +6864,7 @@ void registerSystemLuaAPI(lua_State* L) {
                 {"IsAutoRepeatAction", [](lua_State* L) -> int {
             auto* gh = getGameHandler(L);
             const int slot = static_cast<int>(luaL_optnumber(L, 1, 0)) - 1;
-            if(gh && gh->localVehicleUiAvailable() && localVehicleActionIndex(slot+1)>=0)return lua_ReturnFalse(L);
+            if(gh && gh->localBonusPageActive() && localVehicleActionIndex(slot+1)>=0)return lua_ReturnFalse(L);
             bool repeating = false;
             if (gh && slot >= 0) {
                 const auto& bar = gh->getActionBar();
@@ -6566,8 +6993,22 @@ void registerSystemLuaAPI(lua_State* L) {
             lua_pushboolean(L, gh->ownsChatChannel(joined[static_cast<size_t>(sel) - 1]) ? 1 : 0);
             return 1;
         }},
+                // Selecting a channel in the pane asks for its roster with CMSG_CHANNEL_DISPLAY_LIST (4.1894) and
+                // watches it (P20 CMSG_SET_CHANNEL_WATCH, so SMSG_USERLIST_* keep the roster live); selecting none
+                // ends the watch (CMSG_CLEAR_CHANNEL_WATCH).
                 {"SetSelectedDisplayChannel", [](lua_State* L) -> int {
             selectedDisplayChannel() = static_cast<int>(luaL_optnumber(L, 1, 0));
+            auto* gh = getGameHandler(L);
+            const int sel = selectedDisplayChannel();
+            if (!gh) return 0;
+            const auto& joined = gh->getJoinedChannels();
+            if (sel >= 1 && sel <= static_cast<int>(joined.size())) {
+                const std::string name = joined[static_cast<size_t>(sel) - 1];
+                gh->requestChannelDisplayList(name);
+                gh->setChannelWatch(name);
+            } else {
+                gh->clearChannelWatch();
+            }
             return 0;
         }},
                 // No categories exist to open or close - see the header note
@@ -6590,6 +7031,7 @@ void registerSystemLuaAPI(lua_State* L) {
             if (channel > static_cast<int>(joined.size())) { lua_pushnumber(L, 0); return 1; }
             const auto& name = joined[static_cast<size_t>(channel) - 1];
             gh->requestChannelList(name);
+            gh->requestChannelMemberCount(name);  // 4.1966 CMSG_GET_CHANNEL_MEMBER_COUNT -> CHANNEL_COUNT_UPDATE
             lua_pushnumber(L, static_cast<lua_Number>(gh->getChannelRoster(name).size()));
             return 1;
         }},
@@ -6660,11 +7102,15 @@ void registerSystemLuaAPI(lua_State* L) {
                 {"Sound_GameSystem_GetOutputDriverNameByIndex", lua_Sound_GetOutputDriverNameByIndex},
                 {"PlaySound",           lua_PlaySound},
                 {"PlaySoundFile",       lua_PlaySoundFile},
+                {"PlayMusic",           lua_PlayMusic},   // 4.1547
+                {"StopMusic",           lua_StopMusic},   // 4.1547
                 {"GetPlayerMapPosition", lua_GetPlayerMapPosition},
                 {"GetPlayerFacing",     lua_GetPlayerFacing},
                 {"GetCVar",             lua_GetCVar},
                 {"GetCVarBool",         lua_GetCVarBool},
                 {"SetCVar",             lua_SetCVar},
+                {"RegisterCVar",        lua_RegisterCVar},   // 4.1896
+                {"GetCVarInfo",         lua_GetCVarInfo},
                 {"GetLocale",         lua_GetLocale},
                 // Gender-aware lookup of a global string by token name.
                 //
@@ -6907,9 +7353,10 @@ void registerSystemLuaAPI(lua_State* L) {
                 // that would have worked.
                 {"CanResetTutorials",           lua_ReturnTrue},
                 {"ResetTutorials", [](lua_State* L) -> int {
-            (void)L;
             cvarStore()[kTutorialCVar].clear();
             saveStoredCVars();
+            // the account's bits on the external realm: CMSG_TUTORIAL_RESET.
+            if (auto* gh = getGameHandler(L)) gh->sendTutorialReset();
             return 0;
         }},
                 // A Mac-only mouse this build does not look for.
@@ -7171,9 +7618,12 @@ void registerSystemLuaAPI(lua_State* L) {
             }
             const auto& t = ir->arenaTeams[index - 1];
             // The type is the team size: 2, 3 or 5.
+            // the team rating third, as the comment above says; it was the
+            // player's rating twice. AzerothCore sends no week figures here, so
+            // those stay 0 (the season ones are the team's).
             lua_pushstring(L, t.name.c_str());
             lua_pushnumber(L, t.type);
-            lua_pushnumber(L, t.personalRating);
+            lua_pushnumber(L, t.rating);
             lua_pushnumber(L, t.weekGames);
             lua_pushnumber(L, t.weekWins);
             lua_pushnumber(L, t.seasonGames);
@@ -7360,12 +7810,19 @@ void registerSystemLuaAPI(lua_State* L) {
             lua_pushboolean(L, l.locked ? 1 : 0);  // locked
             lua_pushboolean(L, l.extended ? 1 : 0); // extended
             lua_pushnumber(L, 0);                   // instanceIDMostSig
-            lua_pushboolean(L, l.difficulty >= 2 ? 1 : 0); // isRaid (25-man = raid)
-            lua_pushnumber(L, l.difficulty >= 2 ? 25 : (l.difficulty >= 1 ? 10 : 5)); // maxPlayers
+            // isRaid and the size from the map (MapDifficulty): a raid's difficulty is its size and mode
+            // (0 10, 1 25, 2 10 heroic, 3 25 heroic), a dungeon's 0 normal, 1 heroic.
+            const auto* rule = game::localInstanceMapRule(l.mapId);
+            const bool raid = rule ? rule->raid != 0 : l.difficulty >= 2;
+            const uint32_t players = !rule ? (l.difficulty >= 2 ? 25 : (l.difficulty >= 1 ? 10 : 5)) :
+                raid && rule->maxPlayers <= 25 ? ((l.difficulty & 1) ? 25u : 10u) : rule->maxPlayers;
+            lua_pushboolean(L, raid ? 1 : 0);       // isRaid
+            lua_pushnumber(L, players);             // maxPlayers
             // The difficulty in words, which the raid lockout row prints
             // beside the instance name. It was not returned, so that column
             // was blank on every saved instance.
-            const char* diffName = game::instanceDifficultyName(l.difficulty);
+            static constexpr const char* kRaidNames[] = {"10 Player", "25 Player", "10 Player (Heroic)", "25 Player (Heroic)"};
+            const char* diffName = raid && rule && l.difficulty < 4 ? kRaidNames[l.difficulty] : game::instanceDifficultyName(l.difficulty);
             lua_pushstring(L, diffName ? diffName : "Normal");
             return 10;
         }},
@@ -7543,11 +8000,11 @@ void registerSystemLuaAPI(lua_State* L) {
             lua_pushboolean(L, (gh && !gh->getGuildName().empty()) ? 1 : 0);
             return 1;
         }},
-                // Arena team events need a team. No arena team is tracked, so
-                // the honest answer is no and the option stays out of the
-                // create menu rather than leading to a request that fails.
+                // Arena-team calendar events are available only when the
+                // current realm actually reports an owned team.
                 {"IsInArenaTeam", [](lua_State* L) -> int {
-            lua_pushboolean(L, 0);
+            auto* gh=getGameHandler(L);
+            lua_pushboolean(L,gh&&!gh->getArenaTeamStats().empty());
             return 1;
         }},
                 // ---- Opening one event ----
@@ -7919,7 +8376,77 @@ void registerSystemLuaAPI(lua_State* L) {
                 {"CalendarContextInviteTentative", [](lua_State* L) -> int {
             return calendarRespondToContextInvite(L, 8);   // tentative
         }},
+                // copy and paste of an event the player created: CalendarContextEventCopy keeps it,
+                // CalendarContextEventPaste(monthOffset, day) sends CMSG_CALENDAR_COPY_EVENT (event + invite + packed
+                // time; HandleCalendarCopyEvent makes the copy on that day at the original's hour and minute).
+                {"CalendarContextEventCopy", [](lua_State* L) -> int {
+            auto* gh = getGameHandler(L);
+            if (!gh) return 0;
+            const auto& row = calendarContextRow();
+            const auto rows = calendarRowsFor(*gh, row.monthOffset, row.day);
+            if (row.index < 1 || static_cast<size_t>(row.index) > rows.size()) return 0;
+            const auto& entry = rows[static_cast<size_t>(row.index) - 1];
+            if (entry.kind != wowee::game::CalendarEntryKind::Event) return 0;
+            const auto& ev = gh->getCalendarData().events[entry.index];
+            lua_pushnumber(L, 0); lua_setfield(L, LUA_REGISTRYINDEX, "wowee_calendar_copy_invite");
+            for (const auto& invite : gh->getCalendarData().invites)
+                if (invite.eventId == ev.eventId) {
+                    lua_pushnumber(L, static_cast<double>(invite.inviteId));
+                    lua_setfield(L, LUA_REGISTRYINDEX, "wowee_calendar_copy_invite");
+                    break;
+                }
+            lua_pushnumber(L, static_cast<double>(ev.eventId)); lua_setfield(L, LUA_REGISTRYINDEX, "wowee_calendar_copy_event");
+            lua_pushnumber(L, static_cast<double>(ev.eventTimePacked)); lua_setfield(L, LUA_REGISTRYINDEX, "wowee_calendar_copy_time");
+            return 0;
+        }},
+                {"CalendarContextEventClipboard", [](lua_State* L) -> int {
+            lua_getfield(L, LUA_REGISTRYINDEX, "wowee_calendar_copy_event");
+            const bool have = lua_isnumber(L, -1) && lua_tonumber(L, -1) != 0;
+            lua_pop(L, 1);
+            lua_pushboolean(L, have ? 1 : 0);
+            return 1;
+        }},
+                {"CalendarContextEventPaste", [](lua_State* L) -> int {
+            auto* gh = getGameHandler(L);
+            if (!gh) return 0;
+            // Deviation: the ids round-trip through Lua numbers (doubles), exact below 2^53 like the client's own ids.
+            lua_getfield(L, LUA_REGISTRYINDEX, "wowee_calendar_copy_event");
+            lua_getfield(L, LUA_REGISTRYINDEX, "wowee_calendar_copy_invite");
+            lua_getfield(L, LUA_REGISTRYINDEX, "wowee_calendar_copy_time");
+            const uint64_t eventId = static_cast<uint64_t>(lua_tonumber(L, -3));
+            const uint64_t inviteId = static_cast<uint64_t>(lua_tonumber(L, -2));
+            const uint32_t oldPacked = static_cast<uint32_t>(lua_tonumber(L, -1));
+            lua_pop(L, 3);
+            if (eventId == 0) return 0;
+            const int monthOffset = static_cast<int>(luaL_optnumber(L, 1, 0));
+            const int day = static_cast<int>(luaL_optnumber(L, 2, 0));
+            const auto viewed = calendarViewedMonth();
+            const auto info = wowee::game::calendarMonthAt(viewed.first, viewed.second, monthOffset);
+            if (day < 1 || day > info.numDays) return 0;
+            // ByteBuffer::AppendPackedTime: year-2000 << 24 | month-1 << 20 | day-1 << 14 | weekday << 11 | hour << 6 | min.
+            std::tm t{}; t.tm_year = info.year - 1900; t.tm_mon = info.month - 1; t.tm_mday = day; t.tm_hour = 12;
+            std::mktime(&t);
+            const uint32_t packed = (static_cast<uint32_t>(info.year - 2000) << 24) |
+                (static_cast<uint32_t>(info.month - 1) << 20) | (static_cast<uint32_t>(day - 1) << 14) |
+                (static_cast<uint32_t>(t.tm_wday) << 11) | (oldPacked & 0x7FFu);
+            gh->sendCalendarCopyEvent(eventId, inviteId, packed);
+            return 0;
+        }},
                 {"CalendarContextInviteRemove", [](lua_State* L) -> int {
+            // the external realm removes the player's own invite with CMSG_CALENDAR_EVENT_REMOVE_INVITE
+            // (PackedGuid invitee + invite + owner's invite + event; HandleCalendarEventRemoveInvite), not a status.
+            if (auto* gh = getGameHandler(L); gh && !gh->isLocalExploration()) {
+                const auto& row = calendarContextRow();
+                const auto rows = calendarRowsFor(*gh, row.monthOffset, row.day);
+                if (row.index < 1 || static_cast<size_t>(row.index) > rows.size()) return 0;
+                const auto& entry = rows[static_cast<size_t>(row.index) - 1];
+                if (entry.kind != wowee::game::CalendarEntryKind::Event) return 0;
+                const auto& cal = gh->getCalendarData();
+                const uint64_t eventId = cal.events[entry.index].eventId;
+                for (const auto& invite : cal.invites)
+                    if (invite.eventId == eventId) { gh->sendCalendarRemoveInvite(gh->getPlayerGuid(), invite.inviteId, 0, eventId); break; }
+                return 0;
+            }
             return calendarRespondToContextInvite(L, 9);   // removed
         }},
                 // Whether the player may edit or delete the row the menu is
@@ -7950,8 +8477,48 @@ void registerSystemLuaAPI(lua_State* L) {
                 // decide whether to draw the entry, and a stand-in would draw
                 // one that does nothing when clicked.
                 {"CalendarContextEventCanComplain", [](lua_State* L) -> int {
-            lua_pushboolean(L, 0);
+            // the external realm takes a report (CMSG_CALENDAR_COMPLAIN, logged as calendar spam): an event
+            // someone else created. The local realm has no report path, so it stays false there.
+            auto* gh = getGameHandler(L);
+            if (!gh || gh->isLocalExploration()) { lua_pushboolean(L, 0); return 1; }
+            const auto& row = calendarContextRow();
+            const auto rows = calendarRowsFor(*gh, row.monthOffset, row.day);
+            bool can = false;
+            if (row.index >= 1 && static_cast<size_t>(row.index) <= rows.size()) {
+                const auto& entry = rows[static_cast<size_t>(row.index) - 1];
+                if (entry.kind == wowee::game::CalendarEntryKind::Event) {
+                    const auto& ev = gh->getCalendarData().events[entry.index];
+                    can = ev.creatorGuid != 0 && ev.creatorGuid != gh->getPlayerGuid();
+                }
+            }
+            lua_pushboolean(L, can ? 1 : 0);
             return 1;
+        }},
+                {"CalendarContextEventComplain", [](lua_State* L) -> int {
+            // CMSG_CALENDAR_COMPLAIN: the event and its creator.
+            auto* gh = getGameHandler(L);
+            if (!gh || gh->isLocalExploration()) return 0;
+            const auto& row = calendarContextRow();
+            const auto rows = calendarRowsFor(*gh, row.monthOffset, row.day);
+            if (row.index < 1 || static_cast<size_t>(row.index) > rows.size()) return 0;
+            const auto& entry = rows[static_cast<size_t>(row.index) - 1];
+            if (entry.kind != wowee::game::CalendarEntryKind::Event) return 0;
+            const auto& ev = gh->getCalendarData().events[entry.index];
+            gh->sendCalendarComplain(ev.eventId, ev.creatorGuid);
+            return 0;
+        }},
+                {"CalendarMassInviteArenaTeam", [](lua_State* L) -> int {
+            // CMSG_CALENDAR_ARENA_TEAM: the team of that arena size (2, 3 or 5), else the n-th team; the server
+            // answers with the members for the event being edited.
+            auto* gh = getGameHandler(L);
+            if (!gh || gh->isLocalExploration()) return 0;
+            const int want = static_cast<int>(luaL_optnumber(L, 1, 0));
+            const auto& teams = gh->getArenaTeamStats();
+            uint32_t teamId = 0;
+            for (const auto& t : teams) if (static_cast<int>(t.teamType) == want) teamId = t.teamId;
+            if (teamId == 0 && want >= 1 && static_cast<size_t>(want) <= teams.size()) teamId = teams[static_cast<size_t>(want) - 1].teamId;
+            gh->sendCalendarArenaTeam(teamId);
+            return 0;
         }},
                 // Delete the row the menu is about.
                 {"CalendarContextEventRemove", [](lua_State* L) -> int {
@@ -7969,6 +8536,20 @@ void registerSystemLuaAPI(lua_State* L) {
                 // Signing up to a guild event, which is an RSVP with the
                 // signed-up status rather than a separate request.
                 {"CalendarContextEventSignUp", [](lua_State* L) -> int {
+            // a guild event's sign-up is its own request on the external realm: CMSG_CALENDAR_EVENT_SIGNUP
+            // (HandleCalendarEventSignup creates the invite with CALENDAR_STATUS_SIGNED_UP), because a guild member
+            // who signs up has no invite yet to answer. The local realm keeps the RSVP path it already answers.
+            auto* gh = getGameHandler(L);
+            if (gh && !gh->isLocalExploration()) {
+                const auto& row = calendarContextRow();
+                if (row.day < 1) return 0;
+                const auto rows = calendarRowsFor(*gh, row.monthOffset, row.day);
+                if (row.index < 1 || static_cast<size_t>(row.index) > rows.size()) return 0;
+                const auto& entry = rows[static_cast<size_t>(row.index) - 1];
+                if (entry.kind != wowee::game::CalendarEntryKind::Event) return 0;
+                gh->sendCalendarEventSignup(gh->getCalendarData().events[entry.index].eventId, false);
+                return 0;
+            }
             return calendarRespondToContextInvite(L, 6);   // SIGNED_UP
         }},
                 // Which of the six kinds the menu's row is, so the menu can

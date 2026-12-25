@@ -1,4 +1,5 @@
 #pragma once
+#include "rendering/wmo_fog.hpp"
 #include "rendering/shadow_receiver_hull.hpp"
 #include "rendering/wmo_draw_bounds.hpp"
 #include "rendering/wmo_portal_scratch.hpp"
@@ -215,11 +216,19 @@ public:
      */
     /** Pre-update mutable state (frame ID, material UBOs) on main thread before parallel render. */
     void prepareRender();
+    void prepareVisibility(const Camera& camera, const glm::vec3* viewerPos, bool buildMask);
     /// viewerPos is the character; portal culling seeds from it as well as from
     /// the camera, because at a doorway the two stand in different groups and
     /// neither alone is reliably the right place to start.
     void render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const Camera& camera,
                 const glm::vec3* viewerPos = nullptr);
+    /// 4.1500 frame-wide transparent order: with the blended pass deferred, render() records only
+    /// the depth-writing pass (opaque, alpha-tested, glass) and renderBlendedPass() records the
+    /// alpha-blended batches of the same culled draw lists later in the frame - after every other
+    /// renderer's opaque geometry, so no later opaque draw can paint over a WMO's blended surface.
+    /// Off by default (render() keeps both passes); the main world pass turns it on.
+    void setDeferBlendedPass(bool defer) { deferBlendedPass_ = defer; }
+    void renderBlendedPass(VkCommandBuffer cmd, VkDescriptorSet perFrameSet);
 
     /**
      * Initialize shadow pipeline (Phase 7)
@@ -419,6 +428,16 @@ public:
      */
     bool isInsideInteriorWMO(float glX, float glY, float glZ) const;
 
+    /// The MFOG fog of the WMO group holding this point, if any (wmo_fog.hpp):
+    /// an interior group wins over an exterior one, then the strongest fog.
+    std::optional<WmoFogBlend> fogAt(const glm::vec3& worldPos) const;
+
+    /**
+     * 4.1507 the WMOAreaTable keys of the group a point stands in: the root's MOHD wmoID and the group's MOGP
+     * groupID (an interior group before an exterior one). False outside every WMO group.
+     */
+    bool getWmoAreaKeysAt(float glX, float glY, float glZ, uint32_t& outWmoId, int32_t& outGroupId) const;
+
     /** Gather local orange point lights derived from visible lava materials. */
     uint32_t gatherLavaLights(const glm::vec3& cameraPos,
                               glm::vec4* outPosRadius,
@@ -518,6 +537,8 @@ private:
         glm::vec3 boundingBoxMax;
 
         uint32_t groupFlags = 0;
+        int32_t wmoAreaGroupId = -1; // 4.1507 MOGP groupID (WMOAreaTable.WMOGroupID)
+        uint8_t fogIds[4] = {0, 0, 0, 0}; // MOGP fogIds: indices into ModelData::fogs
         bool hasVertexColors = false;
         bool allUntextured = false;  // True if ALL batches use fallback white texture (collision/placeholder group)
         bool isLOD = false;          // Distance-only group (skip when camera is close)
@@ -651,6 +672,8 @@ private:
         glm::vec3 boundingBoxMin;
         glm::vec3 boundingBoxMax;
         glm::vec3 wmoAmbientColor{0.5f, 0.5f, 0.5f};  // From MOHD, used for interior lighting
+        uint32_t dbcWmoId = 0;  // 4.1507 MOHD wmoID (WMOAreaTable.WMOID)
+        std::vector<pipeline::WMOFog> fogs;  // MFOG (wmo_fog.hpp)
         bool isLowPlatform = false;
         bool retiring = false; // A partial deferred-retirement pass is not a ready model.
 
@@ -723,6 +746,11 @@ private:
         glm::vec3 worldBoundsMin;
         glm::vec3 worldBoundsMax;
         std::vector<std::pair<glm::vec3, glm::vec3>> worldGroupBounds;
+        // the union of worldGroupBounds (the header box is unreliable):
+        // an instance whose union fails the frustum or the view distance has
+        // no visible group, so culling skips its portal walk and group loop.
+        glm::vec3 groupUnionMin{0.0f}, groupUnionMax{0.0f};
+        bool groupUnionValid = false;
 
         // Doodad tracking: M2 instances that are children of this WMO
         struct DoodadInfo {
@@ -871,8 +899,15 @@ private:
         float heightMapVariance = 0.0f;  // variance of generated height map
         size_t approxBytes = 0;
         uint64_t lastUse = 0;
+        uint64_t createdSerial = 0;   // 4.1617 textureCacheCounter_ when uploaded
     };
     std::unordered_map<std::string, TextureCacheEntry> textureCache;
+    // package 2: budget-pressure eviction (texture_cache_eviction.hpp);
+    // same two guards as the M2 renderer.
+    uint64_t textureProtectAbove_ = UINT64_MAX;
+    uint64_t textureUploadedWatermark_ = 0;
+    void collectReferencedTextures(std::unordered_set<VkTexture*>& out) const;
+    bool evictOrphanTexturesFor(size_t needBytes);
     size_t textureCacheBytes_ = 0;
     uint64_t textureCacheCounter_ = 0;
     size_t textureCacheBudgetBytes_ = 8192ull * 1024 * 1024;  // 8 GB default, overridden at init
@@ -958,6 +993,13 @@ private:
         uint32_t frustumCulled = 0;
     };
     std::vector<InstanceDrawList> drawLists_;    // reused per frame
+    // the deferred blended pass: the culled draw lists of the last render() and the view it
+    // culled for; recordPasses() replays them for pass 1 alone.
+    bool deferBlendedPass_ = false;
+    bool blendedPassPending_ = false;
+    glm::mat4 passViewProj_{1.0f};
+    glm::vec3 passCamPos_{0.0f};
+    void recordPasses(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, int firstPass, int lastPass);
     WMOPortalScratch portalScratch_; // sequential culling; retained dense flags and queue
 
     // Collision query profiling - atomic because getFloorHeight is dispatched

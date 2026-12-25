@@ -91,7 +91,7 @@ bool WaterRenderer::initialize(VkContext* ctx, VkDescriptorSetLayout perFrameLay
     poolInfo.poolSizeCount = 1;
     poolInfo.pPoolSizes = &poolSize;
 
-    if (vkCreateDescriptorPool(device, &poolInfo, nullptr, &materialDescPool) != VK_SUCCESS) {
+    if (trackedVkCreateDescriptorPool(device, &poolInfo, nullptr, &materialDescPool) != VK_SUCCESS) {
         LOG_ERROR("WaterRenderer: failed to create descriptor pool");
         return false;
     }
@@ -139,7 +139,7 @@ bool WaterRenderer::initialize(VkContext* ctx, VkDescriptorSetLayout perFrameLay
     scenePoolInfo.maxSets = SCENE_HISTORY_FRAMES;
     scenePoolInfo.poolSizeCount = static_cast<uint32_t>(scenePoolSizes.size());
     scenePoolInfo.pPoolSizes = scenePoolSizes.data();
-    if (vkCreateDescriptorPool(device, &scenePoolInfo, nullptr, &sceneDescPool) != VK_SUCCESS) {
+    if (trackedVkCreateDescriptorPool(device, &scenePoolInfo, nullptr, &sceneDescPool) != VK_SUCCESS) {
         LOG_ERROR("WaterRenderer: failed to create scene descriptor pool");
         return false;
     }
@@ -361,7 +361,7 @@ VkDescriptorSet WaterRenderer::allocateMaterialSet() {
     allocInfo.pSetLayouts = &materialSetLayout;
 
     VkDescriptorSet set = VK_NULL_HANDLE;
-    if (vkAllocateDescriptorSets(vkCtx->getDevice(), &allocInfo, &set) != VK_SUCCESS) {
+    if (trackedVkAllocateDescriptorSets(vkCtx->getDevice(), &allocInfo, &set) != VK_SUCCESS) {
         return VK_NULL_HANDLE;
     }
     return set;
@@ -373,10 +373,10 @@ void WaterRenderer::destroySceneHistoryResources() {
     for (auto& sh : sceneHistory) {
         if (sh.colorView) { vkDestroyImageView(device, sh.colorView, nullptr); sh.colorView = VK_NULL_HANDLE; }
         if (sh.tiledColorView) { vkDestroyImageView(device, sh.tiledColorView, nullptr); sh.tiledColorView = VK_NULL_HANDLE; }
-        if (sh.tiledColorImage) { vmaDestroyImage(vkCtx->getAllocator(), sh.tiledColorImage, sh.tiledColorAlloc); sh.tiledColorImage = VK_NULL_HANDLE; sh.tiledColorAlloc = VK_NULL_HANDLE; }
+        if (sh.tiledColorImage) { trackedVmaDestroyImage(vkCtx->getAllocator(), sh.tiledColorImage, sh.tiledColorAlloc); sh.tiledColorImage = VK_NULL_HANDLE; sh.tiledColorAlloc = VK_NULL_HANDLE; }
         if (sh.depthView) { vkDestroyImageView(device, sh.depthView, nullptr); sh.depthView = VK_NULL_HANDLE; }
-        if (sh.colorImage) { vmaDestroyImage(vkCtx->getAllocator(), sh.colorImage, sh.colorAlloc); sh.colorImage = VK_NULL_HANDLE; sh.colorAlloc = VK_NULL_HANDLE; }
-        if (sh.depthImage) { vmaDestroyImage(vkCtx->getAllocator(), sh.depthImage, sh.depthAlloc); sh.depthImage = VK_NULL_HANDLE; sh.depthAlloc = VK_NULL_HANDLE; }
+        if (sh.colorImage) { trackedVmaDestroyImage(vkCtx->getAllocator(), sh.colorImage, sh.colorAlloc); sh.colorImage = VK_NULL_HANDLE; sh.colorAlloc = VK_NULL_HANDLE; }
+        if (sh.depthImage) { trackedVmaDestroyImage(vkCtx->getAllocator(), sh.depthImage, sh.depthAlloc); sh.depthImage = VK_NULL_HANDLE; sh.depthAlloc = VK_NULL_HANDLE; }
         sh.sceneSet = VK_NULL_HANDLE;
     }
     sceneColorSampler = VK_NULL_HANDLE; // Owned by VkContext sampler cache
@@ -423,7 +423,7 @@ void WaterRenderer::createSceneHistoryResources(VkExtent2D extent, VkFormat colo
     VkDevice device = vkCtx->getDevice();
 
     destroySceneHistoryResources();
-    vkResetDescriptorPool(device, sceneDescPool, 0);
+    trackedVkResetDescriptorPool(device, sceneDescPool, 0);
     sceneHistoryExtent = extent;
 #ifdef WOWEE_PS4
     // A failed resize must neither publish a partial descriptor family nor
@@ -490,7 +490,7 @@ void WaterRenderer::createSceneHistoryResources(VkExtent2D extent, VkFormat colo
     for (uint32_t f = 0; f < SCENE_HISTORY_FRAMES; f++) {
         auto& sh = sceneHistory[f];
 
-        if (vmaCreateImage(vkCtx->getAllocator(), &colorImgInfo, &allocCI, &sh.colorImage, &sh.colorAlloc, nullptr) != VK_SUCCESS) {
+        if (trackedVmaCreateImage(vkCtx->getAllocator(), &colorImgInfo, &allocCI, &sh.colorImage, &sh.colorAlloc, nullptr) != VK_SUCCESS) {
             LOG_ERROR("WaterRenderer: failed to create scene color history image [", f, "]");
             return;
         }
@@ -498,13 +498,13 @@ void WaterRenderer::createSceneHistoryResources(VkExtent2D extent, VkFormat colo
         VkImageCreateInfo tiledColorInfo = colorImgInfo;
         tiledColorInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
         tiledColorInfo.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-        if (vmaCreateImage(vkCtx->getAllocator(), &tiledColorInfo, &allocCI,
+        if (trackedVmaCreateImage(vkCtx->getAllocator(), &tiledColorInfo, &allocCI,
                           &sh.tiledColorImage, &sh.tiledColorAlloc, nullptr) != VK_SUCCESS) {
             LOG_ERROR("WaterRenderer: tiled scene color history allocation failed [", f, "]");
             return;
         }
 #endif
-        if (vmaCreateImage(vkCtx->getAllocator(), &depthImgInfo, &allocCI, &sh.depthImage, &sh.depthAlloc, nullptr) != VK_SUCCESS) {
+        if (trackedVmaCreateImage(vkCtx->getAllocator(), &depthImgInfo, &allocCI, &sh.depthImage, &sh.depthAlloc, nullptr) != VK_SUCCESS) {
             LOG_ERROR("WaterRenderer: failed to create scene depth history image [", f, "]");
             return;
         }
@@ -545,7 +545,7 @@ void WaterRenderer::createSceneHistoryResources(VkExtent2D extent, VkFormat colo
         ai.descriptorPool = sceneDescPool;
         ai.descriptorSetCount = 1;
         ai.pSetLayouts = &sceneSetLayout;
-        if (vkAllocateDescriptorSets(device, &ai, &sh.sceneSet) != VK_SUCCESS) {
+        if (trackedVkAllocateDescriptorSets(device, &ai, &sh.sceneSet) != VK_SUCCESS) {
             LOG_ERROR("WaterRenderer: failed to allocate scene descriptor set [", f, "]");
             sh.sceneSet = VK_NULL_HANDLE;
             return;
@@ -727,7 +727,7 @@ void WaterRenderer::updateMaterialUBO(WaterSurface& surface) {
     allocCI.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
 
     VmaAllocationInfo mapInfo{};
-    vmaCreateBuffer(vkCtx->getAllocator(), &bufCI, &allocCI,
+    trackedVmaCreateBuffer(vkCtx->getAllocator(), &bufCI, &allocCI,
                     &surface.materialUBO, &surface.materialAlloc, &mapInfo);
     if (mapInfo.pMappedData) {
         std::memcpy(mapInfo.pMappedData, &mat, sizeof(mat));
@@ -797,6 +797,13 @@ void WaterRenderer::loadFromTerrain(const pipeline::ADTTerrain& terrain, bool ap
         int chunkY = chunkIdx / 16;
 
         for (const auto& layer : chunkWater.layers) {
+            if (layer.deep) {
+                const auto& chunk = terrain.getChunk(chunkX, chunkY);
+                constexpr float CHUNK = 33.33333f;
+                deepLiquidChunks_.push_back({tileX, tileY,
+                    int(std::floor((chunk.position[0] - CHUNK * 0.5f) / CHUNK)),
+                    int(std::floor((chunk.position[1] - CHUNK * 0.5f) / CHUNK)), layer.liquidType});
+            }
             MergeKey key;
             key.liquidType = layer.liquidType;
             key.roundedHeight = static_cast<int32_t>(std::round(layer.minHeight * 2.0f));
@@ -1030,7 +1037,16 @@ void WaterRenderer::loadFromTerrain(const pipeline::ADTTerrain& terrain, bool ap
     }
 }
 
+bool WaterRenderer::isDeepLiquidAt(float glX, float glY, uint16_t liquidType) const {
+    constexpr float CHUNK = 33.33333f;
+    const int cx = int(std::floor(glX / CHUNK)), cy = int(std::floor(glY / CHUNK));
+    for (const auto& c : deepLiquidChunks_)
+        if (c.chunkX == cx && c.chunkY == cy && c.liquidType == liquidType) return true;
+    return false;
+}
+
 void WaterRenderer::removeTile(int tileX, int tileY) {
+    std::erase_if(deepLiquidChunks_, [&](const DeepLiquidChunk& c) { return c.tileX == tileX && c.tileY == tileY; });
     int removed = 0;
     auto it = surfaces.begin();
     while (it != surfaces.end()) {
@@ -1188,6 +1204,7 @@ void WaterRenderer::clear() {
         destroyWaterMesh(surface);
     }
     surfaces.clear();
+    deepLiquidChunks_.clear();
 }
 
 // ==============================================================
@@ -1223,37 +1240,19 @@ void WaterRenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet,
     Frustum frustum;
     frustum.extractFromMatrix(camera.getViewProjectionMatrix());
 
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    countedCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
 
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout,
+    countedCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout,
                              0, 1, &perFrameSet, 0, nullptr);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout,
+    countedCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout,
                              2, 1, &activeSceneSet, 0, nullptr);
 
     for (const auto& surface : surfaces) {
         if (surface.vertexBuffer == VK_NULL_HANDLE || surface.indexCount == 0) continue;
         if (!surface.materialSet) continue;
 
-        // Frustum cull: compute AABB from surface origin + step vectors
-        {
-            const glm::vec3 extentX = surface.stepX * static_cast<float>(surface.width);
-            const glm::vec3 extentY = surface.stepY * static_cast<float>(surface.height);
-            const glm::vec3 c0 = surface.origin;
-            const glm::vec3 c1 = surface.origin + extentX;
-            const glm::vec3 c2 = surface.origin + extentY;
-            const glm::vec3 c3 = surface.origin + extentX + extentY;
-            const glm::vec3 aabbMin(
-                std::min({c0.x, c1.x, c2.x, c3.x}),
-                std::min({c0.y, c1.y, c2.y, c3.y}),
-                surface.minHeight
-            );
-            const glm::vec3 aabbMax(
-                std::max({c0.x, c1.x, c2.x, c3.x}),
-                std::max({c0.y, c1.y, c2.y, c3.y}),
-                surface.maxHeight
-            );
-            if (!frustum.intersectsAABB(aabbMin, aabbMax)) continue;
-        }
+        // Frustum cull against the box computed when the mesh was built.
+        if (!frustum.intersectsAABB(surface.cullMin, surface.cullMax)) continue;
 
         bool isWmoWater = (surface.wmoId != 0);
         bool canalProfile = isWmoWater || (surface.liquidType == 5);
@@ -1283,14 +1282,14 @@ void WaterRenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet,
                             VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                             0, sizeof(WaterPushConstants), &push);
 
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout,
+        countedCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout,
                                  1, 1, &surface.materialSet, 0, nullptr);
 
         VkDeviceSize offset = 0;
         vkCmdBindVertexBuffers(cmd, 0, 1, &surface.vertexBuffer, &offset);
         vkCmdBindIndexBuffer(cmd, surface.indexBuffer, 0, VK_INDEX_TYPE_UINT32);
 
-        vkCmdDrawIndexed(cmd, static_cast<uint32_t>(surface.indexCount), 1, 0, 0, 0);
+        countedCmdDrawIndexed(cmd, static_cast<uint32_t>(surface.indexCount), 1, 0, 0, 0);
     }
     // Consume captures: skipped/disabled next-frame passes must not reuse stale
     // camera projections or a different scene-history frame slot.
@@ -1475,6 +1474,26 @@ void WaterRenderer::captureSceneHistory(VkCommandBuffer cmd,
 // ==============================================================
 
 void WaterRenderer::createWaterMesh(WaterSurface& surface) {
+    {
+        const glm::vec3 extentX = surface.stepX * static_cast<float>(surface.width);
+        const glm::vec3 extentY = surface.stepY * static_cast<float>(surface.height);
+        const glm::vec3 c0 = surface.origin;
+        const glm::vec3 c1 = surface.origin + extentX;
+        const glm::vec3 c2 = surface.origin + extentY;
+        const glm::vec3 c3 = surface.origin + extentX + extentY;
+        const glm::vec3 aabbMin(
+            std::min({c0.x, c1.x, c2.x, c3.x}),
+            std::min({c0.y, c1.y, c2.y, c3.y}),
+            surface.minHeight
+        );
+        const glm::vec3 aabbMax(
+            std::max({c0.x, c1.x, c2.x, c3.x}),
+            std::max({c0.y, c1.y, c2.y, c3.y}),
+            surface.maxHeight
+        );
+        surface.cullMin = aabbMin;
+        surface.cullMax = aabbMax;
+    }
     const int gridWidth = surface.width + 1;
     const int gridHeight = surface.height + 1;
     constexpr float VISUAL_WATER_Z_BIAS = 0.02f;
@@ -1588,7 +1607,7 @@ void WaterRenderer::destroyWaterMesh(WaterSurface& surface) {
         }
         if (materialSet && pool) {
             VkDescriptorSet set = materialSet;
-            vkFreeDescriptorSets(device, pool, 1, &set);
+            trackedVkFreeDescriptorSets(device, pool, 1, &set);
         }
     });
 }
@@ -1610,6 +1629,15 @@ void WaterRenderer::destroyWaterMesh(WaterSurface& surface) {
 /// cell, not to one past it.
 std::optional<glm::vec2> WaterRenderer::wateredGridPosition(const WaterSurface& surface,
                                                             float glX, float glY) const {
+    // Quick rejection against the mesh-time cull box, padded by half a world
+    // unit so float rounding in the exact projection below can never accept a
+    // point this test refused: only points clearly outside the surface's
+    // bounding box skip it (NaN compares false and still takes the exact test).
+    constexpr float kRejectPad = 0.5f;
+    if (glX < surface.cullMin.x - kRejectPad || glX > surface.cullMax.x + kRejectPad ||
+        glY < surface.cullMin.y - kRejectPad || glY > surface.cullMax.y + kRejectPad) {
+        return std::nullopt;
+    }
     const auto grid = surfaceGridPosition(surface.origin, surface.stepX, surface.stepY,
                                           surface.width, surface.height, glX, glY);
     if (!grid) return std::nullopt;
@@ -1748,7 +1776,7 @@ void WaterRenderer::createReflectionResources() {
     VmaAllocationCreateInfo allocCI{};
     allocCI.usage = VMA_MEMORY_USAGE_GPU_ONLY;
 
-    if (vmaCreateImage(allocator, &colorImgCI, &allocCI,
+    if (trackedVmaCreateImage(allocator, &colorImgCI, &allocCI,
                        &reflectionColorImage, &reflectionColorAlloc, nullptr) != VK_SUCCESS) {
         LOG_ERROR("WaterRenderer: failed to create reflection color image");
         return;
@@ -1778,7 +1806,7 @@ void WaterRenderer::createReflectionResources() {
     depthImgCI.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
     depthImgCI.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 
-    if (vmaCreateImage(allocator, &depthImgCI, &allocCI,
+    if (trackedVmaCreateImage(allocator, &depthImgCI, &allocCI,
                        &reflectionDepthImage, &reflectionDepthAlloc, nullptr) != VK_SUCCESS) {
         LOG_ERROR("WaterRenderer: failed to create reflection depth image");
         return;
@@ -1889,7 +1917,7 @@ void WaterRenderer::createReflectionResources() {
     uboAllocCI.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
 
     VmaAllocationInfo mapInfo{};
-    if (vmaCreateBuffer(allocator, &bufCI, &uboAllocCI,
+    if (trackedVmaCreateBuffer(allocator, &bufCI, &uboAllocCI,
                         &reflectionUBO, &reflectionUBOAlloc, &mapInfo) != VK_SUCCESS) {
         LOG_ERROR("WaterRenderer: failed to create reflection UBO");
         return;
@@ -1935,8 +1963,8 @@ void WaterRenderer::destroyReflectionResources() {
     if (reflectionRenderPass) { vkDestroyRenderPass(device, reflectionRenderPass, nullptr); reflectionRenderPass = VK_NULL_HANDLE; }
     if (reflectionColorView) { vkDestroyImageView(device, reflectionColorView, nullptr); reflectionColorView = VK_NULL_HANDLE; }
     if (reflectionDepthView) { vkDestroyImageView(device, reflectionDepthView, nullptr); reflectionDepthView = VK_NULL_HANDLE; }
-    if (reflectionColorImage) { vmaDestroyImage(allocator, reflectionColorImage, reflectionColorAlloc); reflectionColorImage = VK_NULL_HANDLE; }
-    if (reflectionDepthImage) { vmaDestroyImage(allocator, reflectionDepthImage, reflectionDepthAlloc); reflectionDepthImage = VK_NULL_HANDLE; }
+    if (reflectionColorImage) { trackedVmaDestroyImage(allocator, reflectionColorImage, reflectionColorAlloc); reflectionColorImage = VK_NULL_HANDLE; }
+    if (reflectionDepthImage) { trackedVmaDestroyImage(allocator, reflectionDepthImage, reflectionDepthAlloc); reflectionDepthImage = VK_NULL_HANDLE; }
     reflectionSampler = VK_NULL_HANDLE; // Owned by VkContext sampler cache
     if (reflectionUBO) {
         AllocatedBuffer ab{}; ab.buffer = reflectionUBO; ab.allocation = reflectionUBOAlloc;

@@ -120,7 +120,7 @@ bool FootprintRenderer::createDescriptorResources() {
     pool.maxSets = kTextureCount;
     pool.poolSizeCount = 1;
     pool.pPoolSizes = &size;
-    if (vkCreateDescriptorPool(device, &pool, nullptr, &descriptorPool_) != VK_SUCCESS) return false;
+    if (trackedVkCreateDescriptorPool(device, &pool, nullptr, &descriptorPool_) != VK_SUCCESS) return false;
 
     std::array<VkDescriptorSetLayout, kTextureCount> layouts{};
     layouts.fill(materialSetLayout_);
@@ -128,7 +128,7 @@ bool FootprintRenderer::createDescriptorResources() {
     alloc.descriptorPool = descriptorPool_;
     alloc.descriptorSetCount = kTextureCount;
     alloc.pSetLayouts = layouts.data();
-    return vkAllocateDescriptorSets(device, &alloc, textureSets_.data()) == VK_SUCCESS;
+    return trackedVkAllocateDescriptorSets(device, &alloc, textureSets_.data()) == VK_SUCCESS;
 }
 
 bool FootprintRenderer::createPipeline() {
@@ -336,8 +336,8 @@ void FootprintRenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet,
     Frustum frustum;
     frustum.extractFromMatrix(camera.getViewProjectionMatrix());
 
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_,
+    countedCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_);
+    countedCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_,
                             0, 1, &perFrameSet, 0, nullptr);
     VkDeviceSize offset = 0;
     vkCmdBindVertexBuffers(cmd, 0, 1, &quadVB_, &offset);
@@ -364,12 +364,12 @@ void FootprintRenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet,
         FootprintPushConstants push;
         push.model = model;
         push.tint.a = alpha;
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_,
+        countedCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_,
                                 1, 1, &textureSets_[print.textureIndex], 0, nullptr);
         vkCmdPushConstants(cmd, pipelineLayout_,
                            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                            0, sizeof(push), &push);
-        vkCmdDraw(cmd, 6, 1, 0, 0);
+        countedCmdDraw(cmd, 6, 1, 0, 0);
     }
 }
 

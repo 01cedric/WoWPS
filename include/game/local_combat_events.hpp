@@ -51,7 +51,8 @@ struct LocalCombatEvent {
     uint32_t spell=0, mapId=0, instanceId=0;
     // Damage attempted is after armor but before absorption; healing attempted
     // includes overheal. Effective is the actual health delta, excluding overkill;
-    // ProcMana/ProcPower/ProcCombo instead report their resource delta.
+    // ProcMana/ProcPower/ProcCombo instead report their resource delta. 4.1509 for a heal, absorbed is the part a
+    // SCHOOL_HEAL_ABSORB aura took (SMSG_SPELLHEALLOG's absorb).
     uint32_t attempted=0, effective=0, absorbed=0;
     LocalCombatEventKind kind=LocalCombatEventKind::PlayerMelee;
     bool killed=false;
@@ -72,6 +73,7 @@ struct LocalCombatEvent {
     uint8_t spellTypeMask=0; // Hit classification: damage1, heal2, other4; CAST/FINISH use all7.
     uint64_t parentSequence=0,rootSequence=0,auraCasterGuid=0,auraOwnerGuid=0;
     uint8_t procDepth=0;
+    uint32_t dealt=0; // 4.583 DamageInfo::GetDamage: after absorb, resist and block, with overkill
     // Aura observations never enter damage/healing proc selection. An
     // application includes refresh; false records charge consumption.
     uint32_t auraDurationMs=0;
@@ -112,6 +114,8 @@ public:
         for(size_t i=0;i<count_;++i)out.push_back(rows_[(first+i)%Capacity]);
         return out;
     }
+    // The newest row's sequence (0 when empty): snapshot().back().sequence without the copy.
+    uint64_t latestSequence()const{return count_?rows_[(next_+Capacity-1)%Capacity].sequence:0;}
     uint64_t overwritten()const{return overwritten_;}
     void clear(){next_=count_=0;sequence_=overwritten_=0;}
 private:

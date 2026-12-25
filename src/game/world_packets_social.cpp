@@ -169,11 +169,31 @@ bool MessageChatParser::parse(network::Packet& packet, MessageChatData& data) {
 
         case ChatType::BG_SYSTEM_NEUTRAL:
         case ChatType::BG_SYSTEM_ALLIANCE:
-        case ChatType::BG_SYSTEM_HORDE:
-            // BG/Arena system messages - no sender GUID or name field, just message.
+        case ChatType::BG_SYSTEM_HORDE: {
+            // AzerothCore 4e80596 ChatHandler::BuildChatPacket writes a receiver GUID here,
+            // followed by a sized name when it is set and not a player. Reading nothing took
+            // the GUID as the message length, so every battleground announcement ("The
+            // battle begins in 1 minute", flag captures) was refused.
+            if (!packet.hasRemaining(8)) return false;
+            data.receiverGuid = packet.readUInt64();
+            if (data.receiverGuid != 0 && static_cast<uint16_t>(data.receiverGuid >> 48) != 0x0000) {
+                if (!packet.hasRemaining(4)) return false;
+                const uint32_t recvNameLen = packet.readUInt32();
+                if (recvNameLen > packet.getRemainingSize()) return false;
+                packet.setReadPos(packet.getReadPos() + recvNameLen);
+            }
             // Reclassify as SYSTEM for consistent display.
             data.type = ChatType::SYSTEM;
             break;
+        }
+
+        case ChatType::WHISPER_FOREIGN: {
+            // AzerothCore: sized sender name, then the receiver GUID.
+            packet.readSizedString(data.senderName);
+            if (!packet.hasRemaining(8)) return false;
+            data.receiverGuid = packet.readUInt64();
+            break;
+        }
 
         default:
             // SAY, GUILD, PARTY, YELL, WHISPER, WHISPER_INFORM, RAID, etc.
@@ -388,12 +408,10 @@ network::Packet SetActiveMoverPacket::build(uint64_t guid) {
 }
 
 network::Packet InspectPacket::build(uint64_t targetGuid) {
+    // 4.1878: a full uint64 on every expansion. AzerothCore MiscHandler.cpp HandleInspectOpcode reads
+    // `recv_data >> guid` (8 bytes, not packed); the packed guid sent on WotLK was read as a wrong guid.
     network::Packet packet(wireOpcode(Opcode::CMSG_INSPECT));
-    if (isActiveExpansion("classic") || isActiveExpansion("tbc") || isActiveExpansion("turtle")) {
-        packet.writeUInt64(targetGuid);
-    } else {
-        packet.writePackedGuid(targetGuid);
-    }
+    packet.writeUInt64(targetGuid);
     LOG_DEBUG("Built CMSG_INSPECT: target=0x", std::hex, targetGuid, std::dec);
     return packet;
 }
@@ -636,7 +654,9 @@ network::Packet SetActionButtonPacket::build(uint8_t button, uint8_t type, uint3
         uint8_t packedType = 0x00; // spell
         if (type == 2 /* ITEM */)  packedType = 0x80;
         if (type == 3 /* MACRO */) packedType = 0x40;
-        uint32_t packed = (id == 0) ? 0 : (static_cast<uint32_t>(packedType) << 24) | (id & 0x00FFFFFF);
+        if (type == 4 /* EQUIPMENT_SET */) packedType = 0x20;   // 4.1948 ACTION_BUTTON_EQSET
+        // An equipment set may be set 0 (AzerothCore numbers them from 0), so only an empty slot packs as 0.
+        uint32_t packed = (id == 0 && type != 4) ? 0 : (static_cast<uint32_t>(packedType) << 24) | (id & 0x00FFFFFF);
         packet.writeUInt32(packed);
         LOG_DEBUG("Built CMSG_SET_ACTION_BUTTON (TBC/WotLK): button=", static_cast<int>(button),
                   " packed=0x", std::hex, packed, std::dec);
@@ -1099,6 +1119,7 @@ bool GuildEventParser::parse(network::Packet& packet, GuildEventData& data) {
         LOG_ERROR("SMSG_GUILD_EVENT too small: ", packet.getSize());
         return false;
     }
+    data = GuildEventData{};   // 4.1888 no stale guid from a reused buffer when the type carries none
     data.eventType = packet.readUInt8();
     data.numStrings = packet.readUInt8();
     for (uint8_t i = 0; i < data.numStrings && i < 3; ++i) {
@@ -1160,18 +1181,27 @@ network::Packet ReadyCheckConfirmPacket::build(bool ready) {
     return packet;
 }
 
+// AzerothCore GroupHandler.cpp HandleRaidReadyCheckFinishedOpcode reads nothing.
+network::Packet ReadyCheckFinishedPacket::build() {
+    return network::Packet(wireOpcode(Opcode::MSG_RAID_READY_CHECK_FINISHED));
+}
+
 // ============================================================
 // Duel
 // ============================================================
 
-network::Packet DuelAcceptPacket::build() {
+network::Packet DuelAcceptPacket::build(uint64_t arbiterGuid) {
+    // AzerothCore DuelHandler.cpp HandleDuelAcceptedOpcode: `recvPacket >> guid` (the duel arbiter).
     network::Packet packet(wireOpcode(Opcode::CMSG_DUEL_ACCEPTED));
+    packet.writeUInt64(arbiterGuid);
     LOG_DEBUG("Built CMSG_DUEL_ACCEPTED");
     return packet;
 }
 
-network::Packet DuelCancelPacket::build() {
+network::Packet DuelCancelPacket::build(uint64_t arbiterGuid) {
+    // AzerothCore DuelHandler.cpp HandleDuelCancelledOpcode: `recvPacket >> guid` (the duel arbiter).
     network::Packet packet(wireOpcode(Opcode::CMSG_DUEL_CANCELLED));
+    packet.writeUInt64(arbiterGuid);
     LOG_DEBUG("Built CMSG_DUEL_CANCELLED");
     return packet;
 }

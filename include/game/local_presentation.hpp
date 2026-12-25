@@ -43,6 +43,9 @@ inline bool localMeleeDamageObserved(uint32_t oldHealth, const LocalRealmNpc& np
 
 struct LocalCastPresentationEvents {
     bool stopPrecast = false, interrupted = false, completed = false, started = false, delayed = false;
+    // a channel: started as one (UNIT_SPELLCAST_CHANNEL_START), the ended
+    // one was one (CHANNEL_STOP), or it ran its course (no interruption).
+    bool startedChannel = false, previousChannel = false, channelFinished = false;
     uint32_t previousSpell = 0, completedSpell = 0, startedSpell = 0;
     uint64_t previousTarget = 0, completedTarget = 0, startedTarget = 0;
 };
@@ -51,6 +54,7 @@ struct LocalCastPresentationState {
     uint32_t revision = 0, activeSpell = 0, remainingMs = 0, totalMs = 0;
     uint32_t sequence = 0, pushbackMs = 0;
     uint64_t activeTarget = 0;
+    bool channel = false;
 
     LocalCastPresentationEvents observe(const LocalRealmPlayer& player) {
         const bool active = !player.dead && player.castingSpellId &&
@@ -67,9 +71,13 @@ struct LocalCastPresentationState {
             event.delayed = active && !event.started && player.castPushbackMs != pushbackMs;
             const bool oldEnded = activeSpell && (!active || event.started);
             event.stopPrecast = oldEnded || event.completed;
-            event.interrupted = oldEnded &&
+            event.previousChannel = channel;
+            event.channelFinished = oldEnded && channel && !active && !event.completed &&
+                player.castStatus == LocalCastStatus::Finished;
+            event.interrupted = oldEnded && !event.channelFinished &&
                 !(event.completed && event.completedSpell == activeSpell);
         } else event.started = active;
+        event.startedChannel = active && player.castChanneling;
         event.startedSpell = active ? player.castingSpellId : 0;
         event.startedTarget = active ? player.castTarget : 0;
         seeded = true;
@@ -79,6 +87,7 @@ struct LocalCastPresentationState {
         activeTarget = active ? player.castTarget : 0;
         remainingMs = active ? player.castRemainingMs : 0;
         totalMs = active ? player.castTotalMs : 0;
+        channel = active && player.castChanneling;
         return event;
     }
 };

@@ -1,4 +1,6 @@
 #include "game/local_bots.hpp"
+#include <chrono>
+#include <random>
 #define private public
 #include "game/local_realm.hpp"
 #undef private
@@ -36,7 +38,7 @@ int main(){
  std::cout<<"PASS flight recovery: Save16 in-flight roundtrip, wait for DBC, resume without second fare, exact landing, changed-route return, death and malformed travel rejection\n";
  char temp[]="/tmp/wowps-travel-0185-XXXXXX";auto* dir=mkdtemp(temp);assert(dir);LocalRealm host,guest;auto& h=*host.impl_;auto& g=*guest.impl_;h.state=LocalRealmState::Hosting;g.state=LocalRealmState::Connected;h.realmId=g.realmId=123;h.directory=dir;h.self=player(1);g.self=player(2);h.gameplay.useContent(c);g.gameplay.useContent(c);h.gameplay.useTravelNetwork(network());g.gameplay.useTravelNetwork(network());h.gameplay.setRemoteNpcs({teacher()});h.saved={{{1,11},h.self},{{2,22},g.self}};h.refreshPlayers();g.players=h.players;
  assert(h.openSocket(0) && g.openSocket(0));g.host=loopback(h.port);g.session=987;LocalRealm::Impl::Peer peer;peer.guid=2;peer.identity={2,22};peer.address=loopback(g.port);peer.session=g.session;peer.loading=false;h.peers.push_back(peer);auto& member=h.saved[1].player;
- auto receive=[&]{for(;;){std::array<uint8_t,MaxPacket+1> bytes{};auto n=::recvfrom(g.socket,reinterpret_cast<char*>(bytes.data()),bytes.size(),net::datagramFlags(),nullptr,nullptr);if(n<0){assert(net::isWouldBlock(net::lastError()));break;}Reader r(bytes.data(),n);assert(r.u32()==WireMagic && r.u8()==Version);auto type=Message(r.u8());assert(r.u16()==n);auto seq=r.u32();auto token=r.u64();g.handleClient(type,r,g.host,token,seq);}};
+ auto receive=[&]{for(;;){std::array<uint8_t,MaxPacket+1> bytes{};auto n=::recvfrom(g.socket,reinterpret_cast<char*>(bytes.data()),bytes.size(),net::datagramFlags(),nullptr,nullptr);if(n<0){assert(net::isWouldBlock(net::lastError()));break;}Reader r(bytes.data(),n);assert(r.u32()==WireMagic && r.u8()==WireByte);auto type=Message(r.u8());assert(r.u16()==n);auto seq=r.u32();auto token=r.u64();g.handleClient(type,r,g.host,token,seq);}};
  auto settle=[&]{guest.update(.21f);h.receive();h.history(h.peers[0]);receive();assert(g.pendingCommands.empty());};const auto good=h.directory;
  h.directory+="/missing";assert(guest.trainRiding(75,10));settle();assert(!member.ridingSkill && member.money==600000);h.directory=good;assert(guest.trainRiding(75,10));settle();assert(member.ridingSkill==75 && g.self.ridingSkill==75 && member.money==560000);
  h.directory+="/missing";assert(guest.discoverTaxi(10));settle();assert(member.knownTaxiNodes.empty());h.directory=good;assert(guest.discoverTaxi(10));settle();assert(member.knownTaxiNodes==g.self.knownTaxiNodes && member.knownTaxiNodes.size()==1);

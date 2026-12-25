@@ -12,6 +12,6 @@ if [ "${SANITIZE:-0}" = 1 ]; then SAN_FLAGS=(-fsanitize=address,undefined -fno-o
     "$ROOT/src/game/local_bots.cpp" "$ROOT/src/game/local_world_catalog.cpp" \
     "$ROOT/src/pipeline/dbc_loader.cpp" "$ROOT/src/core/logger.cpp" \
     -Wl,--gc-sections -pthread -o "$TEST_DIR/local_services_aura_cancel_test"
-# LeakSanitizer cannot enumerate threads in this sandbox. ASan/UBSan remain enabled.
+# Override ASAN_OPTIONS to enable leak detection on supported hosts.
 ASAN_OPTIONS="${ASAN_OPTIONS:-detect_leaks=0}" "$TEST_DIR/local_services_aura_cancel_test"
 

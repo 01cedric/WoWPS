@@ -1,0 +1,18 @@
+{
+ "gameplayVerified": 0,
+ "onKill": 2070,
+ "onKillRefused": 0,
+ "racialReputationGain": [
+  [
+   20599,
+   1,
+   0,
+   10
+  ]
+ ],
+ "rewardRates": 16,
+ "rewardRatesRefused": 0,
+ "sourceCommit": "4e80596cdaa21fa31830522f6f2d7ed8750bfffd",
+ "spilloverTemplates": 26,
+ "spilloverTemplatesRefused": 0
+}

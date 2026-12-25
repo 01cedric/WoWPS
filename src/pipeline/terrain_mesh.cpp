@@ -109,6 +109,8 @@ ChunkMesh TerrainMeshGenerator::generateChunkMesh(const MapChunk& chunk, int chu
         }
     }
 
+    mesh.shadowData = chunk.shadowMap;  // MCSH, empty when the chunk has none
+
     // Copy texture layers
     for (size_t layerIdx = 0; layerIdx < chunk.layers.size(); layerIdx++) {
         const auto& layer = chunk.layers[layerIdx];
@@ -260,6 +262,13 @@ std::vector<TerrainVertex> TerrainMeshGenerator::generateVertices(const MapChunk
         constexpr float alphaStep = (alphaTexels - 1.0f) / 8.0f; // 63 texels across 8 quads
         vertex.layerUV[0] = (offsetX * alphaStep + 0.5f) / alphaTexels;
         vertex.layerUV[1] = (offsetY * alphaStep + 0.5f) / alphaTexels;
+
+        // MCCV: the file's B, G, R bytes in MCVT order.
+        if (chunk.hasVertexColors) {
+            vertex.color[0] = chunk.vertexColors[index * 4 + 2];
+            vertex.color[1] = chunk.vertexColors[index * 4 + 1];
+            vertex.color[2] = chunk.vertexColors[index * 4 + 0];
+        }
 
         vertices.push_back(vertex);
     }

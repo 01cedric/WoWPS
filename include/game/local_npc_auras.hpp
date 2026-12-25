@@ -1,4 +1,5 @@
 #pragma once
+#include <bitset>
 #include "game/local_gameplay.hpp"
 #include "game/local_diminishing.hpp"
 namespace wowee::game {
@@ -14,7 +15,9 @@ inline bool validLocalNpcStormstrikeAuras(const LocalRealmNpc& n,const LocalWorl
 }
 // Piecewise integration preserves partial-tick expiry: a weaker aura takes
 // over only after the stronger one ends. Reductions never add or multiply.
+inline bool localNpcRootedByBuff(const LocalRealmNpc& n);
 inline float localNpcPursuitDistance(const LocalRealmNpc& n,uint32_t elapsedMs) {
+    if(localNpcRootedByBuff(n))return 0.f; // 2.78
     uint32_t at=0;uint64_t weighted=0;
     while(at<elapsedMs) {
         uint32_t next=elapsedMs;uint8_t strongest=0;
@@ -30,7 +33,7 @@ inline bool validLocalNpcSnares(const LocalRealmNpc& n,const LocalWorldContent& 
     for(size_t i=0;i<n.snares.size();++i) {
         const auto& a=n.snares[i];const auto* d=c.spell(a.spellId);
         if(!d||!d->unsupportedReason.empty()||!d->snarePercent||d->snarePercent>99||
-           a.percent!=d->snarePercent||!a.casterGuid||!a.remainingMs||
+           (d->snareDecayPct?a.percent>d->snarePercent:a.percent!=d->snarePercent)||!a.casterGuid||!a.remainingMs|| // 4.32 a lifting slow
            a.remainingMs>d->durationMs||d->durationMs>600000)return false;
         for(size_t j=0;j<i;++j)if(n.snares[j].casterGuid==a.casterGuid&&
             n.snares[j].spellId==a.spellId)return false;
@@ -44,6 +47,46 @@ inline bool validLocalNpcSnares(const LocalRealmNpc& n,const LocalWorldContent& 
 inline bool localNpcStunned(const LocalRealmNpc& n) {
     for(const auto& a:n.controls)
         if(a.remainingMs&&a.kind==uint8_t(LocalNpcControlKind::Stun))return true;
+    // 2.78: a creature-cast MOD_STUN buff on the creature (its own, 2.39, or an
+    // entry-selected target's) stuns it as well.
+    for(const auto& b:n.npcBuffs)if(b.selfControl==1&&(b.remainingMs||b.indefinite))return true;
+    return false;
+}
+/// 3.11 Unit::InterruptSpell: a spell that is executing is not interruptable
+/// ("do not let self-stun aura interrupt itself"), so the stun a channelled
+/// spell puts on its own caster leaves that channel running (Noxxion's
+/// channelled 21708). True when a stun other than the channel's own holds.
+inline bool localNpcStunnedByOther(const LocalRealmNpc& n) {
+    for(const auto& a:n.controls)
+        if(a.remainingMs&&a.kind==uint8_t(LocalNpcControlKind::Stun))return true;
+    for(const auto& b:n.npcBuffs)
+        if(b.selfControl==1&&(b.remainingMs||b.indefinite)&&!(n.npcChanneling&&b.spellId==n.npcCastingSpellId&&b.casterGuid==n.guid))return true;
+    return false;
+}
+/// 2.79 spell_gen_feign_death_all_flags (1: UNIT_DYNFLAG_DEAD, FEIGN_DEATH,
+/// PREVENT_EMOTES, REACT_PASSIVE) and spell_gen_feign_death_no_dyn_flag (2: the
+/// same without the dead look) on their SPELL_AURA_DUMMY, by the spells the
+/// pin binds (the generator asserts the lists).
+inline uint8_t localFeignDeathKind(uint32_t spellId) {
+    switch(spellId) {
+        case 28728:case 29266:case 31261:case 35356:case 55795:case 57685:case 70592:case 70628:case 74490:return 1;
+        case 35357:case 51329:case 58951/* 4.1432 spell_gen_feign_death_no_prevent_emotes */:return 2;
+        default:return 0;
+    }
+}
+/// A creature under a feign death aura: passive (SetReactState(REACT_PASSIVE)).
+inline bool localNpcFeigning(const LocalRealmNpc& n) {
+    for(const auto& b:n.npcBuffs)if(localFeignDeathKind(b.spellId)&&(b.remainingMs||b.indefinite))return true;
+    return false;
+}
+/// ... and one that looks dead (UNIT_DYNFLAG_DEAD).
+inline bool localNpcFeignDead(const LocalRealmNpc& n) {
+    for(const auto& b:n.npcBuffs)if(localFeignDeathKind(b.spellId)==1&&(b.remainingMs||b.indefinite))return true;
+    return false;
+}
+/// 2.78: a creature-cast MOD_ROOT buff on the creature.
+inline bool localNpcRootedByBuff(const LocalRealmNpc& n) {
+    for(const auto& b:n.npcBuffs)if(b.selfControl==2&&(b.remainingMs||b.indefinite))return true;
     return false;
 }
 // Silence alone. Unit::SetStunned sets UNIT_FLAG_STUNNED and nothing else, and
@@ -51,9 +94,40 @@ inline bool localNpcStunned(const LocalRealmNpc& n) {
 // AuraEffect::HandleAuraModSilence - so a stunned creature must not be
 // replicated as silenced. The cast gate reads `stunned || (silenced && ...)`
 // and therefore loses nothing by this narrowing.
+// a character's root holds the creature where it stands.
+inline bool localNpcRootedByControl(const LocalRealmNpc& n) {
+    for(const auto& a:n.controls)
+        if(a.remainingMs&&a.kind==uint8_t(LocalNpcControlKind::Root))return true;
+    return false;
+}
+// the fear a character holds the creature in (the first that lasts).
+inline const LocalNpcControl* localNpcFearControl(const LocalRealmNpc& n) {
+    for(const auto& a:n.controls)
+        if(a.remainingMs&&a.kind==uint8_t(LocalNpcControlKind::Fear))return &a;
+    return nullptr;
+}
+// the control kind a character's control profile holds the creature in.
+inline uint8_t localNpcControlKindFor(uint8_t profile) {
+    return uint8_t(profile==2?LocalNpcControlKind::Silence:profile==4?LocalNpcControlKind::Root:
+                   profile==5?LocalNpcControlKind::Fear:profile==6?LocalNpcControlKind::Confuse:
+                   profile==7?LocalNpcControlKind::PacifySilence:LocalNpcControlKind::Stun);
+}
+// the confusion a character holds the creature in (the first that lasts).
+inline LocalNpcControl* localNpcConfuseControl(LocalRealmNpc& n) {
+    for(auto& a:n.controls)
+        if(a.remainingMs&&a.kind==uint8_t(LocalNpcControlKind::Confuse))return &a;
+    return nullptr;
+}
 inline bool localNpcSilenced(const LocalRealmNpc& n) {
     for(const auto& a:n.controls)
-        if(a.remainingMs&&a.kind==uint8_t(LocalNpcControlKind::Silence))return true;
+        if(a.remainingMs&&(a.kind==uint8_t(LocalNpcControlKind::Silence)||a.kind==uint8_t(LocalNpcControlKind::PacifySilence)))return true;
+    return false;
+}
+// SPELL_AURA_MOD_PACIFY_SILENCE from a character (Hex): UNIT_FLAG_PACIFIED -
+// Unit::AttackerStateUpdate returns - beside the silence; the creature still moves.
+inline bool localNpcPacified(const LocalRealmNpc& n) {
+    for(const auto& a:n.controls)
+        if(a.remainingMs&&a.kind==uint8_t(LocalNpcControlKind::PacifySilence))return true;
     return false;
 }
 inline bool validLocalNpcControls(const LocalRealmNpc& n,const LocalWorldContent& c) {
@@ -61,7 +135,7 @@ inline bool validLocalNpcControls(const LocalRealmNpc& n,const LocalWorldContent
     for(size_t i=0;i<n.controls.size();++i) {
         const auto& a=n.controls[i];const auto* d=c.spell(a.spellId);
         if(!d||!d->unsupportedReason.empty()||!d->controlProfile||
-           a.kind!=uint8_t(d->controlProfile==2?LocalNpcControlKind::Silence:LocalNpcControlKind::Stun)||
+           a.kind!=localNpcControlKindFor(d->controlProfile)||
            !a.casterGuid||!a.remainingMs||a.remainingMs>d->durationMs||d->durationMs>600000)return false;
         // One application per caster per spell, exactly as a snare. A second
         // rank replaces rather than stacks; the cast path resolves that.
@@ -69,6 +143,35 @@ inline bool validLocalNpcControls(const LocalRealmNpc& n,const LocalWorldContent
             n.controls[j].spellId==a.spellId)return false;
     }
     return true;
+}
+
+// SpellInfo::LoadAuraState (SpellInfo.cpp:1971-2046 at 4e80596) for the
+// two states a creature cast reads here (CasterAuraStateNot): FAERIE_FIRE (12)
+// and FROZEN (4), in the reference's order - every rule that answers first
+// with another state is kept ahead of them. The seal rule (GetSpellSpecific)
+// is not carried: no seal is a frost stun or root, nor a Faerie Fire.
+inline uint8_t localSpellAuraState(const LocalSpellDefinition& d) {
+    const auto family=d.spellFamily;const auto& flags=d.spellFamilyFlags;
+    if(family==5&&((flags[0]&4u)||(flags[2]&2u)))return 14;          // CONFLAGRATE (Immolate, Shadowflame)
+    if(family==10&&((flags[1]&0x26000C00u)||(flags[0]&0x0A000000u)))return 5; // P14 F5 JUDGEMENT: SpellInfo::LoadAuraState's SPELL_SPECIFIC_SEAL (paladin seal family flags)
+    if(d.id==41459||d.id==41469)return 5;                             // P14 F5 Gathios' seals (SPELL_SPECIFIC_SEAL by id)
+    if(family==7&&(flags[0]&0x400u))return 12;                       // FAERIE_FIRE (druid)
+    if(d.cooldownCategory==1133)return 12;                           // Sting (category 1133)
+    if(family==4&&(flags[1]&0x00040000u))return 10;                  // WARRIOR_VICTORY_RUSH
+    if(family==7&&(flags[0]&0x50u))return 15;                        // SWIFTMEND
+    if(family==8&&(flags[0]&0x10000u))return 16;                     // DEADLY_POISON
+    if(d.dispelType==9)return 17;                                    // ENRAGE (DISPEL_ENRAGE)
+    const auto mechanics=[&]{uint64_t m=d.mechanic?1ULL<<d.mechanic:0;for(auto e:d.effectMechanic)if(e)m|=1ULL<<e;return m;}();
+    if(mechanics&(1ULL<<15))return 18;                               // BLEEDING
+    if(d.mechanic==18)return 8;                                      // BANISHED
+    if(d.schoolMask&16u)for(unsigned k=0;k<3;++k) {
+        const auto e=d.sourceEffect[k];
+        const bool aura=e==6||e==27||e==35||e==65||e==119||e==128||e==129||e==143;
+        if(aura&&(d.effectAura[k]==12||d.effectAura[k]==26))return 4; // FROZEN
+    }
+    switch(d.id){case 71465:case 50241:return 22;
+        case 9991:case 35331:case 9806:case 35325:case 35328:case 35329:case 16498:case 6950:case 20656:case 25602:case 32129:case 49163:return 12;
+        default:return 0;}
 }
 
 // ---------------------------------------------------------------------------
@@ -97,13 +200,17 @@ inline bool validLocalNpcControls(const LocalRealmNpc& n,const LocalWorldContent
 // plus what SmartAI's ADD_IMMUNITY (ApplySpellImmune) and its own aura
 // immunities (SCHOOL_IMMUNITY, DAMAGE_IMMUNITY, MECHANIC_IMMUNITY) granted:
 // Unit::m_spellImmune[IMMUNITY_SCHOOL / _DAMAGE / _MECHANIC / _ID].
+// 3.54: and the template's IMMUNITY_EFFECT / IMMUNITY_STATE lists (the set's
+// Effects and Auras, LocalNpcDefinition::immuneEffects / immuneAuras).
 struct LocalNpcImmunitySet {
     uint32_t schoolMask=0,damageSchoolMask=0;
     uint64_t mechanicsMask=0;
     const std::vector<uint32_t>* spellIds=nullptr;
+    const std::bitset<165>* effects=nullptr;
+    const std::bitset<317>* auras=nullptr;
 };
 inline LocalNpcImmunitySet localNpcImmunitySet(const LocalNpcDefinition& def,const LocalRealmNpc& n) {
-    LocalNpcImmunitySet set{def.immuneSchoolMask,0,def.immuneMechanicsMask,&n.npcSpellImmunity};
+    LocalNpcImmunitySet set{def.immuneSchoolMask,0,def.immuneMechanicsMask,&n.npcSpellImmunity,&def.immuneEffects,&def.immuneAuras};
     set.schoolMask|=n.npcSchoolImmunity;set.damageSchoolMask|=n.npcDamageImmunity;set.mechanicsMask|=uint64_t(n.npcMechanicImmunity);
     for(const auto& b:n.npcBuffs)if(b.remainingMs||b.indefinite){set.schoolMask|=b.schoolImmunity;set.damageSchoolMask|=b.damageImmunity;set.mechanicsMask|=uint64_t(b.mechanicImmunity);}
     return set;
@@ -119,6 +226,22 @@ inline uint8_t localNpcStrippedEffects(uint64_t immuneMechanicsMask,const LocalS
 }
 inline uint8_t localNpcStrippedEffects(const LocalNpcDefinition& def,const LocalSpellDefinition& d) {
     return localNpcStrippedEffects(def.immuneMechanicsMask,d);
+}
+// Unit::IsImmunedToSpellEffect (Unit.cpp:10114-10160) after the creature's
+// mechanic arm: SPELL_ATTR0_NO_IMMUNITIES answers not immune; then the effect
+// against IMMUNITY_EFFECT, the effect mechanic, and - unless
+// SPELL_ATTR3_ALWAYS_HIT - the applied aura against IMMUNITY_STATE (the taunt
+// immunity of the bosses: ATTACK_ME 114, MOD_TAUNT 11).
+inline uint8_t localNpcStrippedEffects(const LocalNpcImmunitySet& set,const LocalSpellDefinition& d) {
+    uint8_t stripped=localNpcStrippedEffects(set.mechanicsMask,d);
+    if(d.sourceNoImmunities)return stripped;
+    for(unsigned k=0;k<3;++k) {
+        if(!(d.effectMask&(1u<<k)))continue;
+        const auto effect=d.sourceEffect[k];const auto aura=d.effectAura[k];
+        if(set.effects&&effect&&effect<set.effects->size()&&set.effects->test(effect))stripped|=uint8_t(1u<<k);
+        if(set.auras&&!d.sourceAlwaysHit&&aura&&aura<set.auras->size()&&set.auras->test(aura))stripped|=uint8_t(1u<<k);
+    }
+    return stripped;
 }
 // Unit::IgnoresSchoolImmunityFromFriendlyCaster (Unit.cpp:9571-9581): template
 // immunity, recognisable by its placeholder id, never applies against a
@@ -155,7 +278,7 @@ inline bool localNpcSchoolImmune(const LocalNpcDefinition& def,uint32_t schoolMa
 // cast (there is no SPELL_FAILED_IMMUNE site), so the cost is always paid.
 inline bool localNpcImmuneToSpell(const LocalNpcImmunitySet& set,const LocalSpellDefinition& d,bool casterFriendly) {
     if(d.mechanic&&d.mechanic<64&&((set.mechanicsMask>>d.mechanic)&1u))return true;
-    if(d.effectMask&&localNpcStrippedEffects(set.mechanicsMask,d)==d.effectMask)return true;
+    if(d.effectMask&&localNpcStrippedEffects(set,d)==d.effectMask)return true;
     // Unit::IsImmunedToSpell's IMMUNITY_ID arm (script-granted, 2.37) comes
     // before the NO_IMMUNITIES read (Unit.cpp:9739-9749).
     if(set.spellIds&&std::find(set.spellIds->begin(),set.spellIds->end(),d.id)!=set.spellIds->end())return true;
@@ -163,8 +286,21 @@ inline bool localNpcImmuneToSpell(const LocalNpcImmunitySet& set,const LocalSpel
     if(!d.sourceNoSchoolImmunities&&localNpcSchoolImmune(set.schoolMask,d.schoolMask,casterFriendly))return true;
     return false;
 }
+// Unit::IsImmunedToSpell (Unit.cpp:10036-10095 at 4e80596) for a
+// character, whose only immunity here is the IMMUNITY_MECHANIC a creature's
+// SPELL_AURA_MECHANIC_IMMUNITY grants: IMMUNITY_ID / ALLOW_ID and
+// IMMUNITY_DISPEL have no player producer; SPELL_ATTR0_NO_IMMUNITIES answers
+// not immune (:10054; Spirit of Redemption is not modelled); then the spell
+// Mechanic (:10065-10070) and immunity to every IsEffect() slot through its
+// EffectMechanic (IsImmunedToSpellEffect :10116-10121; the EFFECT and STATE
+// lists and school immunity have no player producer).
+inline bool localPlayerImmuneToSpell(uint64_t mechanicsMask,const LocalSpellDefinition& d) {
+    if(!mechanicsMask||d.sourceNoImmunities)return false;
+    if(d.mechanic&&d.mechanic<64&&((mechanicsMask>>d.mechanic)&1u))return true;
+    return d.effectMask&&localNpcStrippedEffects(mechanicsMask,d)==d.effectMask;
+}
 inline bool localNpcImmuneToSpell(const LocalNpcDefinition& def,const LocalSpellDefinition& d,bool casterFriendly) {
-    return localNpcImmuneToSpell(LocalNpcImmunitySet{def.immuneSchoolMask,0,def.immuneMechanicsMask,nullptr},d,casterFriendly);
+    return localNpcImmuneToSpell(LocalNpcImmunitySet{def.immuneSchoolMask,0,def.immuneMechanicsMask,nullptr,&def.immuneEffects,&def.immuneAuras},d,casterFriendly);
 }
 inline bool localNpcImmuneToSpell(const LocalNpcDefinition& def,const LocalRealmNpc& n,const LocalSpellDefinition& d,bool casterFriendly) {
     return localNpcImmuneToSpell(localNpcImmunitySet(def,n),d,casterFriendly);
@@ -181,7 +317,7 @@ inline bool localNpcImmuneToDamage(const LocalNpcImmunitySet& set,const LocalSpe
     return localNpcSchoolImmune(set.schoolMask,d.schoolMask,casterFriendly)||localNpcSchoolImmune(set.damageSchoolMask,d.schoolMask,casterFriendly);
 }
 inline bool localNpcImmuneToDamage(const LocalNpcDefinition& def,const LocalSpellDefinition& d,bool casterFriendly) {
-    return localNpcImmuneToDamage(LocalNpcImmunitySet{def.immuneSchoolMask,0,def.immuneMechanicsMask,nullptr},d,casterFriendly);
+    return localNpcImmuneToDamage(LocalNpcImmunitySet{def.immuneSchoolMask,0,def.immuneMechanicsMask,nullptr,&def.immuneEffects,&def.immuneAuras},d,casterFriendly);
 }
 inline bool localNpcImmuneToDamage(const LocalNpcDefinition& def,const LocalRealmNpc& n,const LocalSpellDefinition& d,bool casterFriendly) {
     return localNpcImmuneToDamage(localNpcImmunitySet(def,n),d,casterFriendly);
@@ -240,7 +376,7 @@ inline bool validLocalNpcDamageAuras(const LocalRealmNpc& n,const LocalWorldCont
     if(n.damageAuras.size()>kLocalMaxNpcDamageAuras||(n.dead&&!n.damageAuras.empty()))return false;
     for(size_t i=0;i<n.damageAuras.size();++i) {
         const auto& a=n.damageAuras[i];const auto* d=c.spell(a.spellId);
-        if(!d||!d->unsupportedReason.empty()||!d->periodicDamage||!a.casterGuid||!a.remainingMs||
+        if(!d||!d->unsupportedReason.empty()||!localHasPeriodicDamage(*d)||!a.casterGuid||!a.remainingMs||
            a.durationMs!=d->durationMs||a.remainingMs>a.durationMs||a.durationMs>600000||!a.stacks||a.stacks>d->maxAuraStacks)return false;
         for(size_t j=0;j<i;++j)if(n.damageAuras[j].casterGuid==a.casterGuid&&n.damageAuras[j].spellId==a.spellId)return false;
     }

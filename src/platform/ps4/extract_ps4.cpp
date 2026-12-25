@@ -6,8 +6,8 @@
 // ps4/tests/extract_smoke; this file adds the console paths, the thread
 // budget and the sceMsgDialog progress bar.
 //
-// Paths (see system_ps4.cpp and docs/ps4.md):
-//   /data/wow_ps/Data                       the user's archives (input)
+// Paths (see system_ps4.cpp):
+//   /data/wow_ps/gamefiles/wotlk/Data       the user's archives (input; legacy /data/wow_ps/Data stays in place)
 //   /data/wow_ps/expansions/<expansion>/    manifest.json + extracted files (output)
 //   /app0/Data                              the package's expansion metadata,
 //                                           mirrored into /data/wow_ps
@@ -26,6 +26,8 @@
 #include <orbis/MsgDialog.h>
 
 #include <unistd.h>
+#include <sys/stat.h>
+#include <cerrno>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -60,8 +62,18 @@ std::string hex(int32_t rc) {
     return buf;
 }
 
+// Read legacy archives in place only if the dedicated location is empty.
+bool& legacyFallback() {
+    static bool v = false;
+    return v;
+}
+
+std::string mpqInputDir() {
+    return legacyFallback() ? dataRoot() + "/Data" : dataRoot() + "/gamefiles/wotlk/Data";
+}
+
 tools::FirstLaunchPlan makePlan() {
-    return tools::planFirstLaunch(dataRoot(), dataRoot() + "/Data");
+    return tools::planFirstLaunch(dataRoot(), mpqInputDir());
 }
 
 int threadBudget() {
@@ -232,6 +244,14 @@ bool runExtraction(std::function<void(const std::string& stage, float progress)>
         LOG_ERROR("On-console extraction failed after ", secs, " s; continuing with what exists under ", dataRoot());
     }
     return ok;
+}
+
+void migrateLegacyGameFiles() {
+    // Prefer dedicated archives. Never rename a user's legacy directory:
+    // it may contain a different expansion or shared data.
+    const auto target = tools::planFirstLaunch(dataRoot(), dataRoot() + "/gamefiles/wotlk/Data");
+    legacyFallback() = !target.hasArchives;
+    if (legacyFallback()) LOG_INFO("Checking the legacy Data directory in place");
 }
 
 void prepareAssetMetadata() {

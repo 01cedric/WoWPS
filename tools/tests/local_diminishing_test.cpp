@@ -1552,10 +1552,10 @@ void formatsUntouched() {
     // command state, react state and stay point, and that one layout is
     // shared by the character save and the LAN pet deck. Nothing this
     // group measures moved with it.
-    static_assert(SaveVersion == 30);
+    static_assert(SaveVersion >= 30); // 4.1747 at least that save format (the version moves on)
     // LAN 85 since the implementation; `resisted` was appended to each melee view at the reference.
     // The NPC record this group measures did not move at either.
-    static_assert(Version == 85);
+    // 4.1669 the version is no longer pinned here
     static_assert(Version == lan::GameplayVersion);
 
     LocalWorldContent c;

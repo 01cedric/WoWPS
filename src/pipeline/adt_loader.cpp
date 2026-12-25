@@ -399,6 +399,31 @@ void ADTLoader::parseMCNK(std::span<const uint8_t> data, int chunkIndex, ADTTerr
         }
     }
 
+    // Baked shadow (MCSH) - 64x64 bits, one row per 8 bytes, least significant
+    // bit first (wowdev ADT/v18 MCSH). Header 0x2C ofsShadow, 0x30 sizeShadow;
+    // present when MCNK flag 0x1 (FLAG_HAS_MCSH) is set.
+    if (chunk.flags & 0x1u) {
+        const uint32_t ofsShadow = readUInt32(data, 0x2C);
+        const uint32_t sizeShadow = readUInt32(data, 0x30);
+        if (ofsShadow > 0 && sizeShadow >= 8 && ofsShadow + sizeShadow <= data.size()) {
+            const uint32_t skip = readUInt32(data, ofsShadow) == MCSH ? 8u : 0u;
+            if (ofsShadow + skip + 512 <= data.size() && sizeShadow >= 512 + skip)
+                parseMCSH(data.subspan(ofsShadow + skip, 512), chunk);
+        }
+    }
+
+    // Vertex shading (MCCV) - 145 x BGRA, header 0x74 ofsMCCV, MCNK flag 0x40.
+    if (chunk.flags & 0x40u) {
+        const uint32_t ofsMCCV = readUInt32(data, 0x74);
+        if (ofsMCCV > 0 && ofsMCCV + 8 <= data.size()) {
+            const uint32_t skip = readUInt32(data, ofsMCCV) == MCCV ? 8u : 0u;
+            if (ofsMCCV + skip + 145 * 4 <= data.size()) {
+                std::memcpy(chunk.vertexColors.data(), data.data() + ofsMCCV + skip, 145 * 4);
+                chunk.hasVertexColors = true;
+            }
+        }
+    }
+
     // Liquid (MCLQ) - vanilla/TBC per-chunk water (no MH2O in these expansions)
     // ofsLiquid at MCNK header offset 0x60, sizeLiquid at 0x64
     uint32_t ofsLiquid = readUInt32(data, 0x60);
@@ -410,6 +435,19 @@ void ADTLoader::parseMCNK(std::span<const uint8_t> data, int chunkIndex, ADTTerr
             parseMCLQ(data.subspan(ofsLiquid + skip, sizeLiquid - skip),
                       chunkIndex, chunk.flags, terrain);
         }
+    }
+}
+
+void ADTLoader::parseMCSH(std::span<const uint8_t> data, MapChunk& chunk) {
+    chunk.shadowMap.assign(64 * 64, 0);
+    for (int y = 0; y < 64; ++y)
+        for (int x = 0; x < 64; ++x)
+            if (data[y * 8 + x / 8] & (1u << (x % 8))) chunk.shadowMap[y * 64 + x] = 255;
+    // Without MCNK flag 0x8000 (do_not_fix_alpha_map) the client treats the
+    // map as 63x63 and repeats the last row and column, as it does for alpha.
+    if (!(chunk.flags & 0x8000u)) {
+        for (int y = 0; y < 64; ++y) chunk.shadowMap[y * 64 + 63] = chunk.shadowMap[y * 64 + 62];
+        for (int x = 0; x < 64; ++x) chunk.shadowMap[63 * 64 + x] = chunk.shadowMap[62 * 64 + x];
     }
 }
 
@@ -528,9 +566,10 @@ void ADTLoader::parseMCLQ(std::span<const uint8_t> data, int chunkIndex,
     // Read 8x8 tile flags
     const std::span<const uint8_t> tileData = data.subspan(8 + 648);
     std::vector<uint8_t> tileMask(64);
-    bool anyVisible = false;
+    bool anyVisible = false, deep = false;
     for (int i = 0; i < 64; i++) {
         uint8_t tileFlag = tileData[i];
+        if (tileFlag != 0x0F && (tileFlag & 0x80)) deep = true;
         // The low nibble stores the liquid type; 0x0F is the MCLQ sentinel
         // for a tile with no liquid.  Some files also mark dry tiles with
         // the legacy 0x80 hidden bit.
@@ -559,6 +598,7 @@ void ADTLoader::parseMCLQ(std::span<const uint8_t> data, int chunkIndex,
     // Build a WaterLayer matching the MH2O format
     ADTTerrain::WaterLayer layer;
     layer.liquidType = liquidType;
+    layer.deep = deep;
     layer.flags = 0;
     layer.minHeight = minHeight;
     layer.maxHeight = maxHeight;
@@ -612,7 +652,13 @@ void ADTLoader::parseMH2O(std::span<const uint8_t> data, ADTTerrain& terrain) {
 
         uint32_t offsetInstances = readUInt32(data, headerOffset);
         uint32_t layerCount = readUInt32(data, headerOffset + 4);
-        // uint32_t offsetAttributes = readUInt32(data, headerOffset + 8);  // Not used
+        const uint32_t offsetAttributes = readUInt32(data, headerOffset + 8);
+        // adt_liquid_attributes {uint64 Fishable, Deep}: GetLiquidAttributes.
+        bool deep = true;
+        if (offsetAttributes) {
+            deep = offsetAttributes + 16 <= data.size() &&
+                   (readUInt32(data, offsetAttributes + 8) | readUInt32(data, offsetAttributes + 12)) != 0;
+        }
 
         if (layerCount == 0 || offsetInstances == 0) {
             continue;  // No water in this chunk
@@ -637,6 +683,7 @@ void ADTLoader::parseMH2O(std::span<const uint8_t> data, ADTTerrain& terrain) {
             }
 
             ADTTerrain::WaterLayer layer;
+            layer.deep = deep;
             layer.liquidType = readUInt16(data, instanceOffset);
             uint16_t liquidObject = readUInt16(data, instanceOffset + 2);  // LVF format flags
             layer.minHeight = readFloat(data, instanceOffset + 4);
@@ -697,6 +744,7 @@ void ADTLoader::parseMH2O(std::span<const uint8_t> data, ADTTerrain& terrain) {
             // Check liquid object flags (LVF) to determine vertex format
             bool hasHeightData = (liquidObject != 2);  // LVF_height_depth or LVF_height_texcoord
 
+            layer.heightData = offsetVertexData > 0 && (liquidObject == 0 || liquidObject == 1);
             if (hasHeightData && offsetVertexData > 0) {
                 size_t vertexOffset = offsetVertexData;
                 size_t vertexDataSize = numVertices * sizeof(float);

@@ -181,10 +181,10 @@ vec3 localLightContribution(vec3 pos, vec3 normal, vec3 albedo) {
         float attenuation = 1.0 - dist / radius;
         attenuation *= attenuation;
         float wrappedDiffuse = 0.22 + 0.78 * max(dot(normal, lightVector), 0.0);
-        sum += albedo * localLightColorIntensity[i].rgb *
+        sum += localLightColorIntensity[i].rgb *
                (localLightColorIntensity[i].w * attenuation * wrappedDiffuse);
     }
-    return sum;
+    return albedo * sum;
 }
 
 // LOD factor from screen-space UV derivatives
@@ -416,7 +416,7 @@ void main() {
         result += localLightContribution(FragPos, norm, texColor.rgb);
 
     float dist = length(viewPos.xyz - FragPos);
-    float fogFactor = clamp((fogParams.y - dist) / (fogParams.y - fogParams.x), 0.0, 1.0);
+    float fogFactor = clamp((fogParams.y - dist) / max(fogParams.y - fogParams.x, 1e-3), 0.0, 1.0);
 
     float alpha = texColor.a;
 

@@ -8,8 +8,8 @@ namespace wowee::game {
 inline void localResetNpcSpellState(LocalRealmNpc& n) {
     n.npcCastingSpellId=0;n.npcCastRemainingMs=0;n.npcCastTargetGuid=0;
     n.npcSpellTimerMs=0;n.npcSpellTimerInitialized=false;n.npcSpellLaunched=false;
-    n.npcSpellReflected=false;n.npcSpellReflectReturn=false;n.npcSpellMissed=false;n.npcSpellReturnMs=0;
-    n.npcSpellExtraTimers.clear();n.npcSpellDoneMask=0;n.npcCastManaCost=0;
+    n.npcSpellReflected=false;n.npcSpellReflectReturn=false;n.npcSpellMissed=false;n.npcSpellResisted=false;n.npcSpellDeflected=false;n.npcSpellReturnMs=0;
+    n.npcSpellExtraTimers.clear();n.npcSpellDoneMask.clear();n.npcCastManaCost=0;
     n.npcNextSwingSpellId=0;n.npcNextSwingTargetGuid=0;n.npcSpellMeleeOutcome=0;
     n.npcChanneling=false;n.npcChannelRemainingMs=0;n.smartPhase=0;n.smartInvoker=0;
     n.smartListId=0;n.smartListIndex=0;n.smartListTimer=0;n.smartListTimerType=0;
@@ -17,7 +17,7 @@ inline void localResetNpcSpellState(LocalRealmNpc& n) {
 }
 inline void localCancelNpcSpellCast(LocalRealmNpc& n) {
     n.npcCastingSpellId=0;n.npcCastRemainingMs=0;n.npcCastTargetGuid=0;n.npcSpellLaunched=false;
-    n.npcSpellReflected=false;n.npcSpellReflectReturn=false;n.npcSpellMissed=false;n.npcSpellReturnMs=0;n.npcCastManaCost=0;
+    n.npcSpellReflected=false;n.npcSpellReflectReturn=false;n.npcSpellMissed=false;n.npcSpellResisted=false;n.npcSpellDeflected=false;n.npcSpellReturnMs=0;n.npcCastManaCost=0;
     n.npcSpellMeleeOutcome=0;n.npcChanneling=false;n.npcChannelRemainingMs=0;
 }
 /// Spell::CheckRange for a creature caster. `extraMinRange` is what the
@@ -28,8 +28,12 @@ inline int localNpcSpellRangeStatus(const LocalRealmNpc& n,const LocalRealmPlaye
                                     const LocalSpellDefinition& d,float extraMinRange=0,float extraMaxRange=0) {
     const float minRange=d.minRange+extraMinRange,maxRange=d.range+extraMaxRange;
     if(n.dead||!n.health||n.transportEntry||p.dead||!p.health||p.flight.active||
-       n.mapId!=p.mapId||n.instanceId!=p.instanceId||!std::isfinite(maxRange)||
-       !std::isfinite(minRange)||d.range<=0||minRange<0||minRange>maxRange)return 3;
+       n.mapId!=p.mapId||n.instanceId!=p.instanceId)return 3;
+    // Spell::CheckRange: SpellRange.dbc's entry 1 ("Self Only", the one
+    // entry with a zero maximum) passes any unit target before the distance
+    // test (SPELL_CAST_OK for RangeEntry->ID == 1). Fankriss' Entangle 720.
+    if(d.range<=0&&d.minRange<=0)return 0;
+    if(!std::isfinite(maxRange)||!std::isfinite(minRange)||d.range<=0||minRange<0||minRange>maxRange)return 3;
     const auto dx=p.x-n.x,dy=p.y-n.y,dz=p.z-n.z;
     const auto squared=dx*dx+dy*dy+dz*dz;
     if(!std::isfinite(squared))return 3;

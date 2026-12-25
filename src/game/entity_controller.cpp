@@ -1,3 +1,6 @@
+#include "game/client_request_packets.hpp"
+#include "game/notice_packets.hpp"
+#include "game/session_packets.hpp"
 #include "game/entity_controller.hpp"
 #include "core/env_flag.hpp"
 #include "game/game_handler.hpp"
@@ -10,6 +13,7 @@
 #include "game/chat_handler.hpp"
 #include "game/transport_manager.hpp"
 #include "game/movement_handler.hpp"
+#include "game/unit_stat_events.hpp"
 #include "core/logger.hpp"
 #include "core/coordinates.hpp"
 #include "network/world_socket.hpp"
@@ -84,6 +88,7 @@ void EntityController::registerOpcodes(DispatchTable& table) {
 }
 
 void EntityController::clearAll() {
+    farSightLow_ = 0; // 4.1512
     pendingUpdateObjectWork_.clear();
     playerNameCache.clear();
     playerClassRaceCache_.clear();
@@ -705,6 +710,7 @@ EntityController::PlayerFieldIndices EntityController::PlayerFieldIndices::resol
         .coinage = fieldIndex(UF::PLAYER_FIELD_COINAGE),
         .honor = fieldIndex(UF::PLAYER_FIELD_HONOR_CURRENCY),
         .arena = fieldIndex(UF::PLAYER_FIELD_ARENA_CURRENCY),
+        .farSight = fieldIndex(UF::PLAYER_FARSIGHT), // 4.1512
         .playerFlags = fieldIndex(UF::PLAYER_FLAGS),
         .armor = fieldIndex(UF::UNIT_FIELD_RESISTANCES),
         .pBytes = fieldIndex(UF::PLAYER_BYTES),
@@ -826,7 +832,11 @@ bool EntityController::applyUnitFieldsOnCreate(const UpdateBlock& block,
                                                  std::shared_ptr<Unit>& unit,
                                                  const UnitFieldIndices& ufi) {
     bool unitInitiallyDead = false;
+    // a mirror image (UNIT_FLAG2_MIRROR_IMAGE 0x10) is drawn as its caster, which the client asks for with
+    // CMSG_GET_MIRRORIMAGE_DATA (AC HandleMirrorImageDataRequest answers SMSG_MIRRORIMAGE_DATA).
+    const uint16_t flags2Field = fieldIndex(UF::UNIT_FIELD_FLAGS_2);
     for (const auto& [key, val] : block.fields) {
+        if (flags2Field != 0xFFFF && key == flags2Field && (val & 0x10u)) owner_.requestMirrorImageData(block.guid);
         // Check all specific fields BEFORE power/maxpower range checks.
         // In Classic, power indices (23-27) are adjacent to maxHealth (28),
         // and maxPower indices (29-33) are adjacent to level (34) and faction (35).
@@ -935,7 +945,7 @@ bool EntityController::applyUnitFieldsOnCreate(const UpdateBlock& block,
         else if (key == ufi.mountDisplayId) {
             if (block.guid == owner_.getPlayerGuid()) {
                 detectPlayerMountChange(val, block.fields);
-            } else if (block.objectType == ObjectType::PLAYER &&
+            } else if ((block.objectType == ObjectType::PLAYER || block.objectType == ObjectType::UNIT) && // 4.1065 a mounted creature
                        owner_.otherPlayerMountCallbackRef()) {
                 owner_.otherPlayerMountCallbackRef()(block.guid, val);
             }
@@ -981,7 +991,32 @@ EntityController::UnitFieldUpdateResult EntityController::applyUnitFieldsOnUpdat
     uint32_t oldHealth = unit->getHealth();
     bool petExperienceChanged = false;
     bool petStatsChanged = false;
+    // the paperdoll's stat events from the player's and the pet's own fields (unit_stat_events.hpp).
+    const bool statOwner = block.guid == owner_.getPlayerGuid() || (block.guid != 0 && block.guid == owner_.petGuidRef());
+    UnitStatEventFields statFields;
+    if (statOwner) {
+        statFields.baseAttackTime = fieldIndex(UF::UNIT_FIELD_BASEATTACKTIME);
+        statFields.rangedAttackTime = fieldIndex(UF::UNIT_FIELD_RANGEDATTACKTIME);
+        statFields.minDamage = ufi.minDamage; statFields.maxDamage = ufi.maxDamage;
+        statFields.minOffhandDamage = fieldIndex(UF::UNIT_FIELD_MINOFFHANDDAMAGE);
+        statFields.maxOffhandDamage = fieldIndex(UF::UNIT_FIELD_MAXOFFHANDDAMAGE);
+        statFields.minRangedDamage = fieldIndex(UF::UNIT_FIELD_MINRANGEDDAMAGE);
+        statFields.maxRangedDamage = fieldIndex(UF::UNIT_FIELD_MAXRANGEDDAMAGE);
+        statFields.armor = ufi.resistances;
+    }
+    uint8_t statEvents = 0;
+    const uint16_t flags2Field = fieldIndex(UF::UNIT_FIELD_FLAGS_2);   // 4.1919 a unit that becomes a mirror image
+    // UNIT_TARGET (unit id): the unit's UNIT_FIELD_TARGET moved - TargetFrame's target-of-target and the party
+    // frames' target displays listen for it. Raised once per values block even when both halves changed.
+    // GERATEN: the 3.3.5a client compares old and new guid; a block that rewrites the same guid is rare enough
+    // (the server only sends changed fields) that firing on presence of the field is taken as equivalent.
+    const uint16_t targetLoField = fieldIndex(UF::UNIT_FIELD_TARGET_LO);
+    const uint16_t targetHiField = fieldIndex(UF::UNIT_FIELD_TARGET_HI);
+    bool unitTargetChanged = false;
     for (const auto& [key, val] : block.fields) {
+        if (key != 0xFFFF && (key == targetLoField || key == targetHiField)) unitTargetChanged = true;
+        if (statOwner) statEvents |= unitStatEventsFor(statFields, key);
+        if (flags2Field != 0xFFFF && key == flags2Field && (val & 0x10u)) owner_.requestMirrorImageData(block.guid);
         if (key == ufi.health) {
             unit->setHealth(val);
             result.healthChanged = true;
@@ -1188,7 +1223,7 @@ EntityController::UnitFieldUpdateResult EntityController::applyUnitFieldsOnUpdat
         } else if (key == ufi.mountDisplayId) {
             if (block.guid == owner_.getPlayerGuid()) {
                 detectPlayerMountChange(val, block.fields);
-            } else if (entity->getType() == ObjectType::PLAYER &&
+            } else if ((entity->getType() == ObjectType::PLAYER || entity->getType() == ObjectType::UNIT) && // 4.1065 a mounted creature
                        val != unit->getMountDisplayId() &&
                        owner_.otherPlayerMountCallbackRef()) {
                 owner_.otherPlayerMountCallbackRef()(block.guid, val);
@@ -1262,6 +1297,11 @@ EntityController::UnitFieldUpdateResult EntityController::applyUnitFieldsOnUpdat
         }
     }
 
+    if (unitTargetChanged && owner_.addonEventCallbackRef()) {
+        const auto uid = owner_.guidToUnitId(block.guid);
+        if (!uid.empty()) pendingEvents_.emit("UNIT_TARGET", {uid});
+    }
+
     // Fire UNIT_HEALTH / UNIT_POWER events for Lua addons
     if ((result.healthChanged || result.powerChanged)) {
         auto unitId = owner_.guidToUnitId(block.guid);
@@ -1316,6 +1356,13 @@ EntityController::UnitFieldUpdateResult EntityController::applyUnitFieldsOnUpdat
         owner_.addonEventCallbackRef()("UNIT_STATS", {"pet"});
         owner_.addonEventCallbackRef()("UNIT_RESISTANCES", {"pet"});
     }
+    if (statEvents && owner_.addonEventCallbackRef()) {
+        const std::string token = block.guid == owner_.getPlayerGuid() ? "player" : "pet";
+        if (statEvents & kUnitStatDamage) owner_.addonEventCallbackRef()("UNIT_DAMAGE", {token});
+        if (statEvents & kUnitStatRangedDamage) owner_.addonEventCallbackRef()("UNIT_RANGEDDAMAGE", {token});
+        if (statEvents & kUnitStatAttackSpeed) owner_.addonEventCallbackRef()("UNIT_ATTACK_SPEED", {token});
+        if (statEvents & kUnitStatDefense) owner_.addonEventCallbackRef()("UNIT_DEFENSE", {token});
+    }
 
     return result;
 }
@@ -1359,6 +1406,18 @@ bool EntityController::applyPlayerStatFields(const FlatFieldMap& fields,
                 if (ch.guid == owner_.getPlayerGuid()) { ch.level = val; break; }
             }
         }
+        else if (pfi.farSight != 0xFFFF && key == pfi.farSight) {
+            // Player::SetViewpoint puts the viewed object's guid here (Far Sight, Eagle Eye, a possessed eye) and
+            // clears it on the way back; the 3.3.5a client moves its camera and confirms with CMSG_FAR_SIGHT
+            // (HandleFarSightOpcode: 1 makes the viewpoint the seer, 0 returns the seer to the player). Deviation: the
+            // camera itself stays on the player - only the confirmation the server waits for is sent.
+            if (val != farSightLow_) {
+                farSightLow_ = val;
+                if (!isCreate) owner_.sendFarSight(val != 0);
+                // PetActionBarFrame's PLAYER_FARSIGHT_FOCUS_CHANGED: the pet bar locks while the view is elsewhere.
+                if (!isCreate) pendingEvents_.emit("PLAYER_FARSIGHT_FOCUS_CHANGED", {});
+            }
+        }
         else if (key == pfi.coinage) {
             uint64_t oldMoney = owner_.playerMoneyCopperRef();
             owner_.playerMoneyCopperRef() = val;
@@ -1366,11 +1425,23 @@ bool EntityController::applyPlayerStatFields(const FlatFieldMap& fields,
             if (val != oldMoney)
                 pendingEvents_.emit("PLAYER_MONEY", {});
         }
+        else if (const uint16_t petSp = fieldIndex(UF::PLAYER_PET_SPELL_POWER); petSp != 0xFFFF && key == petSp) {
+            // the pet's share of the owner's spell power: PetPaperDollFrame redraws it on PET_SPELL_POWER_UPDATE.
+            const int32_t v = static_cast<int32_t>(val);
+            if (!isCreate && owner_.petSpellPowerRef() != v) pendingEvents_.emit("PET_SPELL_POWER_UPDATE", {});
+            owner_.petSpellPowerRef() = v;
+        }
         else if (pfi.honor != 0xFFFF && key == pfi.honor) {
+            // the backpack's currency tokens (MainMenuBar.lua) and the PvP frame redraw on these.
+            if (!isCreate && owner_.playerHonorPointsRef() != val) {
+                pendingEvents_.emit("HONOR_CURRENCY_UPDATE", {});
+                pendingEvents_.emit("CURRENCY_DISPLAY_UPDATE", {});
+            }
             owner_.playerHonorPointsRef() = val;
             LOG_DEBUG("Honor points ", isCreate ? "from update fields: " : "updated: ", val);
         }
         else if (pfi.arena != 0xFFFF && key == pfi.arena) {
+            if (!isCreate && owner_.playerArenaPointsRef() != val) pendingEvents_.emit("CURRENCY_DISPLAY_UPDATE", {});   // 4.1914
             owner_.playerArenaPointsRef() = val;
             LOG_DEBUG("Arena points ", isCreate ? "from update fields: " : "updated: ", val);
         }
@@ -1420,7 +1491,11 @@ bool EntityController::applyPlayerStatFields(const FlatFieldMap& fields,
             }
         }
         else if (pfi.chosenTitle != 0xFFFF && key == pfi.chosenTitle) {
+            // the name with its title is UnitPVPName's answer; CharacterFrame.lua:75 redraws it on the player's
+            // UNIT_NAME_UPDATE (the PvP rank bytes behind PLAYER_PVP_RANK_CHANGED are another field AzerothCore leaves).
+            const bool titleChanged = !isCreate && owner_.chosenTitleBitRef() != static_cast<int32_t>(val);
             owner_.chosenTitleBitRef() = static_cast<int32_t>(val);
+            if (titleChanged) owner_.fireAddonEvent("UNIT_NAME_UPDATE", {"player"});
             LOG_DEBUG("PLAYER_CHOSEN_TITLE ", isCreate ? "from update fields: " : "updated: ",
                       owner_.chosenTitleBitRef());
         }
@@ -1434,6 +1509,9 @@ bool EntityController::applyPlayerStatFields(const FlatFieldMap& fields,
                 owner_.appearanceChangedCallbackRef()();
             if (owner_.playerModelRebuildCallbackRef())
                 owner_.playerModelRebuildCallbackRef()();
+            // Blizzard_BarberShopUI's BARBER_SHOP_APPEARANCE_APPLIED: the new look is on the character (AC
+            // HandleAlterAppearance sets PLAYER_BYTES after SMSG_BARBER_SHOP_RESULT).
+            pendingEvents_.emit("BARBER_SHOP_APPEARANCE_APPLIED", {});
         }
         else if (key == pfi.playerFlags) {
           // Resting is read on create as well as on change, because a player
@@ -1445,6 +1523,24 @@ bool EntityController::applyPlayerStatFields(const FlatFieldMap& fields,
           if (nowResting != owner_.isRestingRef()) {
               owner_.isRestingRef() = nowResting;
               pendingEvents_.emit("PLAYER_UPDATE_RESTING", {});
+          }
+          // PLAYER_FLAGS_NO_XP_GAIN (0x02000000, AC Player.h; set by the experience eliminator's gossip): the
+          // reputation / XP bars redraw on DISABLE_XP_GAIN and ENABLE_XP_GAIN (ReputationFrame.xml).
+          {
+            constexpr uint32_t PLAYER_FLAGS_NO_XP_GAIN = 0x02000000;
+            const bool noXp = (val & PLAYER_FLAGS_NO_XP_GAIN) != 0;
+            if (!isCreate && noXpGainKnown_ && noXp != noXpGain_) pendingEvents_.emit(noXp ? "DISABLE_XP_GAIN" : "ENABLE_XP_GAIN", {});
+            noXpGain_ = noXp; noXpGainKnown_ = true;
+          }
+          // the play time bits AzerothCore sets with its play time warnings (PLAYER_FLAGS_PARTIAL_PLAY_TIME 0x1000,
+          // _NO_PLAY_TIME 0x2000, Player.h:471-472): PlayerFrame's PLAYTIME_CHANGED redraws the tired / unhealthy icon
+          // from PartialPlayTime() / NoPlayTime(). On create too, so a character that logs in tired shows it.
+          {
+            const uint32_t playTime = val & 0x3000u;
+            if (playTime != owner_.playTimeFlagsRef()) {
+                owner_.playTimeFlagsRef() = playTime;
+                pendingEvents_.emit("PLAYTIME_CHANGED", {});
+            }
           }
           // The helm and cloak switches, which the realm keeps and this client
           // never read back. Both are set by CMSG_SHOWING_HELM/CLOAK and come
@@ -1668,10 +1764,14 @@ void EntityController::dispatchEntitySpawn(uint64_t guid, ObjectType objectType,
     // Query quest giver status for NPCs with questgiver flag (0x02)
     if (objectType == ObjectType::UNIT && (unit->getNpcFlags() & NPC_FLAG_QUESTGIVER) &&
         owner_.getSocket()) {
-        network::Packet qsPkt(wireOpcode(Opcode::CMSG_QUESTGIVER_STATUS_QUERY));
-        qsPkt.writeUInt64(guid);
+        network::Packet qsPkt = request::questgiverStatusQuery(guid);
         owner_.getSocket()->send(qsPkt);
     }
+    // a flight master coming into view is asked whether its node is known: CMSG_TAXINODE_STATUS_QUERY
+    // (AzerothCore TaxiHandler.cpp HandleTaxiNodeStatusQueryOpcode: guid); SMSG_TAXINODE_STATUS answers for a
+    // friendly one and fills taxiNpcHasRoutes_.
+    if (objectType == ObjectType::UNIT && (unit->getNpcFlags() & NPC_FLAG_FLIGHT_MASTER) && owner_.getSocket())
+        owner_.getSocket()->send(TaxiNodeStatusQueryPacket::build(guid));
 }
 
 // Track online item/container objects during CREATE.
@@ -1999,6 +2099,7 @@ void EntityController::onCreateUnit(const UpdateBlock& block, std::shared_ptr<En
 
     // Hostility
     unit->setHostile(owner_.isHostileFaction(unit->getFactionTemplate()));
+    if (block.vehicleId) unit->setVehicleId(block.vehicleId);   // 4.1896
 
     // Spawn dispatch
     if (unit->getDisplayId() == 0) {
@@ -2060,7 +2161,7 @@ void EntityController::onCreatePlayer(const UpdateBlock& block, std::shared_ptr<
             if (owner_.ghostStateCallbackRef()) owner_.ghostStateCallbackRef()(true);
             // Query corpse position so minimap marker is accurate on reconnect
             if (owner_.getSocket()) {
-                network::Packet cq(wireOpcode(Opcode::MSG_CORPSE_QUERY));
+                network::Packet cq = request::corpseQuery();
                 owner_.getSocket()->send(cq);
             }
         }
@@ -2072,6 +2173,7 @@ void EntityController::onCreatePlayer(const UpdateBlock& block, std::shared_ptr<
 
     // Hostility
     unit->setHostile(owner_.isHostileFaction(unit->getFactionTemplate()));
+    if (block.vehicleId) unit->setVehicleId(block.vehicleId);   // 4.1896
 
     // Spawn dispatch
     if (unit->getDisplayId() != 0) {
@@ -2648,33 +2750,11 @@ void EntityController::finalizeUpdateObjectBatch(bool newItemCreated) {
 void EntityController::handleCompressedUpdateObject(network::Packet& packet) {
     LOG_DEBUG("Handling SMSG_COMPRESSED_UPDATE_OBJECT, packet size: ", packet.getSize());
 
-    // First 4 bytes = decompressed size
-    if (packet.getSize() < 4) {
-        LOG_WARNING("SMSG_COMPRESSED_UPDATE_OBJECT too small");
-        return;
-    }
-
-    uint32_t decompressedSize = packet.readUInt32();
-    LOG_DEBUG("  Decompressed size: ", decompressedSize);
-
-    // Capital cities and large raids can produce very large update packets.
-    // The real WoW client handles up to ~10MB; 5MB covers all practical cases.
-    if (decompressedSize == 0 || decompressedSize > 5 * 1024 * 1024) {
-        LOG_WARNING("Invalid decompressed size: ", decompressedSize);
-        return;
-    }
-
-    // Remaining data is zlib compressed
-    size_t compressedSize = packet.getRemainingSize();
-    const uint8_t* compressedData = packet.getData().data() + packet.getReadPos();
-
-    // Decompress
-    std::vector<uint8_t> decompressed(decompressedSize);
-    uLongf destLen = decompressedSize;
-    int ret = uncompress(decompressed.data(), &destLen, compressedData, compressedSize);
-
-    if (ret != Z_OK) {
-        LOG_WARNING("Failed to decompress UPDATE_OBJECT: zlib error ", ret);
+    // AC EncryptableAndCompressiblePacket::CompressIfNeeded: uint32 size, zlib stream
+    // (inflateCompressedUpdate, notice_packets.cpp; sizes over 5 MB are refused there).
+    std::vector<uint8_t> decompressed;
+    if (!inflateCompressedUpdate(packet, decompressed)) {
+        LOG_WARNING("SMSG_COMPRESSED_UPDATE_OBJECT: bad size or zlib error");
         return;
     }
 
@@ -3001,8 +3081,8 @@ void EntityController::handleGameObjectQueryResponse(network::Packet& packet) {
 }
 
 void EntityController::handleGameObjectPageText(network::Packet& packet) {
-    if (!packet.hasRemaining(8)) return;
-    uint64_t guid = packet.readUInt64();
+    uint64_t guid = 0;   // 4.1894 AC GameObject::Use (goober page): data << GetGUID() (parseGuidNotice)
+    if (!parseGuidNotice(packet, guid)) return;
     auto entity = entityManager.getEntity(guid);
     if (!entity || entity->getType() != ObjectType::GAMEOBJECT) return;
 

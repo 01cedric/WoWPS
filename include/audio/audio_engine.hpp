@@ -17,6 +17,7 @@ namespace wowee {
 namespace pipeline { class AssetManager; }
 namespace audio {
 struct DecodedWavCacheEntry;
+class SoundProcessingTables;
 
 /**
  * AudioEngine: Singleton managing miniaudio device and playback.
@@ -70,10 +71,13 @@ public:
     bool playSound2D(const std::string& mpqPath, float volume = 1.0f, float pitch = 1.0f);
 
     // Stoppable 2D sound - returns a non-zero handle, or 0 on failure
-    uint32_t playSound2DStoppable(const std::vector<uint8_t>& wavData, float volume = 1.0f);
-    uint32_t playSound2DStoppable(const std::string& mpqPath, float volume = 1.0f);
+    // loop=true keeps the voice looping until stopSound (the client's ambience emitters loop their bed).
+    uint32_t playSound2DStoppable(const std::vector<uint8_t>& wavData, float volume = 1.0f, bool loop = false);
+    uint32_t playSound2DStoppable(const std::string& mpqPath, float volume = 1.0f, bool loop = false);
     // Stop a sound started with playSound2DStoppable (no-op if already finished)
     void stopSound(uint32_t id);
+    // whether a stoppable sound is still alive (stopAllSounds and finished one-shots end it).
+    [[nodiscard]] bool isSoundActive(uint32_t id);
     // Stop every world one-shot and release its decoded cache owners immediately.
     void stopAllSounds();
 
@@ -102,6 +106,20 @@ public:
     void setNarrationPaused(bool paused);
     [[nodiscard]] bool isNarrationPlaying() const;
 
+    // How a sound plays (src/audio/sound_processing.cpp): the tables, the reverb
+    // environment the listener is in (a SoundProviderPreferences id, 0 = none) and the
+    // archive path of preloaded sample bytes, so the byte overloads find their SoundEntries row.
+    void setSoundProcessing(std::shared_ptr<const SoundProcessingTables> tables);
+    [[nodiscard]] const SoundProcessingTables* soundProcessing() const { return processing_.get(); }
+    void setEnvironment(uint32_t providerPrefId);
+    [[nodiscard]] uint32_t getEnvironment() const { return environmentId_; }
+    void noteSamplePath(const std::vector<uint8_t>& wavData, const std::string& path);
+    /// A 2-D one-shot through a SoundFilter chain (the death knight voice filters).
+    bool playSound2DFiltered(const std::string& mpqPath, float volume, uint32_t soundFilterId);
+    bool playSound2DFiltered(const std::vector<uint8_t>& wavData, float volume, uint32_t soundFilterId);
+    /// The factor SoundEntriesAdvanced DuckToMusic currently holds the music at (1 = none).
+    [[nodiscard]] float getMusicDuck() const { return musicDuck_; }
+
     // Update (call once per frame for cleanup/position sync)
     void update(float deltaTime);
 
@@ -123,6 +141,21 @@ private:
     mutable std::recursive_mutex playbackMutex_;
     bool hasVoiceCapacity(size_t pcmBytes = 0) const;
     bool playDecoded2D(const DecodedWavCacheEntry& decoded, float volume);
+    bool playSound2DPath(const std::string& mpqPath, float volume, uint32_t filterId);
+    bool playSound3DImpl(const std::vector<uint8_t>& wavData, const glm::vec3& position, float volume,
+                         float pitch, float maxDistance, float referenceDistance, uint32_t soundIdHint);
+    DecodedWavCacheEntry processed(const DecodedWavCacheEntry& source, uint64_t contentKey,
+                                   uint32_t soundId, uint32_t filterId, bool reverb);
+    uint32_t soundIdForContent(uint64_t contentKey) const;
+    void noteDuck(uint32_t soundId, float distance, const DecodedWavCacheEntry& decoded);
+    void updateDucks(float deltaTime);
+    float musicVolumeNow() const;
+    std::shared_ptr<const SoundProcessingTables> processing_;
+    uint32_t environmentId_ = 0;
+    std::unordered_map<uint64_t, std::string> samplePathByContent_;
+    struct Duck { float factor = 1.0f, length = 0.0f, attack = 0.0f, release = 0.0f, t = 0.0f; };
+    std::vector<Duck> ducks_;
+    float musicDuck_ = 1.0f;
     // Exact requested MPQ paths, not filenames: different directories/overrides
     // keep AssetManager's existing selection semantics. Values retain no PCM.
     std::unordered_map<std::string, uint64_t> decodedPathKeys_;

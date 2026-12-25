@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(wowee VERSION 2.12.0 LANGUAGES C CXX)
+project(wowee VERSION 3.0.0 LANGUAGES C CXX)
 
 if(NOT WOWEE_PS4 OR NOT OO_PS4_TOOLCHAIN)
     message(FATAL_ERROR "Use tools/ps4/build_ps4_pkg.sh or configure with -DCMAKE_TOOLCHAIN_FILE=cmake/ps4.toolchain.cmake. See README.md.")
@@ -64,6 +64,14 @@ set(Vulkan_FOUND TRUE)
         add_library(Threads::Threads ALIAS wowee_ps4_threads)
     endif()
 find_package(ZLIB REQUIRED)
+if(NOT WOWEE_PS4)
+    find_package(OpenSSL QUIET)
+    if(OpenSSL_FOUND)
+        message(STATUS "OpenSSL found: https:// cover fetch enabled")
+    else()
+        message(STATUS "OpenSSL not found: https:// URLs in http_get will fail cleanly")
+    endif()
+endif()
 set(HAVE_FFMPEG FALSE)
 set(HAVE_UNICORN FALSE)
     set(WOWEE_PS4_GLM_DIR ${CMAKE_CURRENT_SOURCE_DIR}/extern/glm)
@@ -135,6 +143,10 @@ set(WOWEE_SOURCES
     # Core
     src/core/application.cpp
     src/core/application_local_realm.cpp
+    src/core/game_versions.cpp
+    src/pipeline/casc_reader.cpp
+    src/ui/game_select_screen.cpp
+    src/network/http_get.cpp
     src/core/application_local_ui.cpp
     src/core/application_local_services_ui.cpp
     src/core/application_character_intro.cpp
@@ -186,15 +198,30 @@ set(WOWEE_SOURCES
     src/game/opcode_table.cpp
     src/game/update_field_table.cpp
     src/game/game_handler.cpp
+    src/game/gm_survey.cpp
+    src/game/token_list.cpp
+    src/game/glyph_sockets.cpp
+    src/game/combat_log_store.cpp
+    src/game/raid_roster.cpp
+    src/game/arena_opponents.cpp
+    src/game/battlefield_flags.cpp
+    src/game/gm_chat.cpp
+    src/game/battlefield_vehicles.cpp
     src/game/game_handler_local.cpp
     src/game/game_handler_local_auction.cpp
     src/game/local_realm.cpp
     src/game/local_gameplay.cpp
+    src/platform/ps4/local_tables_creatures.cpp
+    src/platform/ps4/local_tables_loot.cpp
+    src/platform/ps4/local_tables_npc.cpp
     src/game/local_melee.cpp
     src/game/local_services.cpp
     src/game/local_travel.cpp
     src/game/local_bots.cpp
     src/game/local_world_catalog.cpp
+    src/game/local_map_area.cpp
+    src/game/local_map_collision.cpp
+    src/game/local_navmesh.cpp
     src/game/game_handler_packets.cpp
     src/game/game_handler_callbacks.cpp
     src/game/chat_handler.cpp
@@ -203,12 +230,14 @@ set(WOWEE_SOURCES
     src/game/movement_handler.cpp
     src/game/combat_handler.cpp
     src/game/spell_handler.cpp
+    src/game/trajectory_cast.cpp
     src/game/inventory_handler.cpp
     src/game/social_handler.cpp
     src/game/quest_handler.cpp
     src/game/entity_controller.cpp
     src/game/warden_handler.cpp
     src/game/warden_crypto.cpp
+    src/game/warden_packets.cpp
     src/game/cata_movement.cpp
     src/game/warden_module.cpp
     src/game/warden_emulator.cpp
@@ -229,6 +258,10 @@ set(WOWEE_SOURCES
     src/game/spline_packet.cpp
     src/game/shapeshift_forms.cpp
     src/game/calendar_data.cpp
+    src/game/session_packets.cpp
+    src/game/notice_packets.cpp
+    src/game/client_request_packets.cpp
+    src/game/movement_packets.cpp
     src/game/faction_hostility.cpp
     src/game/packet_parsers_tbc.cpp
     src/game/packet_parsers_classic.cpp
@@ -241,6 +274,8 @@ set(WOWEE_SOURCES
     src/audio/audio_coordinator.cpp
     src/audio/music_manager.cpp
     src/audio/footstep_manager.cpp
+    src/audio/sound_tables.cpp
+    src/audio/sound_processing.cpp
     src/audio/activity_sound_manager.cpp
     src/audio/mount_sound_manager.cpp
     src/audio/npc_voice_manager.cpp
@@ -262,6 +297,7 @@ set(WOWEE_SOURCES
     src/pipeline/wmo_loader.cpp
     src/pipeline/adt_loader.cpp
     src/pipeline/wdt_loader.cpp
+    src/pipeline/wdl_loader.cpp
     src/pipeline/wowee_terrain_loader.cpp
     src/pipeline/wowee_model.cpp
     src/pipeline/wowee_model_fromm2.cpp
@@ -446,6 +482,7 @@ set(WOWEE_SOURCES
     src/rendering/lens_flare.cpp
     src/rendering/weather.cpp
     src/rendering/lightning.cpp
+    src/rendering/channel_beams.cpp
     src/rendering/lighting_manager.cpp
     src/rendering/zone_ambience.cpp
     src/rendering/sky_system.cpp
@@ -582,12 +619,14 @@ set(WOWEE_SOURCES
     src/addons/local_framexml_input.cpp
     src/addons/addon_manager.cpp
     src/addons/lua_engine.cpp
+    src/addons/lua_all_events.cpp
     src/addons/lua_handler_globals.cpp
     src/addons/lua_unit_api.cpp
     src/addons/lua_spell_api.cpp
     src/addons/lua_inventory_api.cpp
     src/addons/lua_quest_api.cpp
     src/addons/lua_lfg_api.cpp
+    src/addons/lua_ui_completion_api.cpp
     src/addons/lua_socket_api.cpp
     src/addons/lua_social_api.cpp
     src/addons/lua_system_api.cpp
@@ -607,6 +646,11 @@ set(WOWEE_HEADERS
     include/network/socket.hpp
     include/network/packet.hpp
     include/network/tcp_socket.hpp
+    include/network/http_get.hpp
+    include/core/game_versions.hpp
+    include/core/casc_index.hpp
+    include/pipeline/casc_reader.hpp
+    include/ui/game_select_screen.hpp
     include/network/world_socket.hpp
     include/network/net_platform.hpp
 
@@ -630,6 +674,7 @@ set(WOWEE_HEADERS
     include/game/group_defines.hpp
     include/game/world_packets.hpp
     include/game/character.hpp
+    include/game/edition_characters.hpp
 
     include/audio/audio_engine.hpp
     include/audio/music_manager.hpp
@@ -758,6 +803,16 @@ if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(lua51 PRIVATE -w)
 endif()
 
+# 4.1899 P03 Recast & Detour (AzerothCore 4e80596 deps/recastnavigation, zlib license): runtime navigation tiles.
+set(RECAST_DIR ${CMAKE_CURRENT_SOURCE_DIR}/extern/recastnavigation)
+file(GLOB RECAST_SOURCES ${RECAST_DIR}/Recast/Source/*.cpp ${RECAST_DIR}/Detour/Source/*.cpp)
+add_library(recastdetour STATIC ${RECAST_SOURCES})
+set_target_properties(recastdetour PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(recastdetour SYSTEM PUBLIC ${RECAST_DIR}/Recast/Include ${RECAST_DIR}/Detour/Include)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(recastdetour PRIVATE -w)
+endif()
+
 add_executable(wowee ${WOWEE_SOURCES} ${WOWEE_HEADERS} ${WOWEE_PLATFORM_SOURCES})
 # Check the committed binaries, including their matching source hashes, on
 # every build. Lighting changes must not silently ship an older shader.
@@ -776,6 +831,7 @@ if(WOWEE_PS4)
     target_link_options(wowee PRIVATE --wrap=clock_gettime)
     target_link_options(wowee PRIVATE --wrap=realloc)
     target_link_options(wowee PRIVATE --wrap=__expand_heap)
+    target_link_options(wowee PRIVATE --wrap=_Znwm --wrap=_ZdlPv --wrap=_ZdlPvm)
     target_link_options(wowee PRIVATE
         --wrap=_ZNSt3__118condition_variable15__do_timed_waitERNS_11unique_lockINS_5mutexEEENS_6chrono10time_pointINS5_12system_clockENS5_8durationIxNS_5ratioILl1ELl1000000000EEEEEEE)
 endif()
@@ -859,6 +915,8 @@ target_include_directories(wowee SYSTEM PRIVATE
         -lSceAudioOut
         -lSceNet
         -lSceNetCtl
+        -lSceHttp
+        -lSceSsl
         -lSceImeDialog
         -lSceCommonDialog
         -lSceMsgDialog
@@ -876,7 +934,11 @@ target_include_directories(wowee SYSTEM PRIVATE
         ${WOWEE_PS4_SCE_LIBS}
     )
 
-target_link_libraries(wowee PRIVATE imgui vk-bootstrap glm::glm-header-only)
+target_link_libraries(wowee PRIVATE imgui vk-bootstrap glm::glm-header-only recastdetour)
+if(NOT WOWEE_PS4 AND OpenSSL_FOUND)
+    target_compile_definitions(wowee PRIVATE WOWEE_HAVE_OPENSSL=1)
+    target_link_libraries(wowee PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+endif()
 
 # Diagnostics and optimization.
 set(WOWEE_WARNINGS_AS_ERRORS_DEFAULT OFF)
@@ -900,6 +962,11 @@ option(WOWEE_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" ${WOWEE_WARN
 if(NOT MSVC)
     target_compile_options(wowee PRIVATE $<$<CONFIG:Release>:-O3>)
     target_compile_options(wowee PRIVATE $<$<CONFIG:Release>:-fvisibility=hidden -fvisibility-inlines-hidden>)
+endif()
+
+option(WOWPS_LOW_MEMORY_BUILD "Reduce peak compiler memory for the local simulation" OFF)
+if(WOWPS_LOW_MEMORY_BUILD AND WOWEE_PS4 AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    set_property(SOURCE src/game/local_gameplay.cpp APPEND PROPERTY COMPILE_OPTIONS "$<$<CONFIG:Release>:-O1>")
 endif()
 
 # Runtime files and installable PS4 package.
@@ -976,3 +1043,46 @@ message(STATUS "WoWPS: PlayStation 4 / OpenOrbis")
 message(STATUS "Build type: ${CMAKE_BUILD_TYPE}")
 message(STATUS "Toolchain: ${OO_PS4_TOOLCHAIN}")
 message(STATUS "Package target: ps4pkg")
+# The PS4 system HTTP client cannot negotiate all current CDN connections.
+# Dependencies stay in the build tree. The package carries no client images.
+set(logo_deps "${CMAKE_BINARY_DIR}/logo_deps")
+file(MAKE_DIRECTORY "${logo_deps}")
+function(wowps_dependency url output digest)
+    if(EXISTS "${output}")
+        file(SHA256 "${output}" actual)
+        if(actual STREQUAL digest)
+            return()
+        endif()
+    endif()
+    file(DOWNLOAD "${url}" "${output}" EXPECTED_HASH "SHA256=${digest}" TLS_VERIFY ON TIMEOUT 120)
+endfunction()
+wowps_dependency("https://deb.debian.org/debian/pool/main/m/mbedtls/mbedtls_3.6.7.orig.tar.bz2"
+    "${logo_deps}/tls.tar.bz2" "a7e8bcbec0e6f761b4af24f25677626b35f762f68eef79c08677a363212d11f6")
+wowps_dependency("https://curl.se/ca/cacert-2026-12-03.pem" "${logo_deps}/roots.pem"
+    "e356a5219f234da64b8589947e3a6f1ed9fc0906358c8d354d804bf3c0ff2f12")
+set(tls_dir "${logo_deps}/mbedtls-3.6.7")
+if(NOT EXISTS "${tls_dir}/.ready")
+    file(ARCHIVE_EXTRACT INPUT "${logo_deps}/tls.tar.bz2" DESTINATION "${logo_deps}")
+    file(TOUCH "${tls_dir}/.ready")
+endif()
+file(READ "${logo_deps}/roots.pem" ca_text)
+file(CONFIGURE OUTPUT "${logo_deps}/logo_roots.hpp" CONTENT
+    "static constexpr char logoRoots[] = R\"CACERT(@ca_text@)CACERT\";\n" @ONLY)
+file(CONFIGURE OUTPUT "${logo_deps}/logo_config.h" CONTENT [=[
+#undef MBEDTLS_NET_C
+#undef MBEDTLS_TIMING_C
+#undef MBEDTLS_FS_IO
+#undef MBEDTLS_PSA_ITS_FILE_C
+#undef MBEDTLS_PSA_CRYPTO_STORAGE_C
+#define MBEDTLS_PLATFORM_TIME_ALT
+#define MBEDTLS_NO_PLATFORM_ENTROPY
+#define MBEDTLS_ENTROPY_HARDWARE_ALT
+]=])
+file(GLOB tls_sources "${tls_dir}/library/*.c")
+add_library(wowps_tls STATIC ${tls_sources})
+target_include_directories(wowps_tls PRIVATE "${tls_dir}/include" "${tls_dir}/library" "${logo_deps}")
+target_compile_definitions(wowps_tls PRIVATE MBEDTLS_USER_CONFIG_FILE="logo_config.h")
+target_compile_options(wowps_tls PRIVATE -O2)
+set_property(SOURCE src/network/http_get.cpp APPEND PROPERTY INCLUDE_DIRECTORIES "${tls_dir}/include" "${logo_deps}")
+set_property(SOURCE src/network/http_get.cpp APPEND PROPERTY COMPILE_DEFINITIONS MBEDTLS_USER_CONFIG_FILE="logo_config.h")
+target_link_libraries(wowee PRIVATE wowps_tls)

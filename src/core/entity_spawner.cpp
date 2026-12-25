@@ -172,22 +172,7 @@ void EntitySpawner::update() {
     stage = "NPC equipment";
     processDeferredEquipmentQueue();
     stage = "gameobject spawn";
-    if (std::chrono::steady_clock::now() >= gameObjectMemoryRetryAt_) {
-        try {
-            processGameObjectSpawnQueue();
-        } catch (const std::bad_alloc&) {
-            gameObjectMemoryRetryAt_ = std::chrono::steady_clock::now() + std::chrono::seconds(1);
-            // Do not allocate a per-display retry-map entry on an exhausted heap.
-            if (assetManager_) assetManager_->trimFileCache();
-            trimPredecodedSkins(0);
-            for (auto& pending : pendingWmoUploads_) pending.result.predecodedTextures.clear();
-            for (auto& pending : asyncGameObjectLoads_)
-                if (pending.retrieved) pending.prepared.predecodedTextures.clear();
-            if (renderer_ && renderer_->getVkContext())
-                renderer_->getVkContext()->finishInterruptedUploadBatch();
-            std::fprintf(stderr, "[GAMEOBJECT_MEMORY] retained spawn work; retry after cache trim\n");
-        }
-    }
+    processGameObjectSpawnQueue();
     stage = "transport registration";
     processPendingTransportRegistrations();
     stage = "transport doodads";
@@ -209,7 +194,7 @@ void EntitySpawner::update() {
 void EntitySpawner::reclaimUnusedPresentationAssets() {
     const auto now = std::chrono::steady_clock::now();
 #ifdef WOWEE_PS4
-    // 2.06 hardware reached the Defer rung while old display models were only
+    // hardware reached the Defer rung while old display models were only
     // reconsidered every five seconds. At that point the allocator was
     // refusing even a 256 KiB skin block, so waiting several more seconds
     // guarantees visible defer/resume oscillation. Reclaim more often only
@@ -616,6 +601,8 @@ void EntitySpawner::removeRemotePlayerMount(uint64_t guid) {
             auto playerIt = playerInstances_.find(guid);
             if (playerIt != playerInstances_.end()) {
                 cr->playAnimation(playerIt->second, rendering::anim::STAND, true);
+            } else if (auto creatureIt = creatureInstances_.find(guid); creatureIt != creatureInstances_.end()) {
+                cr->playAnimation(creatureIt->second, rendering::anim::STAND, true); // 4.1065 a creature rider
             }
         }
     }

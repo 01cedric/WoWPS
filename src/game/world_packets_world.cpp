@@ -169,11 +169,17 @@ bool SpellGoParser::parse(network::Packet& packet, SpellGoData& data) {
             };
 
             // UNIT/UNIT_MINIPET/CORPSE_ALLY/GAMEOBJECT share one object target GUID
-            if (targetFlags & (0x0002u | 0x0004u | 0x0400u | 0x0800u)) {
+            // the 3.3.5a TARGET_FLAG_* values SpellCastTargets::Write tests (AzerothCore
+            // 4e80596 SpellInfo.h): UNIT 0x2, CORPSE_ENEMY 0x200, GAMEOBJECT 0x800, CORPSE_ALLY 0x8000,
+            // UNIT_MINIPET 0x10000 carry the object GUID; ITEM 0x10 and TRADE_ITEM 0x1000 the item
+            // GUID; STRING is 0x2000. The old masks were the classic numbering (0x4/0x400 object,
+            // 0x100 item, 0x200 string), so a corpse target was read as a string and the not-sent
+            // UNIT_RAID/UNIT_DEAD/UNIT_ALLY bits pulled bytes that are not there.
+            if (targetFlags & (0x00002u | 0x00200u | 0x00800u | 0x08000u | 0x10000u)) {
                 readPackedTarget(&data.targetGuid);
             }
             // ITEM/TRADE_ITEM share one item target GUID
-            if (targetFlags & (0x0010u | 0x0100u)) {
+            if (targetFlags & (0x0010u | 0x1000u)) {
                 readPackedTarget(nullptr);
             }
             // SOURCE_LOCATION: PackedGuid (transport) + float x,y,z
@@ -185,9 +191,37 @@ bool SpellGoParser::parse(network::Packet& packet, SpellGoData& data) {
                 skipPackedAndFloats3();
             }
             // STRING: null-terminated
-            if (targetFlags & 0x0200u) {
+            if (targetFlags & 0x2000u) {
                 while (packet.hasData() && packet.readUInt8() != 0) {}
             }
+
+            // the tail AzerothCore 4e80596 Spell::SendSpellGo writes after m_targets.Write, in this order;
+            // it was left on the wire. AC-layout: SMSG_SPELL_GO
+            if ((data.castFlags & 0x00000800u) && packet.hasRemaining(4))      // POWER_LEFT_SELF
+                data.powerLeft = packet.readUInt32();
+            if ((data.castFlags & 0x00200000u) && packet.hasRemaining(2)) {    // RUNE_LIST
+                data.runesBefore = packet.readUInt8();
+                data.runesAfter = packet.readUInt8();
+                // One byte for each of the six runes that was usable before the cast and is not after it.
+                for (int i = 0; i < 6; ++i) {
+                    const uint8_t mask = static_cast<uint8_t>(1u << i);
+                    if ((data.runesBefore & mask) && !(data.runesAfter & mask) && packet.hasRemaining(1))
+                        data.runeCooldowns.push_back(packet.readUInt8());
+                }
+            }
+            if ((data.castFlags & 0x00020000u) && packet.hasRemaining(8)) {    // ADJUST_MISSILE
+                data.elevation = packet.readFloat();
+                data.missileDelay = packet.readUInt32();
+            }
+            if ((data.castFlags & 0x00000020u) && packet.hasRemaining(8)) {    // PROJECTILE: WriteAmmoToPacket
+                data.ammoDisplayId = packet.readUInt32();
+                data.ammoInventoryType = packet.readUInt32();
+            }
+            if ((data.castFlags & 0x00080000u) && packet.hasRemaining(8)) {    // VISUAL_CHAIN: two zeros
+                packet.readUInt32(); packet.readUInt32();
+            }
+            if ((targetFlags & 0x0040u) && packet.hasRemaining(1))             // DEST_LOCATION: uint8 0
+                packet.readUInt8();
         }
     }
 
@@ -334,6 +368,14 @@ bool GroupInviteResponseParser::parse(network::Packet& packet, GroupInviteRespon
     else
         data.canAccept = 1;
     data.inviterName = packet.readString();
+    // AC WorldSession::HandleGroupInviteOpcode follows the name with uint32 0, uint8 count (0),
+    // uint32 0; the WotLK read stopped at the name and left nine bytes on the wire.
+    if (hasCanAccept && packet.hasRemaining(9)) {
+        (void)packet.readUInt32();
+        const uint8_t count = packet.readUInt8();
+        for (uint8_t i = 0; i < count && packet.hasRemaining(8); ++i) (void)packet.readUInt32();
+        (void)packet.readUInt32();
+    }
     LOG_INFO("Group invite from: ", data.inviterName, " (canAccept=", static_cast<int>(data.canAccept), ")");
     return !data.inviterName.empty();
 }
@@ -483,6 +525,9 @@ bool PartyCommandResultParser::parse(network::Packet& packet, PartyCommandResult
     }
 
     data.result = static_cast<PartyResult>(packet.readUInt32());
+    // AC WorldSession::SendPartyResult writes operation, member, result, then uint32 val (the LFD boot
+    // cooldown for ERR_PARTY_LFG_BOOT_COOLDOWN_S); it was left on the wire.
+    if (packet.hasRemaining(4)) data.value = packet.readUInt32();
     LOG_DEBUG("Party command result: ", static_cast<int>(data.result));
     return true;
 }
@@ -585,9 +630,11 @@ network::Packet SplitItemPacket::build(uint8_t srcBag, uint8_t srcSlot,
 }
 
 network::Packet SwapInvItemPacket::build(uint8_t srcSlot, uint8_t dstSlot) {
+    // 4.1878: destination first. AzerothCore ItemPackets.cpp SwapInventoryItem::Read reads DestinationSlot, then
+    // SourceSlot; the reverse order put the source where the server expects the destination.
     network::Packet packet(wireOpcode(Opcode::CMSG_SWAP_INV_ITEM));
-    packet.writeUInt8(srcSlot);
     packet.writeUInt8(dstSlot);
+    packet.writeUInt8(srcSlot);
     return packet;
 }
 
@@ -838,6 +885,16 @@ bool QuestDetailsParser::parse(network::Packet& packet, QuestDetailsData& data) 
     if (packet.hasRemaining(4)) /*honorMultiplier*/  packet.readFloat();
     if (packet.hasRemaining(4))
         data.rewardSpellId = packet.readUInt32();
+    // AC PlayerMenu::SendQuestGiverQuestDetails (GossipDef.cpp) goes on with int32 RewSpellCast, uint32
+    // CharTitleId, BonusTalents, RewArenaPoints, uint32 0, 5 x faction id, 5 x int32 value id, 5 x int32 override,
+    // uint32 QUEST_EMOTE_COUNT (4), 4 x {emote, delay}. They were left on the wire; read past them now.
+    if (packet.hasRemaining(5 * 4 + 15 * 4 + 4)) {
+        for (int i = 0; i < 5 + 15; ++i) (void)packet.readUInt32();
+        const uint32_t emoteCount = packet.readUInt32();
+        if (emoteCount <= 4 && packet.hasRemaining(size_t(emoteCount) * 8u)) {
+            for (uint32_t i = 0; i < emoteCount * 2; ++i) (void)packet.readUInt32();
+        }
+    }
 
     LOG_DEBUG("Quest details: id=", data.questId, " title='", data.title,
               "' rewardSpell=", data.rewardSpellId);
@@ -937,6 +994,10 @@ bool BindPointUpdateParser::parse(network::Packet& packet, BindPointUpdateData& 
 }
 
 bool QuestRequestItemsParser::parse(network::Packet& packet, QuestRequestItemsData& data) {
+    return parse(packet, data, !isPreWotlk());
+}
+
+bool QuestRequestItemsParser::parse(network::Packet& packet, QuestRequestItemsData& data, bool wotlk) {
     if (!packet.hasRemaining(20)) return false;
     data.npcGuid = packet.readUInt64();
     data.questId = packet.readUInt32();
@@ -946,6 +1007,47 @@ bool QuestRequestItemsParser::parse(network::Packet& packet, QuestRequestItemsDa
     if (!packet.hasRemaining(9)) {
         LOG_DEBUG("Quest request items (short): id=", data.questId, " title='", data.title, "'");
         return true;
+    }
+
+    // WotLK: AzerothCore 4e80596 PlayerMenu::SendQuestGiverRequestItems writes a fixed
+    // prefix after the two strings - u32 0, u32 emote, u32 closeOnCancel, u32 questFlags,
+    // u32 suggestedPlayers - then u32 requiredMoney, u32 itemCount, count x (id, count,
+    // displayId), u32 completable (0 or 3) and the constants 4, 8, 16. Read that layout
+    // directly; the alignment scan below stays as the fallback for the other cores.
+    if (wotlk) {
+        const size_t save = packet.getReadPos();
+        bool ok = false;
+        if (packet.hasRemaining(28)) {
+            for (int i = 0; i < 5; ++i) packet.readUInt32();
+            const uint32_t money = packet.readUInt32();
+            const uint32_t count = packet.readUInt32();
+            std::vector<QuestRewardItem> items;
+            if (count <= 6 && packet.hasRemaining(size_t(count) * 12u + 16u)) {
+                for (uint32_t i = 0; i < count; ++i) {
+                    QuestRewardItem item;
+                    item.itemId = packet.readUInt32();
+                    item.count = packet.readUInt32();
+                    item.displayInfoId = packet.readUInt32();
+                    if (item.itemId != 0) items.push_back(item);
+                }
+                const uint32_t completable = packet.readUInt32();
+                const uint32_t a = packet.readUInt32();
+                const uint32_t b = packet.readUInt32();
+                const uint32_t c = packet.readUInt32();
+                if (a == 0x04u && b == 0x08u && c == 0x10u) {
+                    data.requiredMoney = money;
+                    data.completableFlags = completable;
+                    data.requiredItems = std::move(items);
+                    ok = true;
+                }
+            }
+        }
+        if (ok) {
+            LOG_DEBUG("Quest request items: id=", data.questId, " title='", data.title,
+                      "' items=", data.requiredItems.size(), " completable=", data.isCompletable());
+            return true;
+        }
+        packet.setReadPos(save);
     }
 
     struct ParsedTail {
@@ -1634,6 +1736,20 @@ bool TrainerListParser::parse(network::Packet& packet, TrainerListData& data, bo
     return true;
 }
 
+// AzerothCore NPCHandler.cpp HandleTrainerListOpcode, NPCPackets.cpp Hello::Read: _worldPacket >> Unit.
+network::Packet TrainerListPacket::build(uint64_t npcGuid) {
+    network::Packet packet(wireOpcode(Opcode::CMSG_TRAINER_LIST));
+    packet.writeUInt64(npcGuid);
+    return packet;
+}
+
+// AzerothCore NPCHandler.cpp HandleTabardVendorActivateOpcode: recvData >> guid.
+network::Packet TabardVendorActivatePacket::build(uint64_t npcGuid) {
+    network::Packet packet(wireOpcode(Opcode::MSG_TABARDVENDOR_ACTIVATE));
+    packet.writeUInt64(npcGuid);
+    return packet;
+}
+
 network::Packet TrainerBuySpellPacket::build(uint64_t trainerGuid, uint32_t spellId) {
     network::Packet packet(wireOpcode(Opcode::CMSG_TRAINER_BUY_SPELL));
     packet.writeUInt64(trainerGuid);
@@ -1689,6 +1805,14 @@ bool BattlefieldStatusPacket::parse(network::Packet& packet, BattlefieldStatusDa
     if (!packet.hasRemaining(6)) return false;
     data.bgTypeId = packet.readUInt32();
     packet.readUInt16();                     // always 0x1F90
+    // STATUS_NONE (leaving a queue or a battleground): BuildBattlegroundStatusPacket writes only the slot and
+    // a zero uint64, so the packet ends here. It used to be rejected as short, and the slot never cleared.
+    if (wotlkFormat && !packet.hasRemaining(1)) {
+        const uint32_t slot = data.queueSlot;
+        data = BattlefieldStatusData{};
+        data.queueSlot = slot;               // statusId 0
+        return true;
+    }
     if (!packet.hasRemaining(7)) return false;
     data.minLevel = packet.readUInt8();
     data.maxLevel = packet.readUInt8();
@@ -1719,7 +1843,16 @@ bool BattlefieldStatusPacket::parse(network::Packet& packet, BattlefieldStatusDa
             // countdown on the accept dialog. Read from the first field after
             // the type before this, which is the map id - so the dialog counted
             // down from a map number.
-            if (packet.hasRemaining(4)) data.inviteTimeoutMs = packet.readUInt32();
+            if (data.statusId == 2) {
+                if (packet.hasRemaining(4)) data.inviteTimeoutMs = packet.readUInt32();
+                break;
+            }
+            // AzerothCore 4e80596 BattlegroundMgr::BuildBattlegroundStatusPacket STATUS_IN_PROGRESS: Time1 is
+            // the auto-leave timer, then Time2 (elapsed) and the uint8 arena faction, which were left unread and
+            // the leave timer was stored as an invitation timeout.
+            if (packet.hasRemaining(4)) data.autoLeaveMs = packet.readUInt32();
+            if (packet.hasRemaining(4)) data.elapsedMs = packet.readUInt32();
+            if (packet.hasRemaining(1)) data.arenaFaction = packet.readUInt8();
             break;
         default:
             break;

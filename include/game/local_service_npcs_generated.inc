@@ -18,7 +18,9 @@
 //
 // SELECTION. Only creatures that (a) exist in the shipped catalog's npcs.pack,
 // so they can actually spawn, and (b) carry at least one of the service bits
-// this realm implements. 2733 of the catalog's 14496 creatures qualify.
+// this realm implements. 2742 of the catalog's 14496 creatures qualify
+// (4.962 the four arena organizers without a gossip menu carry UNIT_NPC_FLAG_PETITIONER
+// 0x40000 here; every other petitioner has it from its gossip owner row).
 // Flags are masked to those bits; GOSSIP and QUESTGIVER are dropped because
 // the catalog already carries questGiver of its own.
 //
@@ -620,7 +622,7 @@
 {  3542,0x000c80,   0, 0},  // Jaysin Lanyda <Poisons & Reagents>
 {  3543,0x001080,   0, 0},  // Robert Aebischer <Superior Armorsmith>
 {  3544,0x000280,   0, 0},  // Jason Lemieux <Mushroom Seller>
-{  3545,0x000010,   0, 0},  // Claude Erksine <Pet Trainer>
+{  3545,0x000010,   0, 0},  // Pet Trainer
 {  3546,0x000280,   0, 0},  // Bernie Heisten <Food & Drink>
 {  3547,0x000280,   0, 0},  // Hamlin Atkins <Mushroom Farmer>
 {  3548,0x000080,   0, 0},  // Selina Weston <Alchemy & Herbalism Supplies>
@@ -1766,6 +1768,8 @@
 { 18907,0x010380,   0, 0},  // Innkeeper Coryth Stoktron <Innkeeper>
 { 18908,0x010080,   0, 0},  // Innkeeper Kerp <Innkeeper>
 { 18911,0x000090,   0, 0},  // Juno Dufrain <Master Fishing Trainer>
+{ 18913,0x010000,   0, 0},  // Matron Tikkit <Innkeeper> (4.1864: the bind bit; her npc_vendor goods are not carried yet)
+{ 18914,0x010000,   0, 0},  // Caregiver Isel <Innkeeper> (4.1864: the bind bit; goods not carried yet)
 { 18926,0x001080,   0, 0},  // Sleyin <Weapon Vendor>
 { 18929,0x000280,   0, 0},  // Kyrenna <Cheese Vendor>
 { 18930,0x002000,   0, 0},  // Vlagga Freyfeather <Wind Rider Master>
@@ -1924,6 +1928,8 @@
 { 19778,0x000050, 755, 0},  // Farii <Jewelcrafting Trainer>
 { 19836,0x000180,   0, 0},  // Mixie Farshot <Gun Merchant>
 { 19837,0x000080,   0, 0},  // Daga Ramba <Potions>
+{ 19856,0x040000,   0, 0},  // Steamwheedle Sam <Arena Organizer>
+{ 19861,0x040000,   0, 0},  // Bip Nigstrom <Arena Organizer>
 { 19879,0x001080,   0, 0},  // Horvon the Armorer <Armorsmith>
 { 19932,0x000080,   0, 0},  // Andormu <Keepers of Time>
 { 20028,0x000080,   0, 0},  // Doba <Cooking Supplies>
@@ -2114,6 +2120,7 @@
 { 25019,0x001880,   0, 0},  // Merchant Felagunne <Feathermoon Ferry>
 { 25020,0x000080,   0, 0},  // Galley Chief Alunwea <Feathermoon Ferry>
 { 25032,0x000080,   0, 0},  // Eldara Dawnrunner <Shattered Sun Quartermaster>
+{ 25036,0x010000,   0, 0},  // Caregiver Inaara <Innkeeper> (4.1864: the bind bit; goods not carried yet)
 { 25051,0x001880,   0, 0},  // Merchant Frostwalker <Elune's Blessing>
 { 25052,0x000080,   0, 0},  // Galley Chief Halumvorea <Elune's Blessing>
 { 25082,0x001080,   0, 0},  // Engineer Torquespindle <The Maiden's Fancy>
@@ -2133,6 +2140,7 @@
 { 25736,0x000c80,   0, 0},  // Supply Master Taz'ishi <Poison & Reagents>
 { 25976,0x000080,   0, 0},  // Theremis <Keeper of Lost Artifacts>
 { 25977,0x000080,   0, 0},  // Yrma <Transmuter of Sin'dorei Relics>
+{ 26012,0x040000,   0, 0},  // Arena Organizer
 { 26081,0x001080,   0, 0},  // High Admiral "Shelly" Jorrik <Retiree>
 { 26110,0x000080,   0, 0},  // Librarian Serrah <Food & Drink>
 { 26229,0x001080,   0, 0},  // Tiernan Anvilheart <Weapon Merchant>
@@ -2469,6 +2477,7 @@
 { 29529,0x000080,   0, 0},  // Ninsianna <Relics>
 { 29530,0x020000,   0, 0},  // Binzik Goldbook <Banker>
 { 29532,0x010280,   0, 0},  // Ajay Green <Innkeeper>
+{ 29534,0x040000,   0, 0},  // "Baroness" Llana <Arena Organizer>
 { 29535,0x000480,   0, 0},  // Alchemist Cinesra <Poison Vendor>
 { 29537,0x000880,   0, 0},  // Darahir <Reagents & Magical Goods>
 { 29538,0x001080,   0, 0},  // Hexil Garrot <Tools of the Trade>
@@ -2595,6 +2604,7 @@
 { 31115,0x000080,   0, 0},  // Quartermaster Vaskess <Supplies>
 { 31238,0x0000d0,   0, 0},  // Hira Snowdawn <Cold Weather Flying Trainer>
 { 31247,0x0000d0,   0, 0},  // Roxi Ramrocket <Cold Weather Flying Trainer>
+{ 31426,0x002000,   0, 0},  // Doras <Wind Rider Master> (4.1864)
 { 31557,0x010280,   0, 0},  // Uda the Beast <Innkeeper>
 { 31579,0x000080,   0, 0},  // Arcanist Adurin <Emblem of Valor Quartermaster>
 { 31580,0x000080,   0, 0},  // Arcanist Ivrenne <Emblem of Heroism Quartermaster>
@@ -2635,6 +2645,7 @@
 { 32538,0x000080,   0, 0},  // Duchess Mynx <Ebon Blade Quartermaster>
 { 32564,0x000080,   0, 0},  // Logistics Officer Silverstone <Alliance Vanguard Quartermaster>
 { 32565,0x000080,   0, 0},  // Gara Skullcrush <Horde Expedition Quartermaster>
+{ 32571,0x002000,   0, 0},  // Halvdan <Flight Master> (4.1864)
 { 32631,0x000280,   0, 0},  // Alfred Copperworth <Butler>
 { 32763,0x000080,   0, 0},  // Sairuk <Kalu'ak Quartermaster>
 { 32773,0x000080,   0, 0},  // Logistics Officer Brighton <Alliance Vanguard Quartermaster>

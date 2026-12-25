@@ -224,6 +224,7 @@ def compile_catalog(sql_dir, output, baseline=None):
     remove_prerequisites()
     slots={13:1,17:1,21:1,5:2,20:2,7:3,8:4}
     items={}
+    from patch_item_arena_catalog import item_metadata
     for i in rows['item_template']:
         stamina=sum(i[f'stat_value{n}'] for n in range(1,11) if i[f'stat_type{n}']==7)
         slot=slots.get(i['inventorytype'],0)
@@ -234,11 +235,12 @@ def compile_catalog(sql_dir, output, baseline=None):
           'mana':40 if i['entry']==159 else 0,'value':max(0,i['sellprice']),
           'requiredReputationFaction':max(0,i['requiredreputationfaction']),
           'requiredReputationRank':max(0,min(7,i['requiredreputationrank'])) if i['requiredreputationfaction'] else 0}
+        items[i['entry']].update(item_metadata(i))
     for e in npc_loot: npc_loot[e]=[s for s in npc_loot[e] if s['itemId'] in items]
     questgivers={q[k] for q in quests.values() for k in ['giverEntry','turnInEntry']}
     # P04 creature immunity sets (SpellMgr::LoadCreatureImmunities reads all
     # seven columns; only SchoolMask and MechanicsMask intersect any spell this
-    # realm casts - docs/CURRENT_IMPLEMENTATION.md section 6.5 - so
+    # realm casts so
     # only those two are emitted, by name, and only on a creature that points
     # at a set; a dangling CreatureImmunitiesId is an error, not a zero) and
     # creature_template_resistance rows in UNIT_FIELD_RESISTANCES order 1..6,
@@ -263,6 +265,9 @@ def compile_catalog(sql_dir, output, baseline=None):
                 if key=='quests':
                     prior.pop('additionalRewards',None);prior.pop('rewardChoices',None)
                 prior.update(r);target[r['id']]=prior
+    # Starter presentation overrides may not replace original authority flags.
+    from patch_item_arena_catalog import apply_metadata
+    apply_metadata(items, rows['item_template'])
     contacts=collections.defaultdict(set)
     for qid,q in quests.items():
         for key in ['giverEntry','turnInEntry']:contacts[q[key]].add(qid)

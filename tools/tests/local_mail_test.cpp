@@ -1,5 +1,7 @@
 #include "game/local_bots.hpp"
 #include "game/local_mailbox_sites.hpp"
+#include <chrono>
+#include <random>
 #define private public
 #include "game/local_realm.hpp"
 #undef private
@@ -27,7 +29,7 @@ int main(){
  size_t maxDatagram=0;
  auto receive=[&]{for(;;){std::array<uint8_t,MaxPacket+1> bytes{};auto n=::recvfrom(g.socket,reinterpret_cast<char*>(bytes.data()),bytes.size(),net::datagramFlags(),nullptr,nullptr);
    if(n<0){assert(net::isWouldBlock(net::lastError()));break;}maxDatagram=std::max(maxDatagram,size_t(n));assert(size_t(n)<=1400);
-   Reader r(bytes.data(),n);assert(r.u32()==WireMagic && r.u8()==Version);auto type=Message(r.u8());assert(r.u16()==n);auto seq=r.u32();auto token=r.u64();g.handleClient(type,r,g.host,token,seq);}};
+   Reader r(bytes.data(),n);assert(r.u32()==WireMagic && r.u8()==WireByte);auto type=Message(r.u8());assert(r.u16()==n);auto seq=r.u32();auto token=r.u64();g.handleClient(type,r,g.host,token,seq);}};
  auto command=[&](LocalRealmCommand c){assert(guest.command(c));guest.update(.21f);h.receive();h.history(h.peers[0]);receive();assert(g.pendingCommands.empty());};
  auto action=[&](LocalAction a,uint32_t id,uint32_t slot=0){LocalRealmCommand c{a,slot,id};c.serviceNpcGuid=mailboxGuid;command(c);return h.peers[0].lastCommandSuccess;};
  auto query=[&]{h.now+=1;g.now+=1;guest.requestMail(mailboxGuid);h.receive();receive();};

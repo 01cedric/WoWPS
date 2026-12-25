@@ -356,7 +356,7 @@ bool CharacterPreview::createFBO() {
         imgCI.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
         VmaAllocationCreateInfo allocCI{};
         allocCI.usage = VMA_MEMORY_USAGE_GPU_ONLY;
-        if (vmaCreateImage(vkCtx_->getAllocator(), &imgCI, &allocCI,
+        if (trackedVmaCreateImage(vkCtx_->getAllocator(), &imgCI, &allocCI,
                 &dummyShadowImage_, &dummyShadowAlloc_, nullptr) != VK_SUCCESS) {
             LOG_ERROR("CharacterPreview: failed to create dummy shadow image");
             return false;
@@ -435,7 +435,7 @@ bool CharacterPreview::createFBO() {
         ci.maxSets = MAX_FRAMES;
         ci.poolSizeCount = 2;
         ci.pPoolSizes = sizes;
-        if (vkCreateDescriptorPool(device, &ci, nullptr, &previewDescPool_) != VK_SUCCESS) {
+        if (trackedVkCreateDescriptorPool(device, &ci, nullptr, &previewDescPool_) != VK_SUCCESS) {
             LOG_ERROR("CharacterPreview: failed to create descriptor pool");
             return false;
         }
@@ -456,7 +456,7 @@ bool CharacterPreview::createFBO() {
         allocInfo.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
 
         VmaAllocationInfo mapInfo{};
-        if (vmaCreateBuffer(allocator, &bufInfo, &allocInfo,
+        if (trackedVmaCreateBuffer(allocator, &bufInfo, &allocInfo,
                 &previewUBO_[i], &previewUBOAlloc_[i], &mapInfo) != VK_SUCCESS) {
             LOG_ERROR("CharacterPreview: failed to create UBO ", i);
             return false;
@@ -469,7 +469,7 @@ bool CharacterPreview::createFBO() {
         setAlloc.descriptorPool = previewDescPool_;
         setAlloc.descriptorSetCount = 1;
         setAlloc.pSetLayouts = &perFrameLayout;
-        if (vkAllocateDescriptorSets(device, &setAlloc, &previewPerFrameSet_[i]) != VK_SUCCESS) {
+        if (trackedVkAllocateDescriptorSets(device, &setAlloc, &previewPerFrameSet_[i]) != VK_SUCCESS) {
             LOG_ERROR("CharacterPreview: failed to allocate descriptor set ", i);
             return false;
         }
@@ -545,7 +545,7 @@ void CharacterPreview::destroyFBO() {
     destroy(device, previewDescPool_);
 
     if (dummyShadowView_) { vkDestroyImageView(device, dummyShadowView_, nullptr); dummyShadowView_ = VK_NULL_HANDLE; }
-    if (dummyShadowImage_) { vmaDestroyImage(allocator, dummyShadowImage_, dummyShadowAlloc_); dummyShadowImage_ = VK_NULL_HANDLE; dummyShadowAlloc_ = VK_NULL_HANDLE; }
+    if (dummyShadowImage_) { trackedVmaDestroyImage(allocator, dummyShadowImage_, dummyShadowAlloc_); dummyShadowImage_ = VK_NULL_HANDLE; dummyShadowAlloc_ = VK_NULL_HANDLE; }
 
     if (renderTarget_) {
         renderTarget_->destroy(device, allocator);

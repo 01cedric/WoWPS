@@ -104,7 +104,7 @@ bool parseMonsterMoveSplineBody(
     // Determine compressed vs uncompressed
     uint32_t uncompMask = useTbcUncompressedMask
         ? SplineFlag::UNCOMPRESSED_MASK_TBC
-        : (wotlk ? SplineFlagWotlk::UNCOMPRESSED_MASK
+        : (wotlk ? SplineFlagWotlk::MONSTER_MOVE_UNCOMPRESSED_MASK
                  : SplineFlag::UNCOMPRESSED_MASK);
     bool uncompressed = (splineFlags & uncompMask) != 0;
 
@@ -161,11 +161,11 @@ bool parseMonsterMoveFacing(network::Packet& packet, MonsterMoveData& data, bool
     }
 
     if (data.moveType == 2) {
-        // FacingSpot - a point to look at, which nothing here needs; read past.
+        // FacingSpot - the point to look at (SMSG_MONSTER_MOVE_TRANSPORT turns its mover toward it).
         if (!packet.hasRemaining(12)) return false;
-        packet.readFloat();
-        packet.readFloat();
-        packet.readFloat();
+        data.facingSpotX = packet.readFloat();
+        data.facingSpotY = packet.readFloat();
+        data.facingSpotZ = packet.readFloat();
     } else if (data.moveType == 3) {
         // FacingTarget
         if (!packet.hasRemaining(8)) return false;
@@ -398,21 +398,16 @@ bool parseWotlkMoveUpdateSpline(
     // Save position before WotLK spline header for fallback
     size_t beforeSplineHeader = packet.getReadPos();
 
-    // Try 1: WotLK format (durationMod+durationModNext+[ANIMATION]+vertAccel+effectStart+points)
-    // Some servers (ChromieCraft) always write vertAccel+effectStart unconditionally.
+    // Try 1: AzerothCore 4e80596 Movement::PacketBuilder::WriteCreate - float duration_mod, float
+    // duration_mod_next, float vertical_acceleration, int32 effect_start_time, uint32 nodes, nodes x Vector3,
+    // uint8 mode, Vector3 final destination, whatever the spline flags. 4.1894: this put an animation byte
+    // and time between the duration mods and the acceleration whenever ANIMATION was set, which WriteCreate
+    // never writes; that layout stays as the last fallback below, for other servers.
     bool splineParsed = false;
     if (bytesAvailable(8)) {
         /*float durationMod =*/ packet.readFloat();
         /*float durationModNext =*/ packet.readFloat();
         bool wotlkOk = true;
-        if (out.splineFlags & SplineFlagWotlk::ANIMATION) {
-            if (!bytesAvailable(5)) { wotlkOk = false; }
-            else {
-                out.hasAnimation = true;
-                out.animationType = packet.readUInt8();
-                out.animationStartTime = packet.readUInt32();
-            }
-        }
         // Unconditional vertAccel+effectStart (ChromieCraft/some AzerothCore builds)
         if (wotlkOk) {
             if (!bytesAvailable(8)) { wotlkOk = false; }

@@ -1,3 +1,5 @@
+#include "rendering/world_visibility.hpp"
+#include "rendering/terrain_layer_plan.hpp"
 #include "rendering/stream_load_timing.hpp"
 #include "rendering/terrain_vertex.hpp"
 #include "rendering/shadow_params.hpp"
@@ -26,7 +28,7 @@ namespace rendering {
 
 // Matches set 1 binding 7 in terrain.frag.glsl
 struct TerrainParamsUBO {
-    int32_t layerCount;
+    int32_t packedAlpha;
     int32_t hasLayer1;
     int32_t hasLayer2;
     int32_t hasLayer3;
@@ -110,6 +112,102 @@ bool TerrainRenderer::buildMainPassPipelines(VkDevice device,
     return true;
 }
 
+bool TerrainRenderer::buildDistantPipeline(VkDevice device) {
+    destroy(device, distantPipeline_);
+    VkShaderModule vert, frag;
+    if (!vert.loadFromFile(device, "assets/shaders/distant_terrain.vert.spv") ||
+        !frag.loadFromFile(device, "assets/shaders/distant_terrain.frag.spv")) {
+        vert.destroy();
+        frag.destroy();
+        LOG_WARNING("TerrainRenderer: distant terrain shaders missing; no WDL far terrain");
+        return false;
+    }
+    const VkVertexInputBindingDescription binding = perVertexBinding(sizeof(DistantTerrainVertex));
+    const std::vector<VkVertexInputAttributeDescription> attrs = {
+        {.location = 0, .binding = 0, .format = VK_FORMAT_R32G32B32_SFLOAT,
+         .offset = static_cast<uint32_t>(offsetof(DistantTerrainVertex, position))},
+        {.location = 1, .binding = 0, .format = VK_FORMAT_R32G32B32_SFLOAT,
+         .offset = static_cast<uint32_t>(offsetof(DistantTerrainVertex, normal))},
+    };
+    distantPipeline_ = PipelineBuilder()
+        .setShaders(vert.stageInfo(VK_SHADER_STAGE_VERTEX_BIT), frag.stageInfo(VK_SHADER_STAGE_FRAGMENT_BIT))
+        .setVertexInput({binding}, attrs)
+        .setTopology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST)
+        .setRasterization(VK_POLYGON_MODE_FILL, VK_CULL_MODE_NONE)
+        .setDepthTest(true, true, VK_COMPARE_OP_LESS_OR_EQUAL)
+        .setColorBlendAttachment(PipelineBuilder::blendDisabled())
+        .setMultisample(vkCtx->getMsaaSamples())
+        .setLayout(pipelineLayout)
+        .setRenderPass(vkCtx->getImGuiRenderPass())
+        .setDynamicStates(viewportAndScissorDynamic())
+        .build(device, vkCtx->getPipelineCache());
+    vert.destroy();
+    frag.destroy();
+    return distantPipeline_ != VK_NULL_HANDLE;
+}
+
+void TerrainRenderer::clearDistantTerrain() {
+    distantTiles_.clear();
+    distantTilesDrawn_ = 0;
+    if (!vkCtx) return;
+    AllocatedBuffer vb = distantVB_, ib = distantIB_;
+    distantVB_ = {};
+    distantIB_ = {};
+    if (!vb.buffer && !ib.buffer) return;
+    // Frames in flight may still read them.
+    VmaAllocator allocator = vkCtx->getAllocator();
+    vkCtx->deferAfterAllFrameFences([allocator, vb, ib]() mutable {
+        destroyBuffer(allocator, vb);
+        destroyBuffer(allocator, ib);
+    });
+}
+
+void TerrainRenderer::setDistantTerrain(const pipeline::WDLTerrain& wdl) {
+    clearDistantTerrain();
+    if (!vkCtx || !wdl.loaded || wdl.tileCount() == 0) return;
+    DistantTerrainMesh mesh = buildDistantTerrainMesh(wdl);
+    if (mesh.vertices.empty() || mesh.indices.empty()) return;
+    distantVB_ = uploadBuffer(*vkCtx, mesh.vertices.data(),
+                              mesh.vertices.size() * sizeof(DistantTerrainVertex), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+    distantIB_ = uploadBuffer(*vkCtx, mesh.indices.data(),
+                              mesh.indices.size() * sizeof(uint32_t), VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+    if (!distantVB_.buffer || !distantIB_.buffer) {
+        LOG_WARNING("TerrainRenderer: WDL far terrain upload failed");
+        clearDistantTerrain();
+        return;
+    }
+    distantTiles_ = std::move(mesh.tiles);
+    LOG_INFO("TerrainRenderer: WDL far terrain ", distantTiles_.size(), " tiles, ",
+             mesh.vertices.size(), " vertices");
+}
+
+void TerrainRenderer::renderDistantTerrain(VkCommandBuffer cmd, const Camera& camera) {
+    distantTilesDrawn_ = 0;
+    if (!distantPipeline_ || distantTiles_.empty() || !distantVB_.buffer || !distantIB_.buffer) return;
+    residentTileScratch_.clear();
+    for (const auto& chunk : chunks)
+        if (chunk.tileX >= 0 && chunk.tileY >= 0) residentTileScratch_.insert(chunk.tileY * 64 + chunk.tileX);
+    Frustum frustum;
+    frustum.extractFromMatrix(camera.getProjectionMatrix() * camera.getViewMatrix());
+    const glm::vec3 camPos = camera.getPosition();
+    bool bound = false;
+    for (const auto& tile : distantTiles_) {
+        if (residentTileScratch_.count(tile.y * 64 + tile.x)) continue;
+        if (!distantTileVisible(tile, camPos, maxViewDistance_)) continue;
+        const glm::vec3 center = (tile.boundsMin + tile.boundsMax) * 0.5f;
+        if (!frustum.intersectsSphere(center, glm::length(tile.boundsMax - center))) continue;
+        if (!bound) {
+            countedCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, distantPipeline_);
+            VkDeviceSize offset = 0;
+            vkCmdBindVertexBuffers(cmd, 0, 1, &distantVB_.buffer, &offset);
+            vkCmdBindIndexBuffer(cmd, distantIB_.buffer, 0, VK_INDEX_TYPE_UINT32);
+            bound = true;
+        }
+        vkCmdDrawIndexed(cmd, tile.indexCount, 1, tile.firstIndex, 0, 0);
+        ++distantTilesDrawn_;
+    }
+}
+
 bool TerrainRenderer::initialize(VkContext* ctx, VkDescriptorSetLayout perFrameLayout,
                                   pipeline::AssetManager* assets) {
     vkCtx = ctx;
@@ -126,7 +224,8 @@ bool TerrainRenderer::initialize(VkContext* ctx, VkDescriptorSetLayout perFrameL
     // --- Create material descriptor set layout (set 1) ---
     // bindings 0-6: combined image samplers (base + 3 layer + 3 alpha)
     // binding 7: uniform buffer (TerrainParams)
-    std::vector<VkDescriptorSetLayoutBinding> materialBindings(8);
+    // binding 8: combined image sampler (MCSH baked shadow)
+    std::vector<VkDescriptorSetLayoutBinding> materialBindings(9);
     for (uint32_t i = 0; i < 7; i++) {
         materialBindings[i] = {};
         materialBindings[i].binding = i;
@@ -139,6 +238,11 @@ bool TerrainRenderer::initialize(VkContext* ctx, VkDescriptorSetLayout perFrameL
     materialBindings[7].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
     materialBindings[7].descriptorCount = 1;
     materialBindings[7].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    materialBindings[8] = {};
+    materialBindings[8].binding = 8;
+    materialBindings[8].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    materialBindings[8].descriptorCount = 1;
+    materialBindings[8].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
 
     materialSetLayout = createDescriptorSetLayout(device, materialBindings);
     if (!materialSetLayout) {
@@ -148,7 +252,7 @@ bool TerrainRenderer::initialize(VkContext* ctx, VkDescriptorSetLayout perFrameL
 
     // --- Create descriptor pool ---
     VkDescriptorPoolSize poolSizes[] = {
-        { .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = MAX_MATERIAL_SETS * 7 },
+        { .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = MAX_MATERIAL_SETS * 8 },
         { .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = MAX_MATERIAL_SETS },
     };
 
@@ -159,7 +263,7 @@ bool TerrainRenderer::initialize(VkContext* ctx, VkDescriptorSetLayout perFrameL
     poolInfo.poolSizeCount = 2;
     poolInfo.pPoolSizes = poolSizes;
 
-    if (vkCreateDescriptorPool(device, &poolInfo, nullptr, &materialDescPool) != VK_SUCCESS) {
+    if (trackedVkCreateDescriptorPool(device, &poolInfo, nullptr, &materialDescPool) != VK_SUCCESS) {
         LOG_ERROR("TerrainRenderer: failed to create descriptor pool");
         return false;
     }
@@ -194,6 +298,7 @@ bool TerrainRenderer::initialize(VkContext* ctx, VkDescriptorSetLayout perFrameL
         fragShader.destroy();
         return false;
     }
+    buildDistantPipeline(device);  // optional: without it there is simply no far terrain
 
     vertShader.destroy();
     fragShader.destroy();
@@ -234,7 +339,7 @@ bool TerrainRenderer::initialize(VkContext* ctx, VkDescriptorSetLayout perFrameL
         vbAllocCI.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
         vbAllocCI.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
         VmaAllocationInfo vbInfo{};
-        if (vmaCreateBuffer(allocator, &vbCI, &vbAllocCI,
+        if (trackedVmaCreateBuffer(allocator, &vbCI, &vbAllocCI,
                 &megaVB_, &megaVBAlloc_, &vbInfo) == VK_SUCCESS) {
             megaVBMapped_ = vbInfo.pMappedData;
         } else {
@@ -250,7 +355,7 @@ bool TerrainRenderer::initialize(VkContext* ctx, VkDescriptorSetLayout perFrameL
         ibAllocCI.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
         ibAllocCI.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
         VmaAllocationInfo ibInfo{};
-        if (vmaCreateBuffer(allocator, &ibCI, &ibAllocCI,
+        if (trackedVmaCreateBuffer(allocator, &ibCI, &ibAllocCI,
                 &megaIB_, &megaIBAlloc_, &ibInfo) == VK_SUCCESS) {
             megaIBMapped_ = ibInfo.pMappedData;
         } else {
@@ -267,7 +372,7 @@ bool TerrainRenderer::initialize(VkContext* ctx, VkDescriptorSetLayout perFrameL
         indAllocCI.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
         indAllocCI.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
         VmaAllocationInfo indInfo{};
-        if (vmaCreateBuffer(allocator, &indCI, &indAllocCI,
+        if (trackedVmaCreateBuffer(allocator, &indCI, &indAllocCI,
                 &indirectBuffer_, &indirectAlloc_, &indInfo) == VK_SUCCESS) {
             indirectMapped_ = indInfo.pMappedData;
         } else {
@@ -304,6 +409,7 @@ void TerrainRenderer::recreatePipelines() {
     }
 
     buildMainPassPipelines(device, vertShader, fragShader);
+    buildDistantPipeline(device);
 
     vertShader.destroy();
     fragShader.destroy();
@@ -319,6 +425,7 @@ void TerrainRenderer::shutdown() {
     vkDeviceWaitIdle(device);
 
     clear();
+    clearDistantTerrain();
     // clear() defers chunk destruction, and no further frames will run to drain
     // the queue - so run it now, while the descriptor pools those lambdas free
     // sets from are still alive. Without this every resident chunk's vertex and
@@ -343,6 +450,7 @@ void TerrainRenderer::shutdown() {
 
     destroy(device, pipeline);
     destroy(device, wireframePipeline);
+    destroy(device, distantPipeline_);
     destroy(device, pipelineLayout);
     destroy(device, materialDescPool);
     destroy(device, materialSetLayout);
@@ -353,9 +461,9 @@ void TerrainRenderer::shutdown() {
     destroyShadowParamsSet(device, allocator, shadowParams_);
 
     // Destroy mega buffers and indirect draw buffer
-    if (megaVB_) { vmaDestroyBuffer(allocator, megaVB_, megaVBAlloc_); megaVB_ = VK_NULL_HANDLE; megaVBAlloc_ = VK_NULL_HANDLE; megaVBMapped_ = nullptr; }
-    if (megaIB_) { vmaDestroyBuffer(allocator, megaIB_, megaIBAlloc_); megaIB_ = VK_NULL_HANDLE; megaIBAlloc_ = VK_NULL_HANDLE; megaIBMapped_ = nullptr; }
-    if (indirectBuffer_) { vmaDestroyBuffer(allocator, indirectBuffer_, indirectAlloc_); indirectBuffer_ = VK_NULL_HANDLE; indirectAlloc_ = VK_NULL_HANDLE; indirectMapped_ = nullptr; }
+    if (megaVB_) { trackedVmaDestroyBuffer(allocator, megaVB_, megaVBAlloc_); megaVB_ = VK_NULL_HANDLE; megaVBAlloc_ = VK_NULL_HANDLE; megaVBMapped_ = nullptr; }
+    if (megaIB_) { trackedVmaDestroyBuffer(allocator, megaIB_, megaIBAlloc_); megaIB_ = VK_NULL_HANDLE; megaIBAlloc_ = VK_NULL_HANDLE; megaIBMapped_ = nullptr; }
+    if (indirectBuffer_) { trackedVmaDestroyBuffer(allocator, indirectBuffer_, indirectAlloc_); indirectBuffer_ = VK_NULL_HANDLE; indirectAlloc_ = VK_NULL_HANDLE; indirectMapped_ = nullptr; }
     megaVBUsed_ = 0;
     megaIBUsed_ = 0;
 
@@ -496,12 +604,33 @@ void TerrainRenderer::bindChunkTextures(TerrainChunkGPU& gpuChunk,
                                         const pipeline::ChunkMesh& chunk,
                                         const std::vector<std::string>& texturePaths,
                                         int tileX, int tileY, int chunkX, int chunkY) {
+    // MCSH: lit chunks (no map, or an all-zero one) share the 1x1 zero texture;
+    // the rest go through the same content-deduplicated mask cache as alpha.
+    gpuChunk.shadowTexture = transparentAlphaTexture.get();
+    if (std::any_of(chunk.shadowData.begin(), chunk.shadowData.end(), [](uint8_t v) { return v != 0; })) {
+#ifdef WOWEE_PS4
+        gpuChunk.shadowTexture = createAlphaTexture(TerrainAlphaCache<VkTexture>::normalize(chunk.shadowData));
+#else
+        gpuChunk.shadowTexture = createAlphaTexture(chunk.shadowData);
+#endif
+    }
+
     if (chunk.layers.empty()) {
         gpuChunk.baseTexture = whiteTexture.get();
         return;
     }
 
-    uint32_t baseTexId = chunk.layers[0].textureId;
+    const size_t limit = std::min<size_t>(4, chunk.layers.size());
+#ifdef WOWEE_PS4
+    TerrainLayerPlan plan;
+    for (unsigned i = 1; i < limit; ++i) plan.append(i, chunk.layers[i].alphaData);
+    const auto& sources = plan.sources;
+    gpuChunk.layerCount = static_cast<int>(plan.overlays);
+#else
+    constexpr unsigned sources[] = {0, 1, 2, 3};
+    gpuChunk.layerCount = static_cast<int>(limit - 1);
+#endif
+    uint32_t baseTexId = chunk.layers[sources[0]].textureId;
     if (baseTexId < texturePaths.size()) {
         gpuChunk.baseTexture = loadTexture(texturePaths[baseTexId]);
     } else {
@@ -511,17 +640,9 @@ void TerrainRenderer::bindChunkTextures(TerrainChunkGPU& gpuChunk,
         gpuChunk.baseTexture = whiteTexture.get();
     }
 
-    // Layer 0 is the base, so the three blended layers are 1..3.
-#ifdef WOWEE_PS4
-    std::array<TerrainAlphaCache<VkTexture>::Mask, 3> alphaMasks{};
-    std::array<bool, 3> alphaNeedsImage{};
-    std::array<bool, 3> alphaTransparent{};
-    size_t nonTrivialAlphaCount = 0;
-#endif
-    for (size_t i = 1; i < chunk.layers.size() && i < 4; i++) {
+    for (int li = 0; li < gpuChunk.layerCount; ++li) {
+        const auto i = sources[li + 1];
         const auto& layer = chunk.layers[i];
-        int li = static_cast<int>(i) - 1;
-
         VkTexture* layerTex = whiteTexture.get();
         if (layer.textureId < texturePaths.size()) {
             layerTex = loadTexture(texturePaths[layer.textureId]);
@@ -533,19 +654,7 @@ void TerrainRenderer::bindChunkTextures(TerrainChunkGPU& gpuChunk,
         }
         gpuChunk.layerTextures[li] = layerTex;
 
-#ifdef WOWEE_PS4
-        // Normalise once. Completely opaque/transparent masks use the shared
-        // 1x1 fallbacks; only authored gradients need a GPU image.
-        if (!layer.alphaData.empty()) {
-            alphaMasks[li] = TerrainAlphaCache<VkTexture>::normalize(layer.alphaData);
-            const bool opaque = TerrainAlphaCache<VkTexture>::opaque(alphaMasks[li]);
-            const bool transparent = !opaque && std::all_of(
-                alphaMasks[li].begin(), alphaMasks[li].end(), [](uint8_t v) { return v == 0; });
-            alphaTransparent[li] = transparent;
-            alphaNeedsImage[li] = !opaque && !transparent;
-            if (alphaNeedsImage[li]) ++nonTrivialAlphaCount;
-        }
-#else
+#ifndef WOWEE_PS4
         // A layer with no alpha map covers everything under it.
         VkTexture* alphaTex = opaqueAlphaTexture.get();
         if (!layer.alphaData.empty()) {
@@ -553,57 +662,20 @@ void TerrainRenderer::bindChunkTextures(TerrainChunkGPU& gpuChunk,
         }
         gpuChunk.alphaTextures[li] = alphaTex;
 #endif
-        gpuChunk.layerCount = static_cast<int>(i);
     }
-
 #ifdef WOWEE_PS4
-    // The expensive hardware path is two/three small images per chunk, not
-    // their 4 KiB payload. Pack them into one RGBA allocation and expose each
-    // channel through an image-view swizzle. One non-trivial mask keeps the
-    // existing R8 cache path because it is already one allocation and uses a
-    // quarter of the pixel storage.
-    bool packed = false;
-    if (nonTrivialAlphaCount >= 2) {
-        packed = createPackedAlphaTexture(gpuChunk, alphaMasks, alphaNeedsImage);
-    }
-    for (int li = 0; li < 3; ++li) {
-        if (alphaTransparent[li]) {
-            gpuChunk.alphaTextures[li] = transparentAlphaTexture.get();
-            continue;
-        }
-        if (!alphaNeedsImage[li]) {
-            gpuChunk.alphaTextures[li] = opaqueAlphaTexture.get();
-            continue;
-        }
-        if (packed && gpuChunk.alphaPackViews[li] != VK_NULL_HANDLE) {
-            // writeMaterialDescriptors uses the packed view directly.
-            gpuChunk.alphaTextures[li] = nullptr;
-            continue;
-        }
-        gpuChunk.alphaTextures[li] = createAlphaTexture(alphaMasks[li]);
-    }
+    if (plan.overlays >= 2 && createPackedAlphaTexture(gpuChunk, plan)) return;
+    // Includes the allocation failure path. Keep separate R8 bindings valid.
+    for (unsigned li = 0; li < plan.overlays; ++li)
+        gpuChunk.alphaTextures[li] = createAlphaTexture(plan.masks[li]);
 #endif
 }
 
 #ifdef WOWEE_PS4
-bool TerrainRenderer::createPackedAlphaTexture(
-    TerrainChunkGPU& gpuChunk,
-    const std::array<TerrainAlphaCache<VkTexture>::Mask, 3>& masks,
-    const std::array<bool, 3>& packed) {
-    if (!vkCtx) return false;
-
-    // Interleave three authored R8 masks into RGB. A stays opaque and is not
-    // sampled. 64x64 RGBA is 16 KiB: slightly larger than three raw R8 masks,
-    // but one image allocation instead of three is what removes the PS4 CPU
-    // spike measured in 2.06.
-    std::array<uint8_t, 64 * 64 * 4> pixels{};
-    for (size_t p = 0; p < 64u * 64u; ++p) {
-        pixels[p * 4 + 0] = packed[0] ? masks[0][p] : 255;
-        pixels[p * 4 + 1] = packed[1] ? masks[1][p] : 255;
-        pixels[p * 4 + 2] = packed[2] ? masks[2][p] : 255;
-        pixels[p * 4 + 3] = 255;
-    }
-
+bool TerrainRenderer::createPackedAlphaTexture(TerrainChunkGPU& gpuChunk, const TerrainLayerPlan& plan) {
+    if (!vkCtx || plan.overlays < 2) return false;
+    std::array<uint8_t, 64 * 64 * 4> pixels;
+    plan.interleave(pixels);
     auto texture = std::make_unique<VkTexture>();
     if (!texture->upload(*vkCtx, pixels.data(), 64, 64,
                          VK_FORMAT_R8G8B8A8_UNORM, false)) {
@@ -614,37 +686,6 @@ bool TerrainRenderer::createPackedAlphaTexture(
         return false;
     }
 
-    const VkComponentSwizzle channels[3] = {
-        VK_COMPONENT_SWIZZLE_R,
-        VK_COMPONENT_SWIZZLE_G,
-        VK_COMPONENT_SWIZZLE_B,
-    };
-    VkImageView views[3] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
-    for (int li = 0; li < 3; ++li) {
-        if (!packed[li]) continue;
-        VkImageViewCreateInfo info{};
-        info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-        info.image = texture->getImage();
-        info.viewType = VK_IMAGE_VIEW_TYPE_2D;
-        info.format = VK_FORMAT_R8G8B8A8_UNORM;
-        info.components.r = channels[li];
-        info.components.g = VK_COMPONENT_SWIZZLE_ZERO;
-        info.components.b = VK_COMPONENT_SWIZZLE_ZERO;
-        info.components.a = VK_COMPONENT_SWIZZLE_ONE;
-        info.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-        info.subresourceRange.baseMipLevel = 0;
-        info.subresourceRange.levelCount = 1;
-        info.subresourceRange.baseArrayLayer = 0;
-        info.subresourceRange.layerCount = 1;
-        if (vkCreateImageView(vkCtx->getDevice(), &info, nullptr, &views[li]) != VK_SUCCESS) {
-            for (VkImageView view : views)
-                if (view) vkDestroyImageView(vkCtx->getDevice(), view, nullptr);
-            return false;
-        }
-    }
-
-    gpuChunk.alphaPackSampler = texture->getSampler();
-    for (int li = 0; li < 3; ++li) gpuChunk.alphaPackViews[li] = views[li];
     gpuChunk.alphaPackTexture = std::move(texture);
     return true;
 }
@@ -652,7 +693,9 @@ bool TerrainRenderer::createPackedAlphaTexture(
 
 bool TerrainRenderer::createChunkParamsUBO(TerrainChunkGPU& gpuChunk) {
     TerrainParamsUBO params{};
-    params.layerCount = gpuChunk.layerCount;
+#ifdef WOWEE_PS4
+    params.packedAlpha = gpuChunk.alphaPackTexture ? 1 : 0;
+#endif
     params.hasLayer1 = gpuChunk.layerCount >= 1 ? 1 : 0;
     params.hasLayer2 = gpuChunk.layerCount >= 2 ? 1 : 0;
     params.hasLayer3 = gpuChunk.layerCount >= 3 ? 1 : 0;
@@ -670,7 +713,7 @@ bool TerrainRenderer::createChunkParamsUBO(TerrainChunkGPU& gpuChunk) {
     // Check the return value - a null UBO handle would leave the GPU reading
     // from an invalid descriptor, crashing the driver under memory pressure
     // rather than losing one chunk.
-    if (vmaCreateBuffer(vkCtx->getAllocator(), &bufCI, &allocCI,
+    if (trackedVmaCreateBuffer(vkCtx->getAllocator(), &bufCI, &allocCI,
                         &gpuChunk.paramsUBO, &gpuChunk.paramsAlloc, &mapInfo) != VK_SUCCESS) {
         return false;
     }
@@ -690,6 +733,38 @@ TerrainChunkGPU TerrainRenderer::uploadChunk(const pipeline::ChunkMesh& chunk) {
     gpuChunk.indexCount = static_cast<uint32_t>(chunk.indices.size());
     gpuChunk.vertexCount = static_cast<uint32_t>(chunk.vertices.size());
 
+#ifdef WOWEE_PS4
+    // Store absolute indices once. Both the material pass and the shadow
+    // pass can then bind the same geometry with a zero vertex offset.
+    const auto verts = gpuChunk.vertexCount;
+    const auto indices = gpuChunk.indexCount;
+    if (megaVBMapped_ && megaIBMapped_ && megaVB_ && megaIB_ &&
+        verts && indices && verts <= MEGA_VB_MAX_VERTS - megaVBUsed_ &&
+        indices <= MEGA_IB_MAX_INDICES - megaIBUsed_) {
+        auto* dst = static_cast<uint32_t*>(megaIBMapped_) + megaIBUsed_;
+        for (uint32_t i = 0; i < indices; ++i) {
+            if (chunk.indices[i] >= verts) return {};
+            dst[i] = megaVBUsed_ + chunk.indices[i];
+        }
+        const VkDeviceSize vbOffset = VkDeviceSize(megaVBUsed_) * sizeof(pipeline::TerrainVertex);
+        const VkDeviceSize vbBytes = VkDeviceSize(verts) * sizeof(pipeline::TerrainVertex);
+        std::memcpy(static_cast<unsigned char*>(megaVBMapped_) + vbOffset,
+                    chunk.vertices.data(), vbBytes);
+        const auto allocator = vkCtx->getAllocator();
+        if (vmaFlushAllocation(allocator, megaVBAlloc_, vbOffset, vbBytes) == VK_SUCCESS &&
+            vmaFlushAllocation(allocator, megaIBAlloc_, VkDeviceSize(megaIBUsed_) * sizeof(uint32_t),
+                               VkDeviceSize(indices) * sizeof(uint32_t)) == VK_SUCCESS) {
+            // Borrow renderer handles. Only private buffers carry allocations.
+            gpuChunk.vertexBuffer = megaVB_;
+            gpuChunk.indexBuffer = megaIB_;
+            gpuChunk.megaBaseVertex = 0;
+            gpuChunk.megaFirstIndex = megaIBUsed_;
+            megaVBUsed_ += verts;
+            megaIBUsed_ += indices;
+            return gpuChunk;
+        }
+    }
+#endif
     VkDeviceSize vbSize = chunk.vertices.size() * sizeof(pipeline::TerrainVertex);
     AllocatedBuffer vb = uploadBuffer(*vkCtx, chunk.vertices.data(), vbSize,
         VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
@@ -702,6 +777,7 @@ TerrainChunkGPU TerrainRenderer::uploadChunk(const pipeline::ChunkMesh& chunk) {
     gpuChunk.indexBuffer = ib.buffer;
     gpuChunk.indexAlloc = ib.allocation;
 
+#ifndef WOWEE_PS4
     // Also copy into mega buffers for indirect drawing
     uint32_t vertCount = static_cast<uint32_t>(chunk.vertices.size());
     uint32_t idxCount = static_cast<uint32_t>(chunk.indices.size());
@@ -721,6 +797,7 @@ TerrainChunkGPU TerrainRenderer::uploadChunk(const pipeline::ChunkMesh& chunk) {
         megaIBUsed_ += idxCount;
     }
 
+#endif
     return gpuChunk;
 }
 
@@ -922,7 +999,7 @@ VkDescriptorSet TerrainRenderer::allocateMaterialSet() {
     allocInfo.pSetLayouts = &materialSetLayout;
 
     VkDescriptorSet set = VK_NULL_HANDLE;
-    if (vkAllocateDescriptorSets(vkCtx->getDevice(), &allocInfo, &set) != VK_SUCCESS) {
+    if (trackedVkAllocateDescriptorSets(vkCtx->getDevice(), &allocInfo, &set) != VK_SUCCESS) {
         static uint64_t failCount = 0;
         ++failCount;
         if (failCount <= 8 || (failCount % 256) == 0) {
@@ -950,7 +1027,8 @@ bool TerrainRenderer::writeMaterialDescriptors(VkDescriptorSet set, const Terrai
     const auto pick = [&](VkTexture* wanted, VkTexture* fallback) {
         return sampleable(wanted) ? wanted : fallback;
     };
-    if (!sampleable(white) || !sampleable(opaque)) {
+    // The zero mask is the MCSH fallback: white or opaque there would read as full shadow.
+    if (!sampleable(white) || !sampleable(opaque) || !sampleable(transparentAlphaTexture.get())) {
         // The fallbacks themselves are gone, so there is nothing safe to write.
         // The caller drops the chunk: a hole in the ground costs a view of one
         // tile, and a null image view costs the device.
@@ -963,21 +1041,15 @@ bool TerrainRenderer::writeMaterialDescriptors(VkDescriptorSet set, const Terrai
         return false;
     }
 
-    VkDescriptorImageInfo imageInfos[7];
+    VkDescriptorImageInfo imageInfos[8];
     imageInfos[0] = pick(chunk.baseTexture, white)->descriptorInfo();
     for (int i = 0; i < 3; i++) {
         imageInfos[1 + i] = pick(chunk.layerTextures[i], white)->descriptorInfo();
+        VkTexture* mask = chunk.alphaTextures[i];
 #ifdef WOWEE_PS4
-        if (chunk.alphaPackViews[i] != VK_NULL_HANDLE && chunk.alphaPackSampler != VK_NULL_HANDLE) {
-            imageInfos[4 + i] = {};
-            imageInfos[4 + i].sampler = chunk.alphaPackSampler;
-            imageInfos[4 + i].imageView = chunk.alphaPackViews[i];
-            imageInfos[4 + i].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        } else
+        if (i == 0 && chunk.alphaPackTexture) mask = chunk.alphaPackTexture.get();
 #endif
-        {
-            imageInfos[4 + i] = pick(chunk.alphaTextures[i], opaque)->descriptorInfo();
-        }
+        imageInfos[4 + i] = pick(mask, opaque)->descriptorInfo();
     }
 
     VkDescriptorBufferInfo bufInfo{};
@@ -985,7 +1057,9 @@ bool TerrainRenderer::writeMaterialDescriptors(VkDescriptorSet set, const Terrai
     bufInfo.offset = 0;
     bufInfo.range = sizeof(TerrainParamsUBO);
 
-    VkWriteDescriptorSet writes[8] = {};
+    imageInfos[7] = pick(chunk.shadowTexture, transparentAlphaTexture.get())->descriptorInfo();
+
+    VkWriteDescriptorSet writes[9] = {};
     for (int i = 0; i < 7; i++) {
         writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         writes[i].dstSet = set;
@@ -1000,8 +1074,14 @@ bool TerrainRenderer::writeMaterialDescriptors(VkDescriptorSet set, const Terrai
     writes[7].descriptorCount = 1;
     writes[7].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
     writes[7].pBufferInfo = &bufInfo;
+    writes[8].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[8].dstSet = set;
+    writes[8].dstBinding = 8;
+    writes[8].descriptorCount = 1;
+    writes[8].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    writes[8].pImageInfo = &imageInfos[7];
 
-    vkUpdateDescriptorSets(vkCtx->getDevice(), 8, writes, 0, nullptr);
+    vkUpdateDescriptorSets(vkCtx->getDevice(), 9, writes, 0, nullptr);
     return true;
 }
 
@@ -1041,9 +1121,9 @@ void TerrainRenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, c
     }
 
     VkPipeline activePipeline = (wireframe && wireframePipeline) ? wireframePipeline : pipeline;
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, activePipeline);
+    countedCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, activePipeline);
 
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout,
+    countedCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout,
                              0, 1, &perFrameSet, 0, nullptr);
 
     GPUPushConstants push{};
@@ -1091,8 +1171,15 @@ void TerrainRenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, c
             culledChunks++;
             continue;
         }
+#ifdef WOWEE_PS4
+        if (worldVisibility.owner && worldVisibility.hiddenSphere(chunk.boundingSphereCenter,chunk.boundingSphereRadius)) {
+            ++worldVisibility.rejectedChunks;
+            ++culledChunks;
+            continue;
+        }
+#endif
 
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout,
+        countedCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout,
                                  1, 1, &chunk.materialSet, 0, nullptr);
 
         if (useMegaBuffers && chunk.megaBaseVertex >= 0) {
@@ -1108,20 +1195,22 @@ void TerrainRenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, c
                 vkCmdBindIndexBuffer(cmd, megaIB_, 0, VK_INDEX_TYPE_UINT32);
                 megaBuffersBound = true;
             }
-            vkCmdDrawIndexed(cmd, chunk.indexCount, 1,
+            countedCmdDrawIndexed(cmd, chunk.indexCount, 1,
                              chunk.megaFirstIndex, chunk.megaBaseVertex, 0);
         } else {
             // Fallback: per-chunk VB/IB bind + direct draw
             VkDeviceSize offset = 0;
             vkCmdBindVertexBuffers(cmd, 0, 1, &chunk.vertexBuffer, &offset);
             vkCmdBindIndexBuffer(cmd, chunk.indexBuffer, 0, VK_INDEX_TYPE_UINT32);
-            vkCmdDrawIndexed(cmd, chunk.indexCount, 1, 0, 0, 0);
+            countedCmdDrawIndexed(cmd, chunk.indexCount, 1, 0, 0, 0);
             megaBuffersBound = false;
         }
         renderedChunks++;
         if (distSq > furthestDrawnSq_) furthestDrawnSq_ = distSq;
     }
 
+    // WDL far terrain for every tile whose ADT is not resident.
+    if (!wireframe) renderDistantTerrain(cmd, camera);
 }
 
 bool TerrainRenderer::initializeShadow(VkRenderPass shadowRenderPass) {
@@ -1197,8 +1286,8 @@ void TerrainRenderer::renderShadow(VkCommandBuffer cmd, const glm::mat4& lightSp
     Frustum lightFrustum;
     lightFrustum.extractFromMatrix(lightSpaceMatrix);
 
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowPipeline_);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowPipelineLayout_,
+    countedCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowPipeline_);
+    countedCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowPipelineLayout_,
         0, 1, &shadowParams_.set, 0, nullptr);
 
     // Identity model matrix - terrain vertices are already in world space
@@ -1239,6 +1328,20 @@ void TerrainRenderer::renderShadow(VkCommandBuffer cmd, const glm::mat4& lightSp
 
         if (useMegaShadow && chunk.megaBaseVertex >= 0) {
             ++visibleMega;
+#ifdef WOWEE_PS4
+            // A single command with consecutive absolute indices has the
+            // same triangles. Never span culled chunks or a primitive seam.
+            if (indirect && indirectCount && chunk.megaBaseVertex == 0) {
+                auto& last = indirect[indirectCount - 1];
+                if (last.vertexOffset == 0 && last.indexCount % 3 == 0 &&
+                    last.firstIndex + last.indexCount == chunk.megaFirstIndex &&
+                    chunk.indexCount % 3 == 0 && chunk.indexCount <= 65535u &&
+                    last.indexCount <= 65535u - chunk.indexCount) {
+                    last.indexCount += chunk.indexCount;
+                    continue;
+                }
+            }
+#endif
             if (indirect && indirectCount < MAX_INDIRECT_DRAWS) {
                 auto& draw = indirect[indirectCount++];
                 draw.indexCount = chunk.indexCount;
@@ -1251,7 +1354,7 @@ void TerrainRenderer::renderShadow(VkCommandBuffer cmd, const glm::mat4& lightSp
             VkDeviceSize megaOffset = 0;
             vkCmdBindVertexBuffers(cmd, 0, 1, &megaVB_, &megaOffset);
             vkCmdBindIndexBuffer(cmd, megaIB_, 0, VK_INDEX_TYPE_UINT32);
-            vkCmdDrawIndexed(cmd, chunk.indexCount, 1, chunk.megaFirstIndex,
+            countedCmdDrawIndexed(cmd, chunk.indexCount, 1, chunk.megaFirstIndex,
                              chunk.megaBaseVertex, 0);
             ++fallbackDraws;
             continue;
@@ -1260,7 +1363,7 @@ void TerrainRenderer::renderShadow(VkCommandBuffer cmd, const glm::mat4& lightSp
         VkDeviceSize offset = 0;
         vkCmdBindVertexBuffers(cmd, 0, 1, &chunk.vertexBuffer, &offset);
         vkCmdBindIndexBuffer(cmd, chunk.indexBuffer, 0, VK_INDEX_TYPE_UINT32);
-        vkCmdDrawIndexed(cmd, chunk.indexCount, 1, 0, 0, 0);
+        countedCmdDrawIndexed(cmd, chunk.indexCount, 1, 0, 0, 0);
         ++fallbackDraws;
     }
 
@@ -1273,14 +1376,14 @@ void TerrainRenderer::renderShadow(VkCommandBuffer cmd, const glm::mat4& lightSp
         vkCmdBindVertexBuffers(cmd, 0, 1, &megaVB_, &megaOffset);
         vkCmdBindIndexBuffer(cmd, megaIB_, 0, VK_INDEX_TYPE_UINT32);
         if (flush == VK_SUCCESS) {
-            vkCmdDrawIndexedIndirect(cmd, indirectBuffer_, sliceOffset, indirectCount,
+            countedCmdDrawIndexedIndirect(cmd, indirectBuffer_, sliceOffset, indirectCount,
                                      sizeof(VkDrawIndexedIndirectCommand));
         } else {
             // Preserve exact coverage if a host-visible allocation ever reports
             // a flush failure; direct draws use the same gathered arguments.
             for (uint32_t i = 0; i < indirectCount; ++i) {
                 const auto& draw = indirect[i];
-                vkCmdDrawIndexed(cmd, draw.indexCount, draw.instanceCount, draw.firstIndex,
+                countedCmdDrawIndexed(cmd, draw.indexCount, draw.instanceCount, draw.firstIndex,
                                  draw.vertexOffset, draw.firstInstance);
                 ++fallbackDraws;
             }
@@ -1296,17 +1399,14 @@ void TerrainRenderer::renderShadow(VkCommandBuffer cmd, const glm::mat4& lightSp
 }
 
 void TerrainRenderer::removeTile(int tileX, int tileY) {
+    // one destroy pass and one compaction: erasing the tile's 256
+    // chunks one at a time shifted the whole resident chunk vector each time.
     int removed = 0;
-    auto it = chunks.begin();
-    while (it != chunks.end()) {
-        if (it->tileX == tileX && it->tileY == tileY) {
-            destroyChunkGPU(*it);
-            it = chunks.erase(it);
-            removed++;
-        } else {
-            ++it;
-        }
-    }
+    for (auto& chunk : chunks)
+        if (chunk.tileX == tileX && chunk.tileY == tileY) { destroyChunkGPU(chunk); ++removed; }
+    if (removed)
+        chunks.erase(std::remove_if(chunks.begin(), chunks.end(),
+            [&](const auto& chunk) { return chunk.tileX == tileX && chunk.tileY == tileY; }), chunks.end());
     // Also collect masks from failed partial uploads with no published chunk.
     cleanupUnusedAlphaTextures();
     if (removed > 0) {
@@ -1330,6 +1430,7 @@ void TerrainRenderer::cleanupUnusedAlphaTextures() {
         referenced.insert(chunk.baseTexture);
         for (auto* texture : chunk.layerTextures) referenced.insert(texture);
         for (auto* texture : chunk.alphaTextures) referenced.insert(texture);
+        referenced.insert(chunk.shadowTexture);
     }
     const auto orphanAlpha = [&](const auto& item) {
         return item.first.compare(0, 8, "__alpha_") == 0 &&
@@ -1403,9 +1504,9 @@ void TerrainRenderer::destroyChunkGPU(TerrainChunkGPU& chunk) {
 
     // These resources may still be referenced by in-flight command buffers from
     // previous frames. Defer actual destruction until this frame slot is safe.
-    ::VkBuffer vertexBuffer = chunk.vertexBuffer;
+    ::VkBuffer vertexBuffer = chunk.vertexAlloc ? chunk.vertexBuffer : VK_NULL_HANDLE;
     VmaAllocation vertexAlloc = chunk.vertexAlloc;
-    ::VkBuffer indexBuffer = chunk.indexBuffer;
+    ::VkBuffer indexBuffer = chunk.indexAlloc ? chunk.indexBuffer : VK_NULL_HANDLE;
     VmaAllocation indexAlloc = chunk.indexAlloc;
     ::VkBuffer paramsUBO = chunk.paramsUBO;
     VmaAllocation paramsAlloc = chunk.paramsAlloc;
@@ -1414,11 +1515,6 @@ void TerrainRenderer::destroyChunkGPU(TerrainChunkGPU& chunk) {
 
 #ifdef WOWEE_PS4
     VkTexture* alphaPackTexture = chunk.alphaPackTexture.release();
-    std::array<VkImageView, 3> alphaPackViews = {
-        chunk.alphaPackViews[0], chunk.alphaPackViews[1], chunk.alphaPackViews[2]
-    };
-    for (auto& view : chunk.alphaPackViews) view = VK_NULL_HANDLE;
-    chunk.alphaPackSampler = VK_NULL_HANDLE;
 #endif
 
     std::vector<VkTexture*> alphaTextures;
@@ -1439,7 +1535,7 @@ void TerrainRenderer::destroyChunkGPU(TerrainChunkGPU& chunk) {
     vkCtx->deferAfterAllFrameFences([device, allocator, vertexBuffer, vertexAlloc, indexBuffer, indexAlloc,
                                      paramsUBO, paramsAlloc, pool, materialSet, alphaTextures
 #ifdef WOWEE_PS4
-                                     , alphaPackTexture, alphaPackViews
+                                     , alphaPackTexture
 #endif
                                      ]() {
         if (vertexBuffer) {
@@ -1456,7 +1552,7 @@ void TerrainRenderer::destroyChunkGPU(TerrainChunkGPU& chunk) {
         }
         if (materialSet && pool) {
             VkDescriptorSet set = materialSet;
-            vkFreeDescriptorSets(device, pool, 1, &set);
+            trackedVkFreeDescriptorSets(device, pool, 1, &set);
         }
         for (VkTexture* tex : alphaTextures) {
             if (!tex) continue;
@@ -1464,8 +1560,6 @@ void TerrainRenderer::destroyChunkGPU(TerrainChunkGPU& chunk) {
             delete tex;
         }
 #ifdef WOWEE_PS4
-        for (VkImageView view : alphaPackViews)
-            if (view) vkDestroyImageView(device, view, nullptr);
         if (alphaPackTexture) {
             alphaPackTexture->destroy(device, allocator);
             delete alphaPackTexture;

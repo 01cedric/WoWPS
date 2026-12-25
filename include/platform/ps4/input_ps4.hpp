@@ -151,6 +151,14 @@ constexpr Layer padLayerFor(uint32_t buttons, bool textFocus, bool inWorld,
     return Layer::Base;
 }
 
+/// P19 The binding wheel's chord (ui/pad_binding_wheel.hpp): both triggers held. While it is held
+/// in the world over the original interface's bars, the pad layer sends no kBindings row - the
+/// wheel's slots are the D-pad and the face buttons, and none of them may also jump, click, zoom,
+/// turn or press a slot key underneath. The sticks keep walking and looking.
+constexpr bool padBindingWheelChord(uint32_t buttons) {
+    return (buttons & ORBIS_PAD_BUTTON_L2) && (buttons & ORBIS_PAD_BUTTON_R2);
+}
+
 // ---- what the interface tells the pad layer ---------------------------------
 
 /// The display the cursor lives on, in client pixels. Set from the window
@@ -200,8 +208,38 @@ struct PadState {
     float lx = 0.0f, ly = 0.0f;
     float rx = 0.0f, ry = 0.0f;
     float l2 = 0.0f, r2 = 0.0f;   ///< triggers, 0..1
+    /// The first finger across the touchpad, 0 (left edge) .. 1, or -1 when
+    /// no finger is down. Which half a touchpad click was on.
+    float touchX = -1.0f;
 };
 const PadState& padState();
+
+// ---- the built-in mapper for ConsolePort ---------------------------------------
+//
+// While an addon drives the pad the way a PC mapper does (ConsolePort, see
+// addons/consoleport_bridge.hpp), the pad layer is that mapper: in the world,
+// with no text field and no client menu up, kBindings is not consulted; each
+// pad button presses its key from consoleport::kPadKeys, L1/L2 hold left
+// shift/control, L3/R3 are the left/right mouse buttons, the left stick walks
+// as always, and the right stick turns the camera while mouse-look is on and
+// moves the cursor while it is off. Off, the mapping is exactly kBindings.
+
+/// Set every frame by whoever knows whether such an addon is running.
+void setInputExternalMapper(bool enabled);
+bool inputExternalMapper();
+/// MouselookStart / MouselookStop. On by default when the mapper takes over
+/// and whenever the left stick starts walking (ConsolePort's default mouse
+/// event PLAYER_STARTED_MOVING starts mouse-look the same way).
+void setInputMouselook(bool on);
+/// Settings > Controller: the sticks' radial dead zone (0.05..0.40, default
+/// 0.20) and multipliers on the camera and cursor speeds (0.25..3, default 1).
+void setInputStickTuning(float deadzone, float lookSpeed, float cursorSpeed);
+bool inputMouselook();
+
+/// Hold or release a key on behalf of the interface's binding layer (a binding
+/// command the client performs itself, reached through another key). Held
+/// alongside whatever the pad holds, in any mode.
+void setInputBindingHold(SDL_Scancode scancode, bool held);
 
 /// Whether a pad was opened. The ImGui backend advertises a gamepad on it.
 bool padConnected();

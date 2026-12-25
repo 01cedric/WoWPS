@@ -1,0 +1,23 @@
+{
+  "commit": "4e80596cdaa21fa31830522f6f2d7ed8750bfffd",
+  "outputBindings": 146,
+  "outputReferencedSites": 22,
+  "outputTemplates": 13,
+  "repository": "https://github.com/azerothcore/azerothcore-wotlk",
+  "scope": "Pinned server metadata only; original12340 DBC joins and physical PS4 tests not certified",
+  "sourceHashes": {
+    "battleground_template": "2834fff8f0ab8ba1e7787fb1fe60809079963454e7176fbf6cc9cf0dd083cbb9",
+    "battlemaster_entry": "d2516cdd44a8def60cda4aa537880fa229caf9c01b417feb93edbcae5643d85c",
+    "game_graveyard": "bc781a59d4abf8a4fa658ddb989743695150636b27e5926fb03cfc7532f1d074"
+  },
+  "sourceRows": {
+    "battleground_template": 13,
+    "battlemaster_entry": 146,
+    "game_graveyard": 685
+  },
+  "sourceURLs": {
+    "battleground_template": "https://github.com/azerothcore/azerothcore-wotlk/blob/4e80596cdaa21fa31830522f6f2d7ed8750bfffd/data/sql/base/db_world/battleground_template.sql",
+    "battlemaster_entry": "https://github.com/azerothcore/azerothcore-wotlk/blob/4e80596cdaa21fa31830522f6f2d7ed8750bfffd/data/sql/base/db_world/battlemaster_entry.sql",
+    "game_graveyard": "https://github.com/azerothcore/azerothcore-wotlk/blob/4e80596cdaa21fa31830522f6f2d7ed8750bfffd/data/sql/base/db_world/game_graveyard.sql"
+  }
+}

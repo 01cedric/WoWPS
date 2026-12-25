@@ -87,6 +87,24 @@ struct ShadowFrustumFit {
     return fit;
 }
 
+// Bound the intersection of the camera cone and a radial draw distance.
+// At a fixed angle the squared distance from the new center is convex
+// along each ray, so testing the eye and the outer rim covers every point.
+[[nodiscard]] inline ShadowFrustumFit fitRadialShadow(const glm::vec3& eye,
+        const glm::vec3& forward, float fov, float aspect, float nearPlane, float range) {
+    auto prior=fitShadowFrustum(eye,forward,fov,aspect,nearPlane,range);
+    if (!(range>nearPlane) || !(glm::dot(forward,forward)>1.e-12f) ||
+        !(aspect>0.f) || !(fov>0.f && fov<3.f)) return prior;
+    const float t=std::tan(.5f*fov);
+    const float cosine=1.f/std::sqrt(1.f+t*t*(1.f+aspect*aspect));
+    const float shift=range*std::min(cosine,.5f/cosine);
+    const float bound=std::max(shift,std::sqrt(std::max(0.f,range*range+shift*shift-2*range*shift*cosine)));
+    // Leave room for texel snapping, filter footprints and projection jitter.
+    const float radius=bound*1.02f+1.f;
+    if (!(radius<prior.radius)) return prior;
+    return {eye+glm::normalize(forward)*shift,radius};
+}
+
 /**
  * Snap a shadow centre onto the shadow map's own texel grid.
  *

@@ -1,12 +1,17 @@
 #include "game/local_talents.hpp"
 #include "game/local_spell_range.hpp"
 #include "core/application.hpp"
+#include "rendering/channel_beams.hpp" // P19
+#include "game/update_field_table.hpp" // P19
 #include "core/local_form_assets.hpp"
 #include "core/character_intro.hpp"
 #include "game/local_spell_import.hpp"
 #include "core/env_flag.hpp"
 #include "core/character_paths.hpp"
 #include "ui/settings_schema.hpp"
+#include "ui/game_select_screen.hpp"
+#include "core/game_versions.hpp"
+#include "core/config_paths.hpp"
 #include "pipeline/m2_asset_loader.hpp"
 #include "core/coordinates.hpp"
 #include "ui/minimap_projection.hpp"
@@ -20,6 +25,7 @@
 #include "core/ui_screen_callback_handler.hpp"
 #include "game/spell_classification.hpp"
 #include "game/local_realm.hpp"
+#include "game/local_aura_presentation.hpp"
 #include "game/local_world_catalog.hpp"
 #include "game/local_quest_marker.hpp"
 #include "game/quest_handler.hpp"
@@ -37,6 +43,9 @@
 #include "platform/cpu_geometry.hpp"
 #include "rendering/renderer.hpp"
 #include "rendering/vk_context.hpp"
+#if defined(WOWEE_PS4) && defined(__ORBIS__)
+extern "C" int32_t wowpsGetVideoOutCount(VkSwapchainKHR, uint64_t*);
+#endif
 #include "audio/npc_voice_manager.hpp"
 #include "rendering/camera.hpp"
 #include "rendering/camera_controller.hpp"
@@ -67,6 +76,7 @@
 #include "audio/audio_engine.hpp"
 #include "addons/lua_api_registrations.hpp"
 #include "audio/audio_coordinator.hpp"
+#include "audio/combat_sound_manager.hpp"
 #include "addons/addon_manager.hpp"
 #include "addons/lua_api_helpers.hpp"
 #include <imgui.h>
@@ -97,6 +107,8 @@
 #include "platform/ps4/extract_ps4.hpp"
 #include "platform/ps4/cpu_memory.hpp"
 #include "platform/ps4/heap_growth.hpp"
+#include "platform/ps4/session_control.hpp"
+#include "platform/ps4/input_ps4.hpp"
 #include "rendering/frame_timing_window.hpp"
 #include "rendering/post_process_pipeline.hpp"
 #endif
@@ -131,6 +143,21 @@ namespace wowee {
 namespace core {
 
 namespace {
+
+/// 4.1866 The drawn or stowed weapon's sheathe sound (SheatheSoundLookups.dbc):
+/// the main hand, else the off hand, else the ranged slot.
+void playSheatheSound(audio::AudioCoordinator* audio, game::GameHandler* gameHandler, bool sheathing) {
+    if (!audio || !gameHandler) return;
+    auto* combat = audio->getCombatSoundManager();
+    if (!combat) return;
+    const auto& inventory = gameHandler->getInventory();
+    for (auto slot : {game::EquipSlot::MAIN_HAND, game::EquipSlot::OFF_HAND, game::EquipSlot::RANGED}) {
+        const auto& equipped = inventory.getEquipSlot(slot);
+        if (equipped.empty()) continue;
+        combat->playSheathe(equipped.item.itemId, sheathing);
+        return;
+    }
+}
 
 /// Give a frame the texture the client rendered into it, and tell the tree.
 ///
@@ -275,8 +302,13 @@ bool Application::initialize() {
         return false;
     }
 
-    // Create renderer
+    // On PS4, the launcher owns only the display, pad and a temporary UI.
+    // No game scene, asset readers or audio threads exist at this point.
 #ifdef WOWEE_PS4
+    platform::ps4::reportBootStage("game_select");
+    if (!ui::GameSelectScreen::choose(*window->getVkContext())) return false;
+
+    platform::ps4::enableWorldArenas();
     platform::ps4::reportBootStage("renderer_initialize");
 #endif
     renderer = std::make_unique<rendering::Renderer>();
@@ -352,6 +384,7 @@ bool Application::initialize() {
     // B4 test 7: the console streams from the archives (pipeline::MpqAssetSource);
     // nothing is extracted. Only the package's expansion metadata is mirrored
     // into the data root for the registry.
+    platform::ps4::migrateLegacyGameFiles();
     platform::ps4::prepareAssetMetadata();
     platform::ps4::reportBootStage("assets_initialize");
 #endif
@@ -359,9 +392,16 @@ bool Application::initialize() {
     // Try to get WoW data path from environment variable
     const char* dataPathEnv = std::getenv("WOW_DATA_PATH");
     std::string dataPath = dataPathEnv ? dataPathEnv : "./Data";
+    // wotlk (the only implemented version) keeps this path unchanged.
+    dataPath = core::dataRootFor(core::chosenGameVersion(), dataPath);
 
     // Scan for available expansion profiles
+#ifdef WOWEE_PS4
+    // A stale extracted manifest or login profile cannot select a different era.
+    expansionRegistry_->initialize(core::resolveRelativeAssetPath("Data"));
+#else
     expansionRegistry_->initialize(dataPath);
+#endif
 
     // Load the tables this expansion's protocol is described by.
     if (gameHandler && expansionRegistry_) {
@@ -378,6 +418,7 @@ bool Application::initialize() {
             // Enable expansion-specific CSV DBC lookup (Data/expansions/<id>/db/*.csv).
             assetManager->setExpansionDataPath(profile->dataPath);
 
+#ifndef WOWEE_PS4
             std::string expansionManifest = profile->dataPath + "/manifest.json";
             if (std::filesystem::exists(expansionManifest)) {
                 assetPath = profile->dataPath;
@@ -390,6 +431,7 @@ bool Application::initialize() {
                     assetManager->setBaseFallbackPath(dataPath, profile->id);
                 }
             }
+#endif
         }
     }
 
@@ -496,7 +538,27 @@ bool Application::initialize() {
             if (!renderer) return;
             if (auto* cam = renderer->getCameraController()) cam->setMaxDistanceFactor(factor);
         };
+        luaSvc.zoomCamera = [this](float yards) {
+            if (!renderer) return;
+            if (auto* cam = renderer->getCameraController()) cam->zoomBy(yards);
+        };
+        luaSvc.turnCamera = [this](float degrees) {
+            if (!renderer) return;
+            if (auto* cam = renderer->getCameraController()) cam->turnYawBy(degrees);
+        };
+        luaSvc.cameraView = [this](char op, int index) {
+            if (!renderer) return;
+            auto* cam = renderer->getCameraController();
+            if (!cam) return;
+            if (op == 's') cam->setView(index);
+            else if (op == 'v') cam->saveView(index);
+            else if (op == 'r') cam->resetView(index);
+            else if (op == 'n') cam->stepView(index);
+        };
         luaSvc.quitApplication = [this]() {
+#ifdef WOWEE_PS4
+            if (state == AppState::IN_GAME) { logoutToLogin(); return; }
+#endif
             LOG_INFO("Exit Game with no session to leave - closing");
             if (window) window->setShouldClose(true);
         };
@@ -587,6 +649,9 @@ bool Application::initialize() {
         };
         luaSvc.runMacroText = [uim = uiManager.get(), gh = gameHandler.get()](const std::string& body) {
             if (uim && gh) uim->getGameScreen().getChatPanel().executeMacroText(*gh, body);
+        };
+        luaSvc.stopMacro = [uim = uiManager.get()]() {   // 4.1947
+            if (uim) uim->getGameScreen().getChatPanel().macroStopped() = true;
         };
         luaSvc.clientChatCommandNames = [uim = uiManager.get()]() {
             std::vector<std::string> out;
@@ -711,6 +776,10 @@ bool Application::initialize() {
         luaSvc.getLiveZoneId = [this]() -> uint32_t {
             auto* r = renderer.get();
             return r ? r->getCurrentZoneId() : 0u;
+        };
+        luaSvc.getLiveAreaId = [this]() -> uint32_t {
+            auto* r = renderer.get();
+            return r ? r->getCurrentAreaId() : 0u;
         };
         luaSvc.isOnOutdoorPvpObjective = [this]() -> bool {
             auto* r = renderer.get();
@@ -868,6 +937,13 @@ bool Application::initialize() {
             //
             // What it did better, the channel's index, moved into the handler's
             // own firing.
+            // the ground under a server (x, y) for a trajectory spell's arc (game/trajectory_cast.hpp). The
+            // terrain is indexed in render coordinates, whose x, y are the server's.
+            gameHandler->setTerrainHeightQuery([this](float x, float y) -> std::optional<float> {
+                if (!renderer) return std::nullopt;
+                auto* terrain = renderer->getTerrainManager();
+                return terrain ? terrain->getHeightAt(x, y) : std::nullopt;
+            });
             // Wire generic game events to addon dispatch
             gameHandler->setAddonEventCallback([this](const std::string& event, const std::vector<std::string>& args) {
                 if (addonManager_ && addonsLoaded_) {
@@ -880,6 +956,18 @@ bool Application::initialize() {
                 if (addonManager_ && addonsLoaded_) {
                     addonManager_->runInterfaceCommand(lua);
                 }
+            });
+            gameHandler->setLocalNpcDialogueCallback([this](uint64_t guid) {
+                if (localFrameXml_.open(guid)) return;
+                if (!localRealm_) return;
+                game::LocalRealmNpc partner;
+                if (!localRealm_->dialogueTarget(guid, partner)) return;
+                if (gameHandler) gameHandler->greetLocalRealmNpc(partner);
+                localRealmDialogueNpc_ = guid;
+                localRealmGossipRevision_=0;localRealmGossipConfirm_=0;
+                localRealmDialogueQuest_ = 0;
+                localRealmDialogueFocus_ = true;
+                localRealmNpcPanelOpen_ = localRealmInventoryOpen_ = localRealmJournalOpen_ = false;
             });
             // The same route, for a question rather than an instruction.
             gameHandler->setInterfaceQueryCallback([this](const std::string& expr) {
@@ -1366,6 +1454,17 @@ void Application::run() {
     // present, from boot.log alone.
     unsigned ps4FrameBreadcrumbs = 0;
     rendering::FrameTimingWindow ps4WorldTiming;
+#if defined(__ORBIS__)
+    VkSwapchainKHR lastVideoSwapchain = VK_NULL_HANDLE;
+    uint64_t lastVideoCount = 0;
+    std::chrono::steady_clock::time_point lastVideoCheck{};
+#endif
+#endif
+#ifndef WOWEE_PS4
+    // Game-selection screen first; covers are fetched live into memory only.
+    if (window && window->getVkContext() && !gameSelect_) {
+        gameSelect_ = std::make_unique<ui::GameSelectScreen>(*window->getVkContext(), "assets/game_covers.conf");
+    }
 #endif
     while (running && !window->shouldClose()) {
         const auto frameStart = std::chrono::steady_clock::now();
@@ -1409,7 +1508,9 @@ void Application::run() {
         // cap and far cheaper than spinning.
         if (window) {
             const int capFps = window->frameCap();
-            if (capFps > 0) {
+            // A cap at or above the 60 Hz FIFO present is the present's own
+            // pace; sleeping for it as well only adds the sleep's overshoot.
+            if (capFps > 0 && !(window->isVsyncEnabled() && capFps >= 60)) {
                 const std::chrono::duration<float> target(1.0f / static_cast<float>(capFps));
                 const auto elapsed = std::chrono::high_resolution_clock::now() - lastTime;
                 if (elapsed < target) {
@@ -1449,6 +1550,21 @@ void Application::run() {
         // binding and the camera see a pad press exactly as they see a key.
         platform::ps4::pumpSystemEvents();
         platform::ps4::pumpInput();
+        const auto& rawPad = platform::ps4::padState();
+        if (platform::ps4::session.pollTitle(rawPad.connected,
+                (rawPad.buttons & ORBIS_PAD_BUTTON_OPTIONS) != 0,
+                state == AppState::AUTHENTICATION && !logoutToLoginPending_ &&
+                !platform::ps4::keyboardCapturesInput())) {
+            platform::ps4::reportBootStage("session: returning to launcher");
+            break;
+        }
+        if (state == AppState::IN_GAME && !logoutToLoginPending_ && !characterIntroOwnsView() &&
+            rawPad.connected && (rawPad.pressed & ORBIS_PAD_BUTTON_OPTIONS) &&
+            !platform::ps4::keyboardCapturesInput() && !platform::ps4::inputTextFocus() &&
+            gameHandler && gameHandler->isLocalExploration() && localFrameXml_.ready()) {
+            ui::noteInterfaceConsumedKey(ImGuiKey_Escape);
+            localFrameXml_.toggleGameMenu();
+        }
 #endif
         SDL_Event event;
         while (SDL_PollEvent(&event)) {
@@ -1483,6 +1599,10 @@ void Application::run() {
                     }
                 }
             }
+#endif
+#ifdef WOWEE_PS4
+            if (state==AppState::IN_GAME && event.type==SDL_KEYDOWN &&
+                event.key.keysym.sym==SDLK_ESCAPE && ui::interfaceConsumedKey(ImGuiKey_Escape)) continue;
 #endif
             // Pass event to UI manager first
             if (uiManager) {
@@ -1543,9 +1663,15 @@ void Application::run() {
                     int newWidth = event.window.data1;
                     int newHeight = event.window.data2;
                     window->setSize(newWidth, newHeight);
-                    // Mark swapchain dirty so it gets recreated at the correct size
-                    if (window->getVkContext()) {
-                        window->getVkContext()->markSwapchainDirty();
+                    if (auto* graphics = window->getVkContext()) {
+#ifdef WOWEE_PS4
+                        // A repeated size notification during the UI handoff
+                        // is not a change of the physical scanout extent.
+                        const auto extent = graphics->getSwapchainExtent();
+                        if (newWidth > 0 && newHeight > 0 &&
+                            (uint32_t(newWidth) != extent.width || uint32_t(newHeight) != extent.height))
+#endif
+                            graphics->markSwapchainDirty();
                     }
                     // Vulkan viewport set in command buffer, not globally
                     if (renderer && renderer->getCamera() && newHeight > 0) {
@@ -1644,6 +1770,15 @@ void Application::run() {
                             {modName, event.type == SDL_KEYDOWN ? "1" : "0"});
                     }
                 }
+            }
+            // A key whose press ran a binding has its release run too - the
+            // same command, which a held binding (a CLICK on a button that
+            // fires on ...Up, a runOnUp script, a client key held through an
+            // override) needs. Keys whose press ran nothing are untouched.
+            if (event.type == SDL_KEYUP && addonManager_ && addonsLoaded_) {
+                if (auto* engine = addonManager_->getLuaEngine();
+                    engine && engine->dispatchBindingKey(event.key.keysym.sym, false, false, false, false))
+                    continue;
             }
             if (event.type == SDL_KEYDOWN) {
                 // An addon's edit box takes the keystroke before anything
@@ -1890,13 +2025,28 @@ void Application::run() {
         // still allowed the main thread to saturate a core on high-refresh or
         // compositor-managed displays. VSync defaults to a conservative 60 Hz;
         // disabling it retains the existing 240 Hz ceiling.
-        const auto targetFrame = window->isVsyncEnabled()
-            ? std::chrono::microseconds(16667)
-            : std::chrono::microseconds(4167);
-        const auto deadline = frameStart + targetFrame;
-        const auto now = std::chrono::steady_clock::now();
-        if (now < deadline) {
-            std::this_thread::sleep_until(deadline);
+        //
+        // With FIFO present the swapchain already blocks to the display's
+        // vblank. A second CPU sleep to frameStart + 16.667 ms only adds the
+        // sleep's overshoot (1-2 ms on PS4) to frames that had time to spare
+        // and pushes the next frame past its vblank: a 16 ms frame then
+        // shows for 33 ms. On PS4 (a fixed 60 Hz output) FIFO alone paces;
+        // elsewhere the sleep wakes 2 ms early so the present wait, not the
+        // sleep, decides the vblank.
+#ifdef WOWEE_PS4
+        const bool cpuPace = !window->isVsyncEnabled();
+#else
+        const bool cpuPace = true;
+#endif
+        if (cpuPace) {
+            const auto targetFrame = window->isVsyncEnabled()
+                ? std::chrono::microseconds(16667 - 2000)
+                : std::chrono::microseconds(4167);
+            const auto deadline = frameStart + targetFrame;
+            const auto now = std::chrono::steady_clock::now();
+            if (now < deadline) {
+                std::this_thread::sleep_until(deadline);
+            }
         }
 
 #ifdef WOWEE_PS4
@@ -1932,7 +2082,28 @@ void Application::run() {
                              " catalogDiskReads=", io.diskReads, " catalogCacheHits=", io.cacheHits,
                              " catalogCacheBytes=", io.cacheBytes);
                 }
+                // Completed scanout flips and loop iterations are distinct.
+                // Discard the baseline across loading, swapchain replacement,
+                // failed queries and counter resets. Never issue a GPU wait.
+                int64_t videoFlips = -1;
+                int64_t videoWindowUs = 0;
+#if defined(__ORBIS__)
+                const auto videoSwapchain = renderer->getVkContext()->getSwapchain();
+                uint64_t videoCount = 0;
+                if (videoSwapchain && wowpsGetVideoOutCount(videoSwapchain, &videoCount) == 0) {
+                    const auto sampledAt = std::chrono::steady_clock::now();
+                    if (lastVideoSwapchain == videoSwapchain && videoCount >= lastVideoCount) {
+                        videoWindowUs = std::chrono::duration_cast<std::chrono::microseconds>(
+                            sampledAt - lastVideoCheck).count();
+                        videoFlips = static_cast<int64_t>(videoCount - lastVideoCount);
+                    }
+                    lastVideoCheck = sampledAt;
+                    lastVideoSwapchain = videoSwapchain;
+                    lastVideoCount = videoCount;
+                } else lastVideoSwapchain = VK_NULL_HANDLE;
+#endif
                 LOG_INFO("[WORLD_PERF] loopFps=", ps4WorldTiming.fps(),
+                    " videoFlips=", videoFlips, " videoWindowUs=", videoWindowUs,
                     " frameMeanMs=", ps4WorldTiming.elapsed * 1000 / ps4WorldTiming.frames,
                     " frameMaxMs=", ps4WorldTiming.maxFrameMs,
                     " frameP50Ms=", ps4WorldTiming.percentile(0.50),
@@ -1959,7 +2130,10 @@ void Application::run() {
                     " bloomRendered=", post && post->isBloomActive() ? 1 : 0,
                     " bloomStatus=", post ? post->getBloomStatus() : "no-post-process",
                     " over40ms=", ps4WorldTiming.over40ms, "/", ps4WorldTiming.frames,
-                    " targetFps=40 frameBudgetMs=25 over25ms=", ps4WorldTiming.over25ms, "/", ps4WorldTiming.frames,
+                    " targetFps=60 frameBudgetMs=16.667 overBudget=", ps4WorldTiming.overBudget,
+                    " updateOverBudget=", ps4WorldTiming.updateOverBudget,
+                    " renderOverBudget=", ps4WorldTiming.renderOverBudget,
+                    " over25ms=", ps4WorldTiming.over25ms, "/", ps4WorldTiming.frames,
                     " updateOver25ms=", ps4WorldTiming.updateOver25ms,
                     " renderOver25ms=", ps4WorldTiming.renderOver25ms,
                     " otherAndPacingMeanMs=", ps4WorldTiming.otherAndPacingMs / ps4WorldTiming.frames,
@@ -2006,6 +2180,8 @@ void Application::run() {
                     " fxOnUpdateMs=", fx ? fx->lastOnUpdateMs() : 0.0,
                     " fxOnUpdateCalls=", fx ? fx->lastOnUpdateCalls() : size_t{0},
                     " flexibleFreeMiB=", cpu.bytes / (1024 * 1024), " measured=", cpu.measured,
+                    " arenaDirectMiB=", platform::ps4::directArenaBytes() / (1024 * 1024),
+                    " arenaFallbacks=", platform::ps4::directArenaFallbacks(),
                     " geometryDirectMiB=", geometryMemory.mappedBytes / (1024 * 1024),
                     " geometryPeakMiB=", geometryMemory.peakBytes / (1024 * 1024),
                     " geometryAllocFailures=", geometryMemory.allocationFailures,
@@ -2023,7 +2199,16 @@ void Application::run() {
                     " characterPos=", position.x, ",", position.y, ",", position.z,
                     " cameraPos=", camera.x, ",", camera.y, ",", camera.z,
                     " viewDistance=", renderer->getViewDistance(),
-                    " discardedFrames=", renderer->getVkContext()->getDiscardedFrameCount());
+                    " discardedFrames=", renderer->getVkContext()->getDiscardedFrameCount(),
+                    // the last closed frame's recorded-command counts.
+                    " frameDraws=", renderer->getLastFrameCounters().draws,
+                    " frameInstances=", renderer->getLastFrameCounters().instances,
+                    " frameIndirect=", renderer->getLastFrameCounters().indirectDraws,
+                    " framePipelineBinds=", renderer->getLastFrameCounters().pipelineBinds,
+                    " frameSetBinds=", renderer->getLastFrameCounters().descriptorBinds,
+                    " frameDispatches=", renderer->getLastFrameCounters().dispatches,
+                    " frameUploads=", renderer->getLastFrameCounters().uploadBatches,
+                    " frameUploadKiB=", renderer->getLastFrameCounters().uploadBytes / 1024);
                 const auto* lightManager = renderer->getLightingManager();
                 if (lightManager) {
                     const auto& light = lightManager->getLightingParams();
@@ -2048,7 +2233,12 @@ void Application::run() {
                 }
                 ps4WorldTiming.reset();
             }
-        } else ps4WorldTiming.reset();
+        } else {
+            ps4WorldTiming.reset();
+#if defined(__ORBIS__)
+            lastVideoSwapchain = VK_NULL_HANDLE;
+#endif
+        }
 #endif
     }
 
@@ -2072,6 +2262,14 @@ void Application::shutdown() {
     if (renderer && renderer->getVkContext() &&
         !renderer->getVkContext()->waitIdleAndDrainCleanup("quit: producers stopped"))
         LOG_WARNING("[SHUTDOWN] GPU drain failed; device-loss cleanup path active");
+    // Quit from the selection screen or the game: stop+join fetch thread,
+    // close sockets, free cover textures before window/graphics teardown.
+    if (gameSelect_) {
+        if (window && window->getVkContext())
+            (void)window->getVkContext()->waitIdleForResourceChange("quit: game select");
+        gameSelect_->releaseAll();
+        gameSelect_.reset();
+    }
     stopCharacterIntro(false);
     characterIntro_.reset();
     widgetRenderer_.releaseSessionTextures();
@@ -2364,6 +2562,10 @@ void Application::setState(AppState newState) {
                 // confirms with SMSG_LOGOUT_COMPLETE, and only then does the client
                 // leave. Without this the countdown ran out and nothing happened.
                 gameHandler->setLogoutCompleteCallback([this](bool exiting) {
+#ifdef WOWEE_PS4
+                    logoutToLogin();
+                    return;
+#endif
                     if (exiting) {
                         if (auto* ac = getAudioCoordinator()) {
                             if (auto* music = ac->getMusicManager()) music->stopMusic(0.0f);
@@ -2378,6 +2580,11 @@ void Application::setState(AppState newState) {
                 gameHandler->setKnockBackCallback([this](float vcos, float vsin, float hspeed, float vspeed) {
                     if (renderer && renderer->getCameraController()) {
                         renderer->getCameraController()->applyKnockBack(vcos, vsin, hspeed, vspeed);
+                    }
+                });
+                gameHandler->setLocalChargeCallback([this](float x, float y, float z, float speed) {
+                    if (renderer && renderer->getCameraController()) {
+                        renderer->getCameraController()->startCharge(core::coords::canonicalToRender(glm::vec3(x, y, z)), speed);
                     }
                 });
                 gameHandler->setCameraShakeCallback([this](float magnitude, float frequency, float duration) {
@@ -2538,6 +2745,13 @@ void Application::handleWorldDisconnect() {
     LOG_WARNING("Disconnected from the world server; returning to login");
 
     disconnectNotice_ = "You have been disconnected from the server.";
+    // the 3.3.5a client resumes the logon session after a dropped world connection: AUTH_RECONNECT_CHALLENGE
+    // with the session key of this login (AzerothCore AuthSession::HandleReconnectChallenge / HandleReconnectProof).
+    // Kept only until the login screen is back; external realm only.
+    if (gameHandler && !gameHandler->isLocalExploration() && authHandler) {
+        reconnectSessionKey_ = gameHandler->getSessionKey();
+        reconnectAccount_ = authHandler->getUsername();
+    }
     logoutToLogin();
 }
 
@@ -2651,6 +2865,7 @@ bool Application::rebuildSessionRenderer() {
         gameHandler->setRangedWeaponSwapCallback(nullptr);
         gameHandler->setLogoutCompleteCallback(nullptr);
         gameHandler->setKnockBackCallback(nullptr);
+        gameHandler->setLocalChargeCallback(nullptr);
         gameHandler->setCameraShakeCallback(nullptr);
         gameHandler->setAutoFollowCallback(nullptr);
         gameHandler->setPlayerModelRebuildCallback(nullptr);
@@ -2741,8 +2956,6 @@ bool Application::rebuildSessionRenderer() {
 }
 
 void Application::performLogoutToLogin() {
-    rendererUpdateOomFrames_ = 0;
-    rendererMemoryRetryAt_ = {};
     stopCharacterIntro(false);
     introAttemptedGuid_ = 0;
     introEligibilityGuid_ = 0;
@@ -2874,6 +3087,11 @@ void Application::performLogoutToLogin() {
         uiManager->getAuthScreen().setStatus(disconnectNotice_, true, /*prominent=*/true);
         disconnectNotice_.clear();
     }
+    if (reconnectSessionKey_.size() == 40 && !reconnectAccount_.empty() && uiManager && authHandler)
+        uiManager->getAuthScreen().beginReconnect(*authHandler, reconnectAccount_, reconnectSessionKey_);
+    std::fill(reconnectSessionKey_.begin(), reconnectSessionKey_.end(), uint8_t{0});
+    reconnectSessionKey_.clear();
+    reconnectAccount_.clear();
 }
 
 // One frame of being in the world.
@@ -2911,6 +3129,9 @@ void Application::applyServerMovementState(float deltaTime) {
         // or .gm fly), not isPlayerFlying() which also needs the
         // FLYING flag the client only sets once already airborne.
         renderer->getCameraController()->setFlyingActive(gameHandler->canFly());
+        // lift-off and landing raise and drop FLYING (CMSG_MOVE_SET_FLY on the external realm).
+        gameHandler->syncPlayerFlying(!renderer->getCameraController()->isGrounded() &&
+                                      !renderer->getCameraController()->isSwimming());
         renderer->getCameraController()->setHoverActive(gameHandler->isHovering());
 
         // Sync camera forward pitch to movement packets during flight / swimming.
@@ -3610,15 +3831,21 @@ void Application::syncRenderInstancesToEntities(float deltaTime) {
             // Ground-moving entities need client floor projection between server
             // spline points. Use the floor nearest server Z so outdoor terrain
             // above a tunnel cannot move the model into/onto the WMO shell.
+            // a mounted creature: the mount model at the unit's position, the rider above it.
+            const auto* remoteMount = entitySpawner_->getRemotePlayerMount(guid);
+            std::optional<glm::vec3> previousMountPos = previousRenderPos;
+            if (remoteMount && previousMountPos) previousMountPos->z -= remoteMount->riderHeight;
             const bool groundCreature = !_creatureFlyingState.count(guid) &&
                                         !_creatureSwimmingState.count(guid);
             if (entity->isActivelyMoving() && groundCreature &&
                 !gameHandler->transportAttachmentsRef().count(guid)) {
                 if (auto floorZ = movingEntityFloor(renderer.get(), renderPos,
-                                                    previousRenderPos)) {
+                                                    previousMountPos)) {
                     renderPos.z = *floorZ;
                 }
             }
+            const glm::vec3 mountRenderPos = renderPos;
+            if (remoteMount) renderPos.z += remoteMount->riderHeight;
 
             // No visual collision guard here any more.
             //
@@ -3633,6 +3860,7 @@ void Application::syncRenderInstancesToEntities(float deltaTime) {
 
             if (posIt == _creatureRenderPosCache.end()) {
                 charRenderer->setInstancePosition(instanceId, renderPos);
+                if (remoteMount) charRenderer->setInstancePosition(remoteMount->instanceId, mountRenderPos);
                 _creatureRenderPosCache[guid] = renderPos;
             } else {
                 const glm::vec3 prevPos = posIt->second;
@@ -3667,6 +3895,7 @@ void Application::syncRenderInstancesToEntities(float deltaTime) {
                     !deadOrCorpse && (entityIsMoving || positionOnlyLocomotion);
                 if (deadOrCorpse || largeCorrection) {
                     charRenderer->setInstancePosition(instanceId, renderPos);
+                    if (remoteMount) charRenderer->setInstancePosition(remoteMount->instanceId, mountRenderPos);
                 } else if (planarDistSq > kMoveThreshSq || dz > 0.08f) {
                     // Entity::updateMovement already evaluates the server spline for
                     // this frame. Starting another renderer interpolation here resets
@@ -3674,6 +3903,7 @@ void Application::syncRenderInstancesToEntities(float deltaTime) {
                     // authoritative entity position. Copy the evaluated position
                     // directly; animation transitions remain driven below.
                     charRenderer->setInstancePosition(instanceId, renderPos);
+                    if (remoteMount) charRenderer->setInstancePosition(remoteMount->instanceId, mountRenderPos);
                 }
                 // When entity is moving but getX/Y/Z is stale (distance-culled),
                 // don't call moveInstanceTo - creatureMoveCallback_ already drove
@@ -3708,7 +3938,15 @@ void Application::syncRenderInstancesToEntities(float deltaTime) {
                     bool gotState = charRenderer->getAnimationState(instanceId, curAnimId, curT, curDur);
                     if (!gotState || curAnimId != rendering::anim::DEATH) {
                         uint32_t targetAnim;
-                        if (isMovingNow) {
+                        if (remoteMount) {
+                            // the rider keeps its seat; the mount model walks.
+                            targetAnim = rendering::anim::MOUNT;
+                            uint32_t mountAnim = isMovingNow ? (isFlyingNow ? rendering::anim::FLY_FORWARD : isWalkingNow ? rendering::anim::WALK : rendering::anim::RUN)
+                                                             : (isFlyingNow ? rendering::anim::FLY_IDLE : rendering::anim::STAND);
+                            if (!charRenderer->hasAnimation(remoteMount->instanceId, mountAnim))
+                                mountAnim = isMovingNow ? rendering::anim::RUN : rendering::anim::STAND;
+                            charRenderer->playAnimation(remoteMount->instanceId, mountAnim, true);
+                        } else if (isMovingNow) {
                             if (isFlyingNow)        targetAnim = rendering::anim::FLY_FORWARD;
                             else if (isSwimmingNow) targetAnim = rendering::anim::SWIM;
                             else if (isWalkingNow)  targetAnim = rendering::anim::WALK;
@@ -3735,6 +3973,7 @@ void Application::syncRenderInstancesToEntities(float deltaTime) {
             }
             float renderYaw = entity->getOrientation() + glm::radians(90.0f);
             charRenderer->setInstanceRotation(instanceId, glm::vec3(0.0f, 0.0f, renderYaw));
+            if (remoteMount) charRenderer->setInstanceRotation(remoteMount->instanceId, glm::vec3(0.0f, 0.0f, renderYaw));
         }
     }
     {
@@ -3972,7 +4211,16 @@ void Application::updateInGame(float deltaTime, const char*& updateCheckpoint) {
         applyServerMovementState(deltaTime);
         if (renderer && renderer->getCameraController() && localRealm_) {
             const auto* local = localRealm_->localPlayer();
-            renderer->getCameraController()->setMovementRooted(local && local->dead);
+            const bool resultBlocked=local&&game::localBgMovementBlocked(localRealm_->battlegroundView(),
+                local->guid,local->mapId,local->instanceId);
+            // only a body not yet released is held: the ghost (BuildPlayerRepop) runs back to its corpse.
+            renderer->getCameraController()->setMovementRooted((local&&local->dead&&!local->ghost)||gameHandler->isPlayerRooted()||resultBlocked);
+            if(resultBlocked)renderer->getCameraController()->clearMovementInputs();
+            // the character's FEATHER_FALL, HOVER and WATER_WALK auras.
+            const uint8_t movement = local ? game::localPlayerMovementAuras(*local, localRealm_->content()) : 0;
+            renderer->getCameraController()->setFeatherFallActive((movement & 1u) != 0);
+            renderer->getCameraController()->setHoverActive((movement & 2u) != 0);
+            renderer->getCameraController()->setWaterWalkActive((movement & 4u) != 0);
         }
         updateCheckpoint = "local realm: render instance sync";
         const auto syncStart = std::chrono::steady_clock::now();
@@ -4106,6 +4354,7 @@ void Application::updateInGame(float deltaTime, const char*& updateCheckpoint) {
             if (renderer && renderer->getAnimationController()) {
                 renderer->getAnimationController()->playWeaponSheathAnimation(false);
             }
+            playSheatheSound(audioCoordinator_.get(), gameHandler.get(), false);
             appearanceComposer_->setWeaponsSheathed(false);
             appearanceComposer_->loadEquippedWeapons();
         }
@@ -4131,6 +4380,17 @@ void Application::updateInGame(float deltaTime, const char*& updateCheckpoint) {
         wasSwimmingForSheath_ = swimmingNow;
     }
 
+    // The player model's footstep id for FootstepTerrainLookup (cheap: returns early while unchanged).
+    if (audioCoordinator_ && gameHandler) {
+        if (auto* footsteps = audioCoordinator_->getFootstepManager()) {
+            if (const auto* ch = gameHandler->getActiveCharacter()) {
+                const bool female = ch->gender == game::Gender::FEMALE ||
+                                    (ch->gender == game::Gender::NONBINARY && ch->useFemaleModel);
+                footsteps->setPlayerModel(static_cast<uint8_t>(ch->race), female);
+            }
+        }
+    }
+
     // Toggle weapon sheathe state with Z (ignored while UI captures keyboard).
     inGameStep = "weapon-toggle input";
     updateCheckpoint = "in_game: weapon-toggle input";
@@ -4143,6 +4403,7 @@ void Application::updateInGame(float deltaTime, const char*& updateCheckpoint) {
             if (renderer && renderer->getAnimationController()) {
                 renderer->getAnimationController()->playWeaponSheathAnimation(sheathing);
             }
+            playSheatheSound(audioCoordinator_.get(), gameHandler.get(), sheathing);
             appearanceComposer_->toggleWeaponsSheathed();
             appearanceComposer_->loadEquippedWeapons();
         }
@@ -4290,6 +4551,38 @@ void Application::updateInGame(float deltaTime, const char*& updateCheckpoint) {
     }
 }
 
+// P19 every unit with a channel spell and a channel object it can see (UNIT_CHANNEL_SPELL, UNIT_FIELD_CHANNEL_OBJECT - the
+// fields MSG_CHANNEL_START's caster carries and the local realm sets) gets a beam from its chest to the object's, as the
+// 3.3.5 client draws the channel's chain between them; the character's own position is the renderer's.
+void Application::syncChannelBeams() {
+    auto* beams = renderer ? renderer->getChannelBeams() : nullptr;
+    if (!beams) return;
+    std::vector<rendering::ChannelBeams::Beam> out;
+    if (gameHandler) {
+        const uint16_t lo = game::fieldIndex(game::UF::UNIT_FIELD_CHANNEL_OBJECT_LO), hi = game::fieldIndex(game::UF::UNIT_FIELD_CHANNEL_OBJECT_HI),
+                       spellField = game::fieldIndex(game::UF::UNIT_CHANNEL_SPELL);
+        const uint64_t self = gameHandler->getPlayerGuid();
+        auto& entities = gameHandler->getEntityManager();
+        const auto chest = [&](uint64_t guid, const game::Entity& e) {
+            glm::vec3 p = guid == self ? renderer->getCharacterPosition()
+                                       : core::coords::canonicalToRender(glm::vec3(e.getLatestX(), e.getLatestY(), e.getLatestZ()));
+            p.z += 1.2f; // about the chest of a man-sized unit (the reference attaches the chain to the units' chest points)
+            return p;
+        };
+        if (lo != 0xffff && hi != 0xffff && spellField != 0xffff)
+            for (const auto& [guid, entity] : entities.getEntities()) {
+                if (!entity || !entity->isUnit()) continue;
+                const uint32_t spell = entity->getField(spellField);
+                const uint64_t target = uint64_t(entity->getField(lo)) | (uint64_t(entity->getField(hi)) << 32);
+                if (!spell || !target || target == guid) continue;
+                const auto other = entities.getEntity(target);
+                if (!other) continue;
+                out.push_back({chest(guid, *entity), chest(target, *other), spell});
+            }
+    }
+    beams->setBeams(std::move(out));
+}
+
 void Application::update(float deltaTime) {
     ZoneScopedN("Application::update");
     const char* updateCheckpoint = "enter";
@@ -4412,8 +4705,7 @@ void Application::update(float deltaTime) {
 
     // Update renderer (camera, etc.) only when in-game
     updateCheckpoint = "renderer update";
-    if (renderer && state == AppState::IN_GAME && !logoutToLoginPending_ &&
-        std::chrono::steady_clock::now() >= rendererMemoryRetryAt_) {
+    if (renderer && state == AppState::IN_GAME) {
         auto rendererUpdateStart = std::chrono::steady_clock::now();
         bool rendererUpdateSucceeded = false;
         try {
@@ -4439,7 +4731,12 @@ void Application::update(float deltaTime) {
                 }
                 cc->setGroundRecoveryContext(recoveryMap, eligible, ghost);
             }
-            if (localRealm_) localRealm_->setLocalZone(renderer->getCurrentZoneId());
+            if (localRealm_) {
+                localRealm_->setLocalZone(renderer->getCurrentZoneId());
+                // 2.78: the spell_area phases follow the area under the character.
+                if (const uint32_t areaId = renderer->getCurrentAreaId()) localRealm_->setLocalArea(areaId);
+            }
+            syncChannelBeams(); // P19
             renderer->update(deltaTime);
             rendererUpdateSucceeded = true;
         } catch (const std::bad_alloc& e) {
@@ -4461,19 +4758,17 @@ void Application::update(float deltaTime) {
 #else
             std::fprintf(stderr, "%s\n", failureStage);
 #endif
-            rendererMemoryRetryAt_ = std::chrono::steady_clock::now() + std::chrono::seconds(1);
             updateCheckpoint = "renderer recovery: cache trim";
             if (assetManager) assetManager->trimFileCache();
-            if (addonManager_) addonManager_->interfaceSource().releaseSourceCache();
             updateCheckpoint = "renderer recovery: upload completion";
             if (renderer->getVkContext())
                 renderer->getVkContext()->finishInterruptedUploadBatch();
             updateCheckpoint = "renderer recovery: retry limit";
             constexpr unsigned kGiveUpAfterConsecutiveOomFrames = 30;
             if (++rendererUpdateOomFrames_ >= kGiveUpAfterConsecutiveOomFrames) {
-                std::fprintf(stderr, "[RENDERER_MEMORY] session unload queued after %u allocation failures\n",
+                std::fprintf(stderr, "[RENDERER_MEMORY] giving up after %u consecutive allocation failures\n",
                              rendererUpdateOomFrames_);
-                logoutToLoginPending_ = true;
+                throw;
             }
         } catch (const std::exception& e) {
             LOG_ERROR("Exception during Application::update stage 'renderer->update': ", e.what());
@@ -4656,6 +4951,9 @@ void Application::render() {
     // of character select - /logout ran, the character left the world, and the
     // interface it had been using never went away.
     const bool drawWidgets = state == AppState::IN_GAME && !characterIntroOwnsView() &&
+#ifdef WOWEE_PS4
+        ui::frameXmlActive() && addonManager_ && addonManager_->originalInterfaceLoaded() &&
+#endif
         (!(gameHandler && gameHandler->isLocalExploration()) || localFrameXml_.ready());
     if (drawWidgets && addonManager_ && addonManager_->getLuaEngine() && renderer) {
         runRenderStage("addonWidgets", [&] {
@@ -5427,9 +5725,17 @@ void Application::render() {
             // The stall is real and worth fixing, but it has to be fixed where
             // the uploads are - around each screen's icon loop, inside which
             // nothing draws - not around a stage that draws.
-            uiManager->render(state, authHandler.get(), gameHandler.get());
-            if (characterIntroOwnsView()) renderCharacterIntroOverlay();
+            if (gameSelect_) {
+                if (gameSelect_->render()) gameSelectDone_ = true;
+            } else {
+                uiManager->render(state, authHandler.get(), gameHandler.get());
+            }
+            if (gameSelect_) {} else if (characterIntroOwnsView()) renderCharacterIntroOverlay();
+#ifdef WOWEE_PS4
+            else if (drawWidgets && localFrameXml_.ready()) renderLocalRealmOverlay();
+#else
             else renderLocalRealmOverlay();
+#endif
         });
 
         // The interface, over the world and everything the world drew on top
@@ -5448,6 +5754,7 @@ void Application::render() {
             });
         }
 
+#ifndef WOWEE_PS4
         // Mandatory means exactly that: do not silently put the native HUD
         // back when retail FrameXML failed. Keep the world alive so the error
         // is diagnosable and the player can return, but make the missing UI
@@ -5468,11 +5775,21 @@ void Application::render() {
             ImGui::End();
         }
 
+#endif
         // Only now is the draw data closed.
         uiManager->finishImGuiFrame();
     }
 
     runRenderStage("endFrame", [&] { renderer->endFrame(); });
+    // Version chosen: free cover textures, buffers and the fetch thread/sockets
+    // now that the frame that referenced them has been submitted.
+    if (gameSelectDone_ && gameSelect_) {
+        if (window && window->getVkContext())
+            (void)window->getVkContext()->waitIdleForResourceChange("game select done");
+        gameSelect_->releaseAll();
+        gameSelect_.reset();
+        gameSelectDone_ = false;
+    }
 
     stageStatFrames_ += 1;
     reportStageTimes();
@@ -5480,7 +5797,9 @@ void Application::render() {
 }
 
 void Application::noteStageTime(const char* stage, float milliseconds) {
-    auto& stat = stageStats_[stage];
+    auto it = stageStats_.find(std::string_view(stage));
+    if (it == stageStats_.end()) it = stageStats_.emplace(stage, StageStat{}).first;
+    auto& stat = it->second;
     stat.totalMs += milliseconds;
     stat.frames += 1;
     if (milliseconds > stat.worstMs) stat.worstMs = milliseconds;

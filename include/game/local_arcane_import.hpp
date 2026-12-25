@@ -38,6 +38,9 @@ inline bool decodeClientArcaneBlast(const Tables& t,uint32_t row,LocalSpellDefin
        t.durations->getInt32(duration,1)!=6000||t.durations->getInt32(duration,2)||t.durations->getInt32(duration,3)!=6000||
        !localArcaneSourceMatches(t,uint32_t(child),36032,{{4u,67371008u},{5u,1024u},{6u,268435456u},{7u,196608u},{8u,8388737u},{28u,1u},{34u,65536u},{35u,100u},{36u,1u},{38u,1u},{39u,1u},{40u,32u},{46u,1u},{49u,4u},{68u,4294967295u},{71u,6u},{72u,6u},{74u,1u},{75u,1u},{80u,14u},{81u,174u},{86u,1u},{87u,1u},{95u,79u},{96u,108u},{110u,64u},{111u,14u},{122u,536870912u},{125u,536870912u},{128u,536870912u},{208u,3u},{211u,12u},{216u,1065353216u},{217u,1065353216u},{218u,1065353216u},{225u,64u}}))return false;
     d.arcaneBlastProfile=1;d.buffSelfOnly=false;d.mageArmorGroup=0;
+    // spell_mage_arcane_blast's AfterCast casts 36032, not the generic
+    // TRIGGER_SPELL at the caster.
+    d.selfTriggerSpell=0;
     d.damage=uint32_t(t.spells->getInt32(row,80)+1);
     d.damageMax=d.damage+uint32_t(t.spells->getInt32(row,74)-1);
     d.damagePerLevel=t.spells->getFloat(row,77);d.mana=0;d.manaPercent=7;d.resourceType=0;

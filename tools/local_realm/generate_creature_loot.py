@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""The creatures' loot tables (4.1057).
+
+Creature::generateLoot fills a corpse from creature_loot_template of the
+template's lootid (LootTemplate::Process: grouped rows one per group,
+ungrouped rows each by chance, references processed maxCount times, quest
+rows only for a looter who needs them; 4.1637 each row keeps its lootmode, matched
+against the creature's loot mode - LOOT_MODE_DEFAULT unless a script's AddLootMode / SetLootMode changed it). The world catalog
+kept two likely items per creature; this carries the whole table. Inputs: the
+pinned world_source_sql.tar.gz (creature_template, creature_loot_template),
+world_script_source_sql.tar.gz (reference_loot_template) and
+vendor_source_sql.tar.gz (conditions: 4.1859 a conditioned row is kept with its condition list - LootStoreItem::Roll
+rolls it, LootItem::AllowedForPlayer shows it only to a looter meeting it; before, it was left out). Output:
+
+    include/game/local_creature_loot_generated.inc
+        {owner (lootid, or a reference id | 1 << 31), item, chance, group, min,
+        max, quest required, reference, loot mode, condition set} in (owner, group, reference, item) order;
+    include/game/local_loot_conditions_generated.inc
+        4.1859 {condition set, else group, type, negative, value1, value2, value3} (set 0: none);
+    include/game/local_creature_loot_ids_generated.inc
+        {entry, lootid} of the templates whose lootid is not their entry.
+
+A rerun writes the same files.
+"""
+from __future__ import annotations
+import argparse, sys, tarfile, tempfile
+from collections import Counter
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from import_azerothcore import sql_rows  # noqa: E402
+from patch_instance_catalog import loot_rows, CONDITION_CREATURE_LOOT, CONDITION_REFERENCE_LOOT  # noqa: E402
+import loot_conditions  # noqa: E402
+
+PIN = '4e80596cdaa21fa31830522f6f2d7ed8750bfffd'
+
+
+def load(archive: Path, names):
+    with tempfile.TemporaryDirectory() as tmp, tarfile.open(archive) as tar:
+        for name in names:
+            tar.extract(name + '.sql', tmp)
+        return {name: list(sql_rows(Path(tmp) / (name + '.sql'), name)) for name in names}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--include', type=Path, default=HERE.parent.parent / 'include/game')
+    args = parser.parse_args()
+    world = load(HERE / 'world_source_sql.tar.gz', ('creature_template', 'creature_loot_template'))
+    refs = load(HERE / 'world_script_source_sql.tar.gz', ('reference_loot_template',))['reference_loot_template']
+    # 4.1859 the conditioned rows are kept: each carries its condition list's set id (identical lists share one).
+    conditions = loot_conditions.load((CONDITION_CREATURE_LOOT, CONDITION_REFERENCE_LOOT))
+    conditioned = {CONDITION_CREATURE_LOOT: set(), CONDITION_REFERENCE_LOOT: set()}
+    sets, set_ids = [], {}
+
+    def set_of(kind, owner, item):
+        conds = conditions.get((kind, owner, item))
+        if not conds:
+            return 0
+        key = tuple(tuple(sorted(c.items())) for c in conds)
+        if key not in set_ids:
+            sets.append(conds)
+            set_ids[key] = len(sets)
+        return set_ids[key]
+    report = Counter()
+    by_loot, by_ref = {}, {}
+    for r in world['creature_loot_template']:
+        by_loot.setdefault(r['entry'], []).append(r)
+    for r in refs:
+        by_ref.setdefault(r['entry'], []).append(r)
+    used = {t['lootid'] for t in world['creature_template'] if t['lootid']}
+    tables = {lootid: loot_rows(by_loot[lootid], conditioned[CONDITION_CREATURE_LOOT], report, True) for lootid in sorted(used) if lootid in by_loot}
+    pending = sorted({r['reference'] for t in tables.values() for r in t if 'reference' in r})
+    references = {}
+    while pending:
+        ref = pending.pop()
+        if ref in references or ref not in by_ref:
+            continue
+        references[ref] = loot_rows(by_ref[ref], conditioned[CONDITION_REFERENCE_LOOT], report, True)
+        pending += [r['reference'] for r in references[ref] if 'reference' in r]
+
+    def emit(owner, r, kind, lid):
+        cond = set_of(kind, lid, r['itemId']) if r.get('itemId') else 0
+        return '{%du,%du,%rf,%du,%du,%du,%du,%du,%du,%du},' % (owner, r.get('itemId', 0), float(r['chance']), r['group'], r['minCount'],
+                                                              r['maxCount'], 1 if r.get('questRequired') else 0, r.get('reference', 0),
+                                                              r.get('lootMode', 1), cond)
+    out = ['// AzerothCore ' + PIN + ' creature_loot_template and reference_loot_template (every loot mode, 4.1859 conditioned rows with their condition set) '
+           '{owner (lootid, or reference | 1<<31), item, chance, group, min, max, quest required, reference, lootMode, condition set}; generated by '
+           'tools/local_realm/generate_creature_loot.py.']
+    for owner in sorted(tables):
+        out += [emit(owner, r, CONDITION_CREATURE_LOOT, owner) for r in tables[owner]]
+    for ref in sorted(references):
+        out += [emit(ref | 0x80000000, r, CONDITION_REFERENCE_LOOT, ref) for r in references[ref]]
+    (args.include / 'local_creature_loot_generated.inc').write_text('\n'.join(out) + '\n')
+    cout = ['// AzerothCore ' + PIN + ' conditions of creature_loot_template / reference_loot_template rows (4.1859) {condition set, '
+            'else group, type, negative, value1, value2, value3}; type 255: a condition the realm never meets (a reference or another '
+            'target); generated by tools/local_realm/generate_creature_loot.py.']
+    for sid, conds in enumerate(sets, 1):
+        cout += ['{%du,%du,%du,%du,%du,%du,%du},' % (sid, c['elseGroup'], c['type'], 1 if c['negative'] else 0, c['value1'], c['value2'],
+                                                     c['value3']) for c in conds]
+    (args.include / 'local_loot_conditions_generated.inc').write_text('\n'.join(cout) + '\n')
+    ids = sorted((t['entry'], t['lootid']) for t in world['creature_template'] if t['lootid'] and t['lootid'] != t['entry'])
+    out = ['// AzerothCore ' + PIN + ' creature_template {entry, lootid} where they differ; generated by tools/local_realm/generate_creature_loot.py.']
+    out += ['{%du,%du},' % r for r in ids]
+    (args.include / 'local_creature_loot_ids_generated.inc').write_text('\n'.join(out) + '\n')
+    print(f'{len(tables)} tables, {len(references)} references, {sum(len(t) for t in tables.values())} rows, {len(ids)} lootids')
+
+
+if __name__ == '__main__':
+    main()

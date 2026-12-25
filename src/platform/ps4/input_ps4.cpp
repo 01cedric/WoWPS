@@ -26,7 +26,9 @@
 
 #include "platform/ps4/ps4_platform.hpp"
 #include "platform/ps4/input_ps4.hpp"
+#include "platform/ps4/context_cross.hpp"
 #include "platform/ps4/sdl_scancode_compat.h"
+#include "addons/consoleport_bridge.hpp"
 #include "core/logger.hpp"
 
 #include <orbis/Pad.h>
@@ -56,7 +58,8 @@ namespace {
 
 // Radial dead zone of both sticks, after which the deflection is rescaled to
 // 0..1 so the first usable value is small rather than a jump.
-constexpr float kStickDeadzone = 0.20f;
+// Player-tunable (Settings > Controller); the defaults are the old constants.
+float kStickDeadzone = 0.20f;
 
 // Left stick -> movement keys. Sideways asks for more of the stick than
 // forward, and each direction lets go later than it took hold (the same
@@ -70,11 +73,11 @@ constexpr float kReleaseHysteresis = 0.10f;
 // small deflections are fine adjustments.
 constexpr float kLookEngage = 0.25f;
 constexpr float kLookRelease = 0.15f;
-constexpr float kLookPixelsPerSecond = 1400.0f;
+float kLookPixelsPerSecond = 1400.0f;
 constexpr float kLookCurve = 1.6f;
 
 // Right stick -> cursor, when it is not looking.
-constexpr float kCursorPixelsPerSecond = 1100.0f;
+float kCursorPixelsPerSecond = 1100.0f;
 constexpr float kCursorCurve = 1.5f;
 
 // D-pad up/down -> wheel: one notch on the press, then repeats while held.
@@ -135,6 +138,10 @@ unsigned s_menuOwners = 0;
 uint32_t s_menuSuppressedButtons = 0;
 bool s_cursorMode = false;        // R3: the right stick moves the cursor even in the world
 bool s_keyboardRequest = false;
+bool s_externalMapper = false;    // ConsolePort drives the pad (setInputExternalMapper)
+bool s_mouselook = true;          // MouselookStart/Stop while the mapper drives it
+// Keys the interface's binding layer holds (setInputBindingHold).
+std::array<Uint8, SDL_NUM_SCANCODES> s_bindingHeld{};
 
 // The emulated keyboard: what the pad holds, indexed by scancode. Also what
 // SDL_GetKeyboardState returns.
@@ -425,6 +432,7 @@ void readPad(float dt) {
                 const OrbisPadTouch& t = data.touch.touch[0];
                 const float nx = static_cast<float>(t.x) / static_cast<float>(std::max<int>(s_touchResX, 1));
                 const float ny = static_cast<float>(t.y) / static_cast<float>(std::max<int>(s_touchResY, 1));
+                st.touchX = clampf(nx, 0.0f, 1.0f);
                 const float px = clampf(nx, 0.0f, 1.0f) * static_cast<float>(std::max(s_displayW - 1, 0));
                 const float py = clampf(ny, 0.0f, 1.0f) * static_cast<float>(std::max(s_displayH - 1, 0));
                 if (!s_lookEngaged) {
@@ -480,7 +488,10 @@ void applyLeftStick(std::array<bool, SDL_NUM_SCANCODES>& want) {
 void applyRightStick(float dt, bool& rightButton) {
     const PadState& st = s_padState;
     const float mag = std::sqrt(st.rx * st.rx + st.ry * st.ry);
-    const bool lookAllowed = s_inWorld && !s_menuOwners && !s_cursorMode && !s_textFocus && st.connected;
+    // With the mapper the stick is the mouse: the camera under mouse-look, the
+    // cursor without it (R3 is a mouse button then, not the cursor toggle).
+    const bool lookAllowed = s_inWorld && !s_menuOwners && !s_textFocus && st.connected &&
+                             (s_externalMapper ? s_mouselook : !s_cursorMode);
 
     if (!lookAllowed) {
         s_lookEngaged = false;
@@ -689,8 +700,35 @@ void pumpInput() {
     bool left = false;
     bool right = false;
     int wheel = 0;
+    // The built-in mapper (addons/consoleport_bridge.hpp): in the world, with
+    // no text field, keyboard or client menu, the pad presses the mapper's
+    // keys instead of kBindings.
+    const bool mapper = s_externalMapper && s_inWorld && !s_textFocus &&
+                        !s_applicationKeyboardOpen && !s_menuOwners;
+    contextCross.sample((st.buttons & ORBIS_PAD_BUTTON_CROSS) != 0,
+        (st.pressed & gameplayButtons & ORBIS_PAD_BUTTON_CROSS) != 0,
+        s_inWorld && s_actionBarNavigation && !s_cursorMode && !s_textFocus &&
+        !mapper && !s_menuOwners && !s_applicationKeyboardOpen && layer == Layer::Base && !padBindingWheelChord(gameplayButtons));
+    if (mapper) {
+        namespace cp = addons::consoleport;
+        const uint32_t held = cp::splitTouchPad(gameplayButtons, st.touchX);
+        for (const auto& k : cp::kPadKeys) {
+            const int sc = cp::scancodeForWowKey(k.key);
+            if (sc > 0 && (held & k.button)) want[static_cast<size_t>(sc)] = true;
+        }
+        if (held & cp::kShiftButton) want[SDL_SCANCODE_LSHIFT] = true;
+        if (held & cp::kCtrlButton) want[SDL_SCANCODE_LCTRL] = true;
+        left = (held & cp::kLeftMouseButton) != 0;
+        right = (held & cp::kRightMouseButton) != 0;
+        // Walking starts mouse-look, as ConsolePort's PLAYER_STARTED_MOVING
+        // mouse event does through its MoveForwardStart hook.
+        if (!s_mouselook && (std::fabs(st.lx) > kWalkDeadzone || std::fabs(st.ly) > kWalkDeadzone))
+            s_mouselook = true;
+    }
+    // P19 the binding wheel owns the D-pad and the face buttons while both triggers are held.
+    const bool bindingWheel = s_inWorld && s_actionBarNavigation && !s_textFocus && padBindingWheelChord(gameplayButtons);
     for (const PadBinding& b : kBindings) {
-        if (s_applicationKeyboardOpen || s_menuOwners || b.layer != layer) continue;
+        if (mapper || bindingWheel || s_applicationKeyboardOpen || s_menuOwners || b.layer != layer) continue;
         if(s_inWorld && s_actionBarNavigation && !s_textFocus &&
            (b.button==ORBIS_PAD_BUTTON_SQUARE || b.button==ORBIS_PAD_BUTTON_TRIANGLE))continue;
         const bool held = (gameplayButtons & b.button) != 0;
@@ -703,7 +741,7 @@ void pumpInput() {
                 // Base Cross jumps in camera mode. Menus own Cross separately;
                 // the explicit R3 cursor mode retains left click.
                 if (b.layer == Layer::Base && s_inWorld && !s_cursorMode && !s_textFocus)
-                    want[SDL_SCANCODE_SPACE] = want[SDL_SCANCODE_SPACE] || held;
+                    want[SDL_SCANCODE_SPACE] = want[SDL_SCANCODE_SPACE] || (held && !contextCross.claimed);
                 else left = left || held;
                 break;
             case Action::MouseRight:
@@ -748,6 +786,7 @@ void pumpInput() {
     if (!s_applicationKeyboardOpen && !s_menuOwners) applyLeftStick(want);
     applyRightStick(dt, right);
     if (!s_applicationKeyboardOpen) applyWheel(wheel);
+    for (size_t sc = 0; sc < want.size(); ++sc) want[sc] = want[sc] || s_bindingHeld[sc] != 0;
     applyKeys(want);
     applyMouseButtons(left, right);
 
@@ -765,6 +804,7 @@ bool inputCameraLooking() { return s_relativeMode || s_lookEngaged; }
 
 bool inputCursorVisible() {
     if (inputCameraLooking()) return false;
+    if (s_externalMapper && s_inWorld && !s_mouselook) return true;
     return !s_inWorld || s_cursorMode || s_textFocus || s_uiFocus || s_menuOwners || s_applicationKeyboardOpen;
 }
 
@@ -887,10 +927,27 @@ void getInputDisplaySize(int* width, int* height) {
 }
 
 void setInputActionBars(bool enabled) { s_actionBarNavigation=enabled; }
+void setInputExternalMapper(bool enabled) {
+    if (s_externalMapper == enabled) return;
+    s_externalMapper = enabled;
+    s_mouselook = true;
+    s_lookEngaged = false;
+    LOG_INFO("Pad: ", enabled ? "the built-in mapper drives ConsolePort" : "the client's own pad mapping");
+}
+bool inputExternalMapper() { return s_externalMapper; }
+void setInputMouselook(bool on) {
+    s_mouselook = on;
+    if (!on) s_lookEngaged = false;
+}
+bool inputMouselook() { return s_externalMapper ? s_mouselook : s_lookEngaged; }
+void setInputBindingHold(SDL_Scancode scancode, bool held) {
+    if (scancode <= SDL_SCANCODE_UNKNOWN || scancode >= SDL_NUM_SCANCODES) return;
+    s_bindingHeld[static_cast<size_t>(scancode)] = held ? 1 : 0;
+}
 void setInputInWorld(bool inWorld) {
     if (s_inWorld == inWorld) return;
     s_inWorld = inWorld;
-    if(!inWorld)s_actionBarNavigation=false;
+    if(!inWorld){s_actionBarNavigation=false;contextCross={};}
     s_lookEngaged = false;
     // A settings window from the old session must not own the character menu.
     s_menuOwners = 0;
@@ -963,6 +1020,13 @@ void setRelativeMouseMode(bool enabled) {
     }
 }
 
+
+void setInputStickTuning(float deadzone, float lookSpeed, float cursorSpeed) {
+    kStickDeadzone = clampf(deadzone, 0.05f, 0.40f);
+    kLookPixelsPerSecond = 1400.0f * clampf(lookSpeed, 0.25f, 3.0f);
+    kCursorPixelsPerSecond = 1100.0f * clampf(cursorSpeed, 0.25f, 3.0f);
+}
+
 }  // namespace ps4
 }  // namespace platform
 }  // namespace wowee
@@ -970,6 +1034,17 @@ void setRelativeMouseMode(bool enabled) {
 // ---- the SDL functions (sdl_scancode_compat.h) ------------------------------------------
 
 namespace ps4in = wowee::platform::ps4;
+// The mapper's button table is written against OrbisPadButton's values.
+namespace cpbits = wowee::addons::consoleport;
+static_assert(cpbits::kPadCross == ORBIS_PAD_BUTTON_CROSS && cpbits::kPadCircle == ORBIS_PAD_BUTTON_CIRCLE &&
+              cpbits::kPadSquare == ORBIS_PAD_BUTTON_SQUARE && cpbits::kPadTriangle == ORBIS_PAD_BUTTON_TRIANGLE &&
+              cpbits::kPadL1 == ORBIS_PAD_BUTTON_L1 && cpbits::kPadR1 == ORBIS_PAD_BUTTON_R1 &&
+              cpbits::kPadL2 == ORBIS_PAD_BUTTON_L2 && cpbits::kPadR2 == ORBIS_PAD_BUTTON_R2 &&
+              cpbits::kPadL3 == ORBIS_PAD_BUTTON_L3 && cpbits::kPadR3 == ORBIS_PAD_BUTTON_R3 &&
+              cpbits::kPadUp == ORBIS_PAD_BUTTON_UP && cpbits::kPadDown == ORBIS_PAD_BUTTON_DOWN &&
+              cpbits::kPadLeft == ORBIS_PAD_BUTTON_LEFT && cpbits::kPadRight == ORBIS_PAD_BUTTON_RIGHT &&
+              cpbits::kPadOptions == ORBIS_PAD_BUTTON_OPTIONS && cpbits::kPadTouchPad == ORBIS_PAD_BUTTON_TOUCH_PAD,
+              "consoleport_bridge.hpp's pad bits must be OrbisPadButton's");
 
 int SDL_PollEvent(SDL_Event* event) {
     using namespace wowee::platform::ps4;

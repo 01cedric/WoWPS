@@ -4,6 +4,14 @@
 #include <limits>
 using namespace wowee::game;
 int main() {
+    LocalCombatEvent dot;dot.kind=LocalCombatEventKind::PeriodicDamage;dot.attempted=100;
+    dot.resisted=100;dot.outcome=LocalMeleeOutcome::Critical;
+    assert(localProcEventHitMask(dot)==0); // Fully mitigated periodic damage is not an actual hit.
+    dot.resisted=0;dot.absorbed=100;assert(localProcEventHitMask(dot)==LocalProcHitAbsorb);
+    dot.absorbed=99;dot.effective=1;assert(localProcEventHitMask(dot)==(LocalProcHitAbsorb|LocalProcHitCritical));
+    dot.kind=LocalCombatEventKind::SpellHit;dot.absorbed=dot.effective=0;dot.outcome=LocalMeleeOutcome::Immune;
+    assert(localProcEventHitMask(dot)==LocalProcHitImmune);
+    dot.outcome=LocalMeleeOutcome::Miss;assert(localProcEventHitMask(dot)==LocalProcHitMiss);
     LocalProcDefinition p;p.flags=0x8;p.chance=100;
     LocalCombatEvent e;e.source=10;e.target=20;e.attempted=e.effective=40;e.kind=LocalCombatEventKind::NpcMelee;e.schoolMask=1;
     assert(localProcMatches(p,e,20));assert(!localProcMatches(p,e,10));assert(!localProcMatches(p,e,99));

@@ -12,7 +12,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools/local_realm"))
 from import_quest_chains import (ACTIVE, COMPLETE, NONE, REWARDED, Unsupported,
-                                 canonical, compile_rules, conjunction, convert, read_pack)
+                                 canonical, compile_rules, conjunction, convert, libstdcxx_iteration_order, read_pack)
 
 
 def source(ids):
@@ -97,8 +97,21 @@ class QuestChainCompilerTests(unittest.TestCase):
         a[4]["prevquestid"] = 1
         a[3]["nextquestid"] = 4
         rule = gates(c, t, a)[4]
-        self.assertTrue(rule["unsupportedReason"])
-        self.assertFalse(admits(rule, {1: REWARDED, 3: REWARDED}))
+        # P15 the mixture follows LoadQuests' walk of the QuestMap (libstdc++: 4, 3, 2, 1 for these keys): quest 4's own
+        # PrevQuestId 1 is pushed before 3's NextQuestId, so the each-from-all group decides first.
+        self.assertFalse(rule["unsupportedReason"])
+        self.assertEqual([r["when"]["questId"] for r in rule["orderedPrevious"]], [1, 3])
+        for values in itertools.product((NONE, ACTIVE, COMPLETE, REWARDED), repeat=3):
+            state = dict(zip((1, 2, 3), values))
+            expected = all(state[m] == REWARDED for m in (1, 2)) if state[1] == REWARDED else state[3] == REWARDED
+            self.assertEqual(admits(rule, state), expected)
+
+    def test_libstdcxx_iteration_order_matches_the_compiled_map(self):
+        # P15 orders printed by a g++ 13 build iterating std::unordered_map<uint32_t, int> after these inserts (the rehash
+        # from 13 to 29 buckets at the 14th key, collisions at the bucket's head).
+        self.assertEqual(libstdcxx_iteration_order(range(1, 31)),
+                         [30, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1] + list(range(14, 30)))
+        self.assertEqual(libstdcxx_iteration_order([100, 7, 13, 26, 39, 1000, 14, 27, 2]), [2, 27, 14, 1000, 39, 26, 13, 7, 100])
 
     def test_same_negative_group_alternatives_match_source_for_every_state(self):
         c, t, a = source([1, 2, 3, 4])
@@ -153,10 +166,25 @@ class QuestChainCompilerTests(unittest.TestCase):
         self.assertTrue(gates(c, t, a, contradictory)[2]["unsupportedReason"])
 
     def test_repeatable_and_all_seasonal_sort_categories_are_blocked(self):
+        # 2.73: a seasonal quest is done once per character locally, so a rule
+        # naming one compiles; repeatable, daily and weekly predecessors stay
+        # closed.
         for sort in (-22, -284, -366, -369, -370, -374, -376):
             c, t, a = source([1, 2])
             t[1]["questsortid"] = sort
             a[2]["prevquestid"] = 1
+            self.assertFalse(gates(c, t, a)[2]["unsupportedReason"])
+        # P15 Player::SatisfyQuestPreviousQuest: a repeatable, daily or weekly predecessor compiles to IsQuestRewarded of the
+        # repeatable (rewardedRepeatable: rewarded at least once, Save108); one in an each-from-all group (< 0) stays closed.
+        for flags, special in ((0x1000, 0), (0x8000, 0), (0, 1)):
+            c, t, a = source([1, 2])
+            t[1]["flags"] = flags
+            a[1]["specialflags"] = special
+            a[2]["prevquestid"] = 1
+            rule = gates(c, t, a)[2]
+            self.assertFalse(rule["unsupportedReason"])
+            self.assertEqual(rule["alternatives"], [[{"rewardedRepeatable": 1, "negated": False}]])
+            a[1]["exclusivegroup"] = -1
             self.assertTrue(gates(c, t, a)[2]["unsupportedReason"])
         c, t, a = source([1]); t[1]["questinfoid"] = 41
         self.assertFalse(gates(c, t, a)[1]["unsupportedReason"])
@@ -269,8 +297,21 @@ class QuestChainCompilerTests(unittest.TestCase):
             first = companion.read_bytes(), report.read_bytes()
             self.assertEqual(counts["inputCatalogQuests"], len(read_pack(ROOT / "assets/local_realm/catalog/quests.pack")))
             self.assertEqual(counts["compiledGates"] + counts["blockedGates"], counts["inputCatalogQuests"])
-            self.assertEqual((counts["inputCatalogQuests"], counts["compiledGates"], counts["blockedGates"]), (950, 947, 3))
-            self.assertEqual(counts["orderedPreviousGates"], 14)
+            # 4.1516 the catalog grew to 7054 quests with the 4.14xx script and instance ports (was 4408 / 4358 / 50);
+            # 4.1938 to 7952 with the later rounds' event, script and instance quests; P15 to 7960 (Cairne's Hoofprint 925,
+            # Hungry Nether Rays 11093, The Shattered Hand 1858, The Bloodcurse Legacy 9672, ...); P15 to 7966 (The Rescue 498, Nether Gas
+            # In a Fel Fire Engine 10850, Some Make Lemonade 12634, Don't Forget the Eggs! 13182, All Is Well That Ends Well 13631 / 13819); P15 to 7971 (The Spectral Chalice 4083, Your Fortune Awaits You... 7938 / 7944,
+            # Imprisoned in the Citadel 9525, Scourge Tactics 13008); P15 to 7979 (Deathblow to the Legion 10409, Trail of Fire 11241,
+            # Blast the Gateway 11516 by the P14 rows, Scratches 10556, Burning to Help 12683, Blood Quickening 24874 / 24879,
+            # Residue Rendezvous 24878); 104 blocked once CONDITION_SPAWNMASK (19) compiles (the fourteen ICC weekly / Archivum gates),
+            # 96 with CONDITION_AREAID (23: the six Fire Brigade / Fire Training) and CONDITION_DAILY_QUEST_DONE (43: 12692 / 12695),
+            # 4 with the repeatable predecessors / exclusive members / chain neighbours and the repeatable monthlies (P15 Save108);
+            # P15 7995 with the nine quests of pe-p15b (13110, 12243, 13190, 2962, 8955, 9019, 12227, 13233, 13234);
+            # 7986 with Avast Ye, Admiral! 4621, Learning to Leave and Return 12790 and the Bag of Fishing Treasures' 13845 / 14203 /
+            # 24431; 7981 with Book of the Ancients 6027 (the Serpent Statue) and Polishing the Helm 13006 (Hodir's Helm, size 100), none blocked once the libstdc++ predecessor order
+            # (Wild Leather 2851 / 2852), CONDITION_AURA (Congratulations! 12604) and CONDITION_WORLD_STATE (Apprentice Angler 8194) compile.
+            self.assertEqual((counts["inputCatalogQuests"], counts["compiledGates"], counts["blockedGates"]), (8011, 8011, 0))
+            self.assertEqual(counts["orderedPreviousGates"], 153)  # P15: 153 with the Wild Leather Boots / Leggings; 151 once the repeatable predecessors compile (11010); 150 with the 7966-quest catalog (and 7960); 4.1938: 149 with the 7952-quest catalog; 4.1516: 131 with 7054; 3.32: + two Midsummer quests; 3.33: + one; 3.37: + three; 3.40: + two
             rules = {q["id"]: q for q in json.loads(first[0])["quests"]}
             # Real Quest374 must wait for rewarded427; original catalog omitted it.
             self.assertFalse(admits(rules[374], {}))
@@ -280,6 +321,8 @@ class QuestChainCompilerTests(unittest.TestCase):
             self.assertFalse(admits(rules[5], {163: ACTIVE}))
             self.assertTrue(admits(rules[5], {163: REWARDED}))
             self.assertFalse(admits(rules[163], {5: ACTIVE}))
+            # 2.70: a plain repeatable quest has its own gate (Give Gerard a Drink).
+            self.assertEqual(rules[16]["unsupportedReason"], "")
             convert(ROOT, companion, report)
             self.assertEqual(first, (companion.read_bytes(), report.read_bytes()))
 

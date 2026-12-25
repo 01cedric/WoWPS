@@ -1,8 +1,10 @@
+#include "audio/ui_alert_gain.hpp"
 #include "audio/ui_sound_manager.hpp"
 #include "audio/sample_load.hpp"
 #include "audio/audio_engine.hpp"
 #include "pipeline/asset_manager.hpp"
 #include "core/logger.hpp"
+#include <chrono>
 
 namespace wowee {
 namespace audio {
@@ -207,10 +209,24 @@ void UiSoundManager::ensureSoundEntriesLoaded() {
         // The first row wins. Names repeat in this table and the later rows
         // are variants; a UI click wants one sound, not a different one each
         // time.
-        if (!paths.empty()) soundPathsByName_.emplace(name, std::move(paths));
+        if (!paths.empty()) {
+            soundNameById_.emplace(dbc->getUInt32(row, 0), name);
+            soundPathsByName_.emplace(name, std::move(paths));
+        }
     }
     LOG_INFO("UISoundManager: ", soundPathsByName_.size(),
              " sound names from SoundEntries.dbc");
+
+    // UISoundLookups: 0 ID, 1 SoundEntriesID, 2 SoundName.
+    if (auto lookups = assets_->loadDBCOptional("UISoundLookups.dbc");
+        lookups && lookups->isLoaded() && lookups->getFieldCount() >= 3) {
+        for (uint32_t row = 0; row < lookups->getRecordCount(); ++row) {
+            std::string name = lookups->getString(row, 2);
+            if (name.empty()) continue;
+            for (char& ch : name) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+            uiLookupIds_.emplace(std::move(name), lookups->getUInt32(row, 1));
+        }
+    }
 }
 
 bool UiSoundManager::playByName(const std::string& soundName) {
@@ -241,8 +257,114 @@ bool UiSoundManager::playByName(const std::string& soundName) {
     // answers false for anything else, and SoundEntries lists a couple of
     // thousand mp3s among its wavs - claiming success for one of those would
     // skip the fallback below this and play nothing at all.
-    return AudioEngine::instance().playSound2D(samplePlaybackSource(cached->second),
-                                               0.7f * volumeScale_, 1.0f);
+    return playUiSample(cached->second.path, 0.7f * volumeScale_, [&](float gain) {
+        if (voiceFilter_)
+            return AudioEngine::instance().playSound2DFiltered(samplePlaybackSource(cached->second), gain, voiceFilter_);
+        return AudioEngine::instance().playSound2D(samplePlaybackSource(cached->second), gain, 1.0f);
+    });
+}
+
+bool UiSoundManager::playUiLookup(std::string_view lookupName) {
+    if (!initialized_ || lookupName.empty()) return false;
+    ensureSoundEntriesLoaded();
+    std::string key(lookupName);
+    for (char& ch : key) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+    const auto it = uiLookupIds_.find(key);
+    return it != uiLookupIds_.end() && playById(it->second);
+}
+
+void UiSoundManager::playNewTaxiPath() { playUiLookup("NEWTAXIPATH"); }
+
+bool UiSoundManager::playById(uint32_t soundId) {
+    if (!initialized_ || soundId == 0) return false;
+    ensureSoundEntriesLoaded();
+    const auto it = soundNameById_.find(soundId);
+    // A row whose name repeats an earlier row plays the earlier row's files:
+    // playByName keeps the first row per name, as it always has.
+    return it != soundNameById_.end() && playByName(it->second);
+}
+
+void UiSoundManager::ensureVoiceTablesLoaded() {
+    if (voiceTablesBuilt_) return;
+    voiceTablesBuilt_ = true;           // once, whether or not it works
+    if (!assets_) return;
+    // VocalUISounds.dbc: 0 ID, 1 VocalUIEnum, 2 RaceID, 3..4 NormalSound
+    // [male, female], 5..6 PissedSound. 0 and 0xFFFFFFFF both mean "none".
+    if (auto dbc = assets_->loadDBC("VocalUISounds.dbc"); dbc && dbc->isLoaded() && dbc->getFieldCount() >= 5) {
+        for (uint32_t row = 0; row < dbc->getRecordCount(); ++row) {
+            const uint32_t key = (dbc->getUInt32(row, 1) << 8) | (dbc->getUInt32(row, 2) & 0xFFu);
+            vocalErrorSounds_[key] = {dbc->getUInt32(row, 3), dbc->getUInt32(row, 4)};
+        }
+    }
+    // EmotesTextSound.dbc: 0 ID, 1 EmotesTextID, 2 RaceID, 3 SexID (0 male,
+    // 1 female), 4 SoundID.
+    if (auto dbc = assets_->loadDBC("EmotesTextSound.dbc"); dbc && dbc->isLoaded() && dbc->getFieldCount() >= 5) {
+        for (uint32_t row = 0; row < dbc->getRecordCount(); ++row) {
+            const uint64_t key = (uint64_t(dbc->getUInt32(row, 1)) << 16) |
+                                 ((dbc->getUInt32(row, 2) & 0xFFu) << 1) | (dbc->getUInt32(row, 3) & 1u);
+            textEmoteSounds_[key] = dbc->getUInt32(row, 4);
+        }
+    }
+}
+
+bool UiSoundManager::playVocalError(int vocalEnum, uint8_t race, bool female, uint32_t soundFilterId) {
+    if (!initialized_ || vocalEnum < 0) return false;
+    ensureVoiceTablesLoaded();
+    // Deviation: the client waits for the previous line to finish; this client
+    // has no completion signal for a 2-D sample, so a fixed 2 s gap stands in.
+    const double now = std::chrono::duration<double>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (now - lastVocalErrorTime_ < 2.0) return false;
+    const auto it = vocalErrorSounds_.find((static_cast<uint32_t>(vocalEnum) << 8) | race);
+    if (it == vocalErrorSounds_.end()) return false;
+    const uint32_t id = female ? it->second.second : it->second.first;
+    if (id == 0 || id == 0xFFFFFFFFu) return false;
+    voiceFilter_ = soundFilterId;
+    const bool played = playById(id);
+    voiceFilter_ = 0;
+    if (!played) return false;
+    lastVocalErrorTime_ = now;
+    return true;
+}
+
+bool UiSoundManager::playTextEmoteSound(uint32_t textEmoteId, uint8_t race, bool female, uint32_t soundFilterId) {
+    if (!initialized_ || textEmoteId == 0) return false;
+    ensureVoiceTablesLoaded();
+    const auto it = textEmoteSounds_.find((uint64_t(textEmoteId) << 16) | (uint64_t(race) << 1) | (female ? 1u : 0u));
+    if (it == textEmoteSounds_.end() || it->second == 0) return false;
+    voiceFilter_ = soundFilterId;
+    const bool played = playById(it->second);
+    voiceFilter_ = 0;
+    return played;
+}
+
+uint32_t UiSoundManager::itemGroupSoundId(uint32_t displayId, bool putDown) {
+    if (!itemSoundTablesBuilt_) {
+        itemSoundTablesBuilt_ = true;
+        if (assets_) {
+            // ItemDisplayInfo (3.3.5a, 25 fields): 12 GroupSoundIndex. ItemGroupSounds: 0 ID, 1..4 Sound
+            // (1 pick up, 2 put down; columns 3 and 4 hold only the first six rows' generic sounds).
+            if (auto dbc = assets_->loadDBCOptional("ItemDisplayInfo.dbc"); dbc && dbc->isLoaded() && dbc->getFieldCount() > 12) {
+                for (uint32_t r = 0; r < dbc->getRecordCount(); ++r)
+                    if (const uint32_t g = dbc->getUInt32(r, 12)) displayGroupSound_[dbc->getUInt32(r, 0)] = g;
+            }
+            if (auto dbc = assets_->loadDBCOptional("ItemGroupSounds.dbc"); dbc && dbc->isLoaded() && dbc->getFieldCount() >= 3) {
+                for (uint32_t r = 0; r < dbc->getRecordCount(); ++r)
+                    itemGroupSounds_[dbc->getUInt32(r, 0)] = {dbc->getUInt32(r, 1), dbc->getUInt32(r, 2)};
+            }
+        }
+    }
+    const auto d = displayGroupSound_.find(displayId);
+    if (d == displayGroupSound_.end()) return 0;
+    const auto g = itemGroupSounds_.find(d->second);
+    if (g == itemGroupSounds_.end()) return 0;
+    return putDown ? g->second.second : g->second.first;
+}
+
+bool UiSoundManager::playItemGroupSound(uint32_t displayId, bool putDown) {
+    if (!initialized_ || !displayId) return false;
+    const uint32_t id = itemGroupSoundId(displayId, putDown);
+    return id && playById(id);
 }
 
 bool UiSoundManager::playFile(const std::string& path) {
@@ -258,15 +380,18 @@ bool UiSoundManager::playFile(const std::string& path) {
         cached = namedSamples_.emplace(path, std::move(sample)).first;
     }
     if (!cached->second.loaded) return false;
-    return AudioEngine::instance().playSound2D(samplePlaybackSource(cached->second),
-                                               0.7f * volumeScale_, 1.0f);
+    return playUiSample(path, 0.7f * volumeScale_, [&](float gain) {
+        return AudioEngine::instance().playSound2D(samplePlaybackSource(cached->second), gain, 1.0f);
+    });
 }
 
 void UiSoundManager::playSound(const std::vector<UISample>& library) {
     if (!initialized_ || library.empty() || !library[0].loaded) return;
 
     float volume = 0.7f * volumeScale_;
-    AudioEngine::instance().playSound2D(samplePlaybackSource(library[0]), volume, 1.0f);
+    playUiSample(library[0].path, volume, [&](float gain) {
+        return AudioEngine::instance().playSound2D(samplePlaybackSource(library[0]), gain, 1.0f);
+    });
 }
 
 void UiSoundManager::setVolumeScale(float scale) {
@@ -289,9 +414,9 @@ void UiSoundManager::playButtonClick() { playSound(buttonClickSounds_); }
 void UiSoundManager::playMenuButtonClick() { playSound(menuButtonSounds_); }
 
 // Quest sounds
-void UiSoundManager::playQuestActivate() { playSound(questActivateSounds_); }
+void UiSoundManager::playQuestActivate() { if (!playUiLookup("QUESTADDED")) playSound(questActivateSounds_); }
 void UiSoundManager::playQuestComplete() { playSound(questCompleteSounds_); }
-void UiSoundManager::playQuestFailed() { playSound(questFailedSounds_); }
+void UiSoundManager::playQuestFailed() { if (!playUiLookup("QUESTFAILED")) playSound(questFailedSounds_); }
 void UiSoundManager::playQuestUpdate() { playSound(questUpdateSounds_); }
 void UiSoundManager::playFishingBite() { playSound(fishingBiteSounds_); }
 
@@ -315,6 +440,7 @@ void UiSoundManager::playLevelUp() {
     if (lastLevelUpAt_.time_since_epoch().count() != 0 &&
         std::chrono::duration<float>(now - lastLevelUpAt_).count() < 0.2f) return;
     lastLevelUpAt_ = now;
+    if (playUiLookup("LEVELUP")) return;   // 4.1868 the original's lookup (Sound\\Spells\\LevelUp.wav)
     playSound(levelUpSounds_);
 }
 
@@ -327,7 +453,7 @@ void UiSoundManager::playTargetSelect() { playSound(selectTargetSounds_); }
 void UiSoundManager::playTargetDeselect() { playSound(deselectTargetSounds_); }
 
 // Chat notifications
-void UiSoundManager::playWhisperReceived() { playSound(whisperSounds_); }
+void UiSoundManager::playWhisperReceived() { if (!playUiLookup("TELLMESSAGE")) playSound(whisperSounds_); }
 void UiSoundManager::playMailReceived() { playSound(mailSounds_); }
 
 // Minimap ping

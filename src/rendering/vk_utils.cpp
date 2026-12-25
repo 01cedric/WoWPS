@@ -32,10 +32,10 @@ AllocatedBuffer createBuffer(VmaAllocator allocator, VkDeviceSize size,
         allocInfo.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
     }
 
-    if (vmaCreateBuffer(allocator, &bufInfo, &allocInfo,
+    if (trackedVmaCreateBuffer(allocator, &bufInfo, &allocInfo,
             &result.buffer, &result.allocation, &result.info) != VK_SUCCESS) {
         LOG_ERROR("Failed to create VMA buffer (size=", size, ")");
-    }
+    } // 4.1500/4.1504: trackedVmaCreateBuffer does the debug lifetime accounting
 
     return result;
 }
@@ -79,7 +79,7 @@ AllocatedImage createImage(VkDevice device, VmaAllocator allocator,
         VmaAllocationInfo actual{};
         const auto allocated = allocatePs4Attachment(preferred, [&](uint32_t bits) {
             allocInfo.memoryTypeBits = bits;
-            return vmaCreateImage(allocator, &imgInfo, &allocInfo,
+            return trackedVmaCreateImage(allocator, &imgInfo, &allocInfo,
                 &result.image, &result.allocation, &actual);
         });
         imageResult = allocated.result;
@@ -98,7 +98,7 @@ AllocatedImage createImage(VkDevice device, VmaAllocator allocator,
     } else
 #endif
     {
-        imageResult = vmaCreateImage(allocator, &imgInfo, &allocInfo,
+        imageResult = trackedVmaCreateImage(allocator, &imgInfo, &allocInfo,
             &result.image, &result.allocation, nullptr);
     }
     if (imageResult != VK_SUCCESS) {
@@ -152,7 +152,7 @@ void destroyImage(VkDevice device, VmaAllocator allocator, AllocatedImage& image
         image.imageView = VK_NULL_HANDLE;
     }
     if (image.image) {
-        vmaDestroyImage(allocator, image.image, image.allocation);
+        trackedVmaDestroyImage(allocator, image.image, image.allocation);
         image.image = VK_NULL_HANDLE;
         image.allocation = VK_NULL_HANDLE;
     }

@@ -90,6 +90,62 @@ struct LocalTransportState {
     // can be re-seated after a reconnect without replaying the whole path.
     uint32_t segment = 0;
     float segmentFraction = 0;
+    // P16 an instance's script-created MotionTransport (the Icecrown gunships); 0 for the world's routes.
+    uint32_t instanceId = 0;
+};
+
+// P16 TransportMgr::GeneratePath's KeyFrame (TransportMgr.h): one TaxiPathNode row of a MO_TRANSPORT's path,
+// with the distances and times its MotionTransport::Update and CalculateSegmentPos read. `spline` indexes
+// LocalMotionTransportTemplate::splines (TransportSpline), -1 for none; `index` is the frame's point there.
+struct LocalMotionKeyFrame {
+    LocalTaxiWaypoint node;
+    uint32_t index = 0;
+    float initialOrientation = 0;
+    float distSinceStop = -1, distUntilStop = -1, distFromPrev = -1;
+    float timeFrom = 0, timeTo = 0;
+    bool teleport = false;
+    uint32_t arriveTime = 0, departureTime = 0;
+    int spline = -1;
+    float nextDistFromPrev = 0;
+    uint32_t nextArriveTime = 0;
+    bool stopFrame() const { return node.flags == 2; } // KeyFrame::IsStopFrame: actionFlag == 2
+};
+// Movement::Spline<double> in ModeCatmullrom as SplineBase::InitCatmullRom lays it out: points[0] the virtual
+// point before the first control, points[lo..hi] the controls, points[hi+1] the last control repeated;
+// lengths[i] the length from index_lo to point i (Spline::initLengths, STEPS_PER_SEGMENT 3).
+struct LocalMotionSpline {
+    struct Point { float x = 0, y = 0, z = 0; };
+    std::vector<Point> points;
+    std::vector<double> lengths;
+    int lo = 0, hi = 0;
+    void evaluate(int index, float t, float& x, float& y, float& z) const;           // EvaluateCatmullRom
+    void derivative(int index, float t, float& x, float& y, float& z) const;         // EvaluateDerivativeCatmullRom
+    float segmentLength(int index) const;                                             // SegLengthCatmullRom
+    double length(int first, int last) const { return lengths[size_t(last)] - lengths[size_t(first)]; }
+};
+// P16 TransportTemplate for a MO_TRANSPORT gameobject_template a script creates (local_instance_transports_generated.inc):
+// data0 the TaxiPath, data1 moveSpeed, data2 accelRate, data6 the crew's transport map, data8 canBeStopped.
+struct LocalMotionTransportTemplate {
+    uint32_t entry = 0, displayId = 0, pathId = 0, crewMapId = 0, mapId = 0;
+    float speed = 0, accel = 0;
+    bool canBeStopped = false;
+    std::string name;
+    std::vector<LocalMotionKeyFrame> keyFrames;
+    std::vector<LocalMotionSpline> splines;
+    uint32_t pathTime = 0;
+    float accelTime = 0, accelDist = 0;
+};
+// P16 MotionTransport's moving state (Transport.cpp): GO_STATE_ACTIVE 0 / GO_STATE_READY 1, the path progress in
+// milliseconds, the current and next key frame, the arrival/departure event latches, _pendingStop (EnableMovement)
+// and _isMoving. Deterministic: two consoles holding the same state and template advance it identically, which is
+// what lets a LAN guest run it between the host's decks.
+struct LocalMotionTransport {
+    uint32_t entry = 0, mapId = 0, instanceId = 0;
+    uint32_t pathProgress = 0;
+    uint32_t currentFrame = 0, nextFrame = 1;
+    bool triggeredArrival = false, triggeredDeparture = false, pendingStop = false, moving = true;
+    uint8_t goState = 0;
+    float x = 0, y = 0, z = 0, orientation = 0; // orientation as AzerothCore keeps it (the path tangent + pi)
 };
 
 // A player's flight in progress.
@@ -103,7 +159,16 @@ struct LocalFlightState {
     float speed = 32.0f;   // world units per second
     uint32_t originMap = 0;
     float originX = 0, originY = 0, originZ = 0, originOrientation = 0;
+    // Player::m_taxi's destination tail (ActivateTaxiPathTo over several nodes): the paths still to fly after
+    // the current one and each one's price (FlightPathMovementGenerator::_pointsForPathSwitch: ceil(cost x discount),
+    // charged when that leg begins). `chargePending` is the price of the leg that has just begun, for the realm to
+    // take (Player::ModifyMoney) and clear.
+    std::vector<uint32_t> nextPaths, nextCosts;
+    uint32_t chargePending = 0;
 };
+// a route longer than this many legs is refused (a corruption guard; 3.3.5a's longest known-node routes are far
+// shorter).
+inline constexpr size_t kLocalMaxTaxiLegs = 32;
 
 class LocalTravelNetwork {
 public:
@@ -171,12 +236,25 @@ public:
     // not reach its own declared stops.
     float pathEndpointGap(uint32_t pathId, uint32_t nodeId, bool pathStart) const;
 
-    // Nodes reachable from `fromNode` by a single direct route, restricted to
-    // the nodes the player has already discovered. Retail lets a player fly to
-    // any known node via connecting hops; this keeps it to routes the client
-    // actually describes, so no invented geometry is ever flown.
+    // nodes reachable from `fromNode` through the nodes the player has
+    // discovered, by one or more client-described paths (the 3.3.5a taxi map
+    // offers every known node it can reach by connecting hops; the client then
+    // sends the whole node list with CMSG_ACTIVATETAXIEXPRESS).
     std::vector<uint32_t> destinationsFrom(uint32_t fromNode,
                                            const std::vector<uint32_t>& knownNodes) const;
+    // the paths of the route from `fromNode` to `toNode` through known
+    // nodes, in flying order; empty when none. The 3.3.5a client picks the node
+    // list itself (Blizzard's taxi map code, not in AzerothCore); this takes the
+    // route of least total path length, which is TrinityCore's TaxiPathGraph
+    // weighting - a stated approximation of the client's choice. AzerothCore
+    // only checks that each consecutive pair has a path (ObjectMgr::GetTaxiPath),
+    // which every route here satisfies by construction.
+    std::vector<const LocalTaxiPath*> route(uint32_t fromNode, uint32_t toNode,
+                                            const std::vector<uint32_t>& knownNodes) const;
+    // a multi-leg flight over `legs` (from route()); `legCosts[i]` is the
+    // price charged as leg i begins (leg 0's is charged by the caller at take-off).
+    bool beginRoute(const std::vector<const LocalTaxiPath*>& legs,
+                    const std::vector<uint32_t>& legCosts, LocalFlightState& flight) const;
 
     // --- Transports ---------------------------------------------------------
 
@@ -198,15 +276,39 @@ public:
     void sampleTransports(double worldSeconds,
                           std::vector<LocalTransportState>& out) const;
 
+    // --- P16 script-created motion transports (TransportMgr::CreateTransport) ---
+
+    // The MO_TRANSPORT templates no `transports` row spawns (local_instance_transports_generated.inc), with
+    // TransportMgr::GeneratePath's key frames built from the client's TaxiPathNode rows; null when the entry is
+    // not one or its path has fewer than two usable frames.
+    const LocalMotionTransportTemplate* motionTemplate(uint32_t entry) const;
+    // TransportMgr::GeneratePath on `path` (exposed for the tests).
+    static bool buildMotionTemplate(LocalMotionTransportTemplate& tmpl, const std::vector<LocalTaxiWaypoint>& path);
+    // TransportMgr::CreateTransport + MotionTransport::CreateMoTrans: at the first key frame, progress 0.
+    static bool createMotionTransport(const LocalMotionTransportTemplate& tmpl, uint32_t instanceId, LocalMotionTransport& out);
+    // MotionTransport::Update(diff) without its AI and passengers: the TaxiPathNode arrival/departure events it
+    // reaches are appended to `events` in order (DoEventIfAny; the caller runs ScriptsStart and EventInform).
+    // EnableMovement is `t.pendingStop = !enabled` when the template canBeStopped.
+    static void updateMotionTransport(const LocalMotionTransportTemplate& tmpl, LocalMotionTransport& t, uint32_t diff,
+                                      std::vector<uint32_t>& events);
+    static LocalTransportState motionTransportState(const LocalMotionTransport& t);
+
     // Advance a flight. Returns true while the flight is still running; sets
     // the player's position through the out parameters either way, so the
     // final call lands the player exactly on the destination node.
     bool advanceFlight(LocalFlightState& flight, float seconds, uint32_t& mapId,
                        float& x, float& y, float& z, float& orientation) const;
+    // FlightPathMovementGenerator::DoEventIfAny: the TaxiPathNode events of the waypoints a flight along pathId
+    // reaches between the distances `from` (exclusive; a negative one takes the first waypoint too) and `to` (inclusive),
+    // in path order - a waypoint's ArrivalEventID as it is reached, then its DepartureEventID unless it is the path's last.
+    void flightEvents(uint32_t pathId, float from, float to, std::vector<uint32_t>& out) const;
 
     // Start a flight along a direct route. Returns false when no such route
     // exists in the client data.
     bool beginFlight(uint32_t fromNode, uint32_t toNode, LocalFlightState& flight) const;
+    // Player::ActivateTaxiPathTo(pathId): a flight along one TaxiPath row
+    // (a spell-sent taxi), from its first node to its destination node.
+    bool beginFlightPath(uint32_t pathId, LocalFlightState& flight) const;
 
 private:
     std::vector<LocalTaxiNode> nodes_;
@@ -237,6 +339,7 @@ private:
         std::vector<TransportSpan> spans;
     };
     std::vector<TransportSchedule> transportSchedules_;
+    std::vector<LocalMotionTransportTemplate> motionTemplates_; // P16, rebuilt by setClientData
     bool buildTransportSchedule(const LocalTransportRoute&, TransportSchedule&) const;
     const PathGeometry* geometryFor(uint32_t pathId) const;
 };

@@ -1,5 +1,7 @@
 #pragma once
 #include "game/local_gameplay.hpp"
+#include <algorithm>
+#include <iterator>
 
 namespace wowee::game {
 // P04 diminishing returns. Transcribed from the pinned reference at
@@ -64,9 +66,7 @@ inline LocalDiminishingGroup localDiminishingGroupForSpell(const LocalSpellDefin
     // a group, and it is recorded as a divergence rather than as a port.
     if(!d.damage&&!d.periodicDamage&&!d.snarePercent&&!d.controlProfile&&!d.npcPlayerControl&&!d.npcWeaponEffect&&!d.npcWeaponPercent)return G::None;
     // SpellMgr.cpp:112-116: an aura-11 taunt short-circuits every other rule.
-    // Nothing sets this today - aura 11 unlocks zero client spells and is not
-    // admitted (the source audit §6.5) - so the branch is
-    // reserved, not reachable, and the taunt ladder below has no producer.
+    // (4.995 the taunt auras take the ladder in applyCharacterTaunt.)
     if(d.controlProfile==3)return G::Taunt;
     const auto& f=d.spellFamilyFlags;
     switch(d.spellFamily) {
@@ -267,9 +267,22 @@ inline bool validLocalNpcDiminishing(const LocalRealmNpc& n) {
         const auto& r=n.diminishing[i];
         if(!r.group||r.group>uint8_t(LocalDiminishingGroup::DragonsBreath))return false;
         if(r.hitCount>localDiminishingMaxLevel(LocalDiminishingGroup(r.group)))return false;
-        if(r.stack>kLocalMaxNpcControls)return false;
+        if(r.stack>(r.group==uint8_t(LocalDiminishingGroup::Taunt)?kLocalMaxNpcTaunts:kLocalMaxNpcControls))return false; // 4.995 a taunt per aura
         for(size_t j=0;j<i;++j)if(n.diminishing[j].group==r.group)return false;
     }
     return true;
+}
+}
+namespace wowee::game {
+// creature_template flags_extra: OBEYS_TAUNT_DIMINISHING_RETURNS (1) and ALL_DIMINISH (2),
+// from generate_creature_diminishing.py.
+struct LocalCreatureDiminishing { uint32_t entry; uint8_t flags; };
+inline constexpr LocalCreatureDiminishing kLocalCreatureDiminishing[] = {
+#include "game/local_creature_diminishing_generated.inc"
+};
+inline uint8_t localCreatureDiminishingFlags(uint32_t entry) {
+    const auto it=std::lower_bound(std::begin(kLocalCreatureDiminishing),std::end(kLocalCreatureDiminishing),entry,
+        [](const LocalCreatureDiminishing& c,uint32_t e){return c.entry<e;});
+    return it!=std::end(kLocalCreatureDiminishing)&&it->entry==entry?it->flags:0;
 }
 }

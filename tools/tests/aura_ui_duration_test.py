@@ -1,28 +1,37 @@
+#!/usr/bin/env python3
+"""Run production owner sync, Lua 5.1 aura APIs and HUD sweep arithmetic."""
 from pathlib import Path
-import subprocess,tempfile
-r=Path(__file__).resolve().parents[2]
-s=(r/'src/game/game_handler_local.cpp').read_text()
-a=s.index('            auto& list=spellHandler_->getPlayerAurasMut();')
-b=s.index('\n        }',a)
-body=s[a:b]
-with tempfile.TemporaryDirectory() as d:
- p=Path(d);(p/'test.cpp').write_text('''
-#include "game/local_gameplay.hpp"
-#include "game/spell_defines.hpp"
-#include <chrono>
-#include <functional>
-#include <cassert>
-#include <iostream>
-using namespace wowee::game;
-struct Content{LocalSpellDefinition d;const LocalSpellDefinition* spell(uint32_t)const{return &d;}};
-struct Spells{std::vector<AuraSlot> a,mirror;auto& getPlayerAurasMut(){return a;}void mirrorAurasByGuid(uint64_t,const std::vector<AuraSlot>& v){mirror=v;}};
-struct UI{Spells sp;Spells* spellHandler_=&sp;unsigned events=0;std::function<void(std::string,std::vector<std::string>)> addonEventCallback_=[&](auto,auto){++events;};void sync(const LocalRealmPlayer& snapshot,const Content& content){
-'''+body+'''
-}};
-int main(){UI ui;Content c;c.d.durationMs=10000;LocalRealmPlayer p;p.guid=7;p.level=80;p.statAuras={{123,9000,0,0}};
-ui.sync(p,c);assert(ui.events==2&&ui.sp.a.size()==1&&ui.sp.a[0].spellId==123&&ui.sp.a[0].casterGuid==7&&ui.sp.a[0].maxDurationMs==10000&&ui.sp.a[0].charges==1&&ui.sp.a[0].flags&0x10);
-ui.sync(p,c);assert(ui.events==2);p.statAuras[0].remainingMs=5000;ui.sync(p,c);assert(ui.events==4);p.statAuras.clear();ui.sync(p,c);assert(ui.events==6&&ui.sp.a.empty()&&ui.sp.mirror.empty());
-std::cout<<"PASS production buff UI: identity, positive flag, duration, caster, bounded refresh events and confirmed removal\\n";}
-''')
- subprocess.run(['c++','-std=c++20','-I'+str(r/'include'),str(p/'test.cpp'),'-o',str(p/'test')],check=True)
- subprocess.run([str(p/'test')],check=True)
+import os
+import subprocess
+import sys
+import tempfile
+
+root = Path(__file__).resolve().parents[2]
+sync = (root / 'src/game/game_handler_local.cpp').read_text()
+start = sync.index('            auto& list=spellHandler_->getPlayerAurasMut();')
+end = sync.index('\n        }', start)
+api = (root / 'src/addons/lua_spell_api.cpp').read_text()
+api_start = api.index('static bool classCanDispel(')
+api_end = api.index('// ---------- UnitCastingInfo', api_start)
+hud = (root / 'src/ui/game_screen_hud.cpp').read_text()
+sweep_start = hud.index('                    float pct = 1.0f - static_cast<float>(remainMs)')
+sweep_end = hud.index('\n                    float cx =', sweep_start)
+flags = ['-fsanitize=address,undefined', '-fno-omit-frame-pointer'] if os.getenv('SANITIZE') == '1' else []
+with tempfile.TemporaryDirectory(prefix='wowps-aura-ui-') as temp:
+    out = Path(temp)
+    (out / 'owner_sync.inc').write_text(sync[start:end])
+    (out / 'aura_api.inc').write_text(api[api_start:api_end])
+    (out / 'hud_sweep.inc').write_text(hud[sweep_start:sweep_end])
+    lua = root / 'extern/lua-5.1.5/src'
+    sources = sorted(str(p) for p in lua.glob('*.c') if p.name not in ('lua.c', 'luac.c', 'print.c'))
+    subprocess.run([os.getenv('CC', 'cc'), '-O0', '-g', '-w', *flags, '-c', *sources], cwd=out, check=True)
+    exe = out / 'aura-ui'
+    subprocess.run([os.getenv('CXX', 'c++'), '-std=c++20', '-O0', '-g', *flags,
+        '-I'+str(root/'include'), '-I'+str(lua), '-I'+str(out),
+        str(root/'tools/tests/aura_ui_duration_test.cpp'), *map(str, out.glob('*.o')),
+        '-lm', '-ldl', '-o', str(exe)], check=True)
+    subprocess.run([str(exe)], check=True)
+    # Keep the prior actual-sync identity/stack/targeting regressions in this
+    # one release suite; each is freshly compiled with the same sanitizer flags.
+    for script in ('aura_ui_cancel_test.py', 'aura_ui_stacks_test.py', 'aura_ui_statistics_test.py'):
+        subprocess.run([sys.executable, str(root/'tools/tests'/script)], check=True)

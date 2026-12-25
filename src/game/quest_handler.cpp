@@ -1,3 +1,6 @@
+#include "game/client_request_packets.hpp"
+#include "game/notice_packets.hpp"
+#include "game/session_packets.hpp"
 #include "ui/framexml_takeover.hpp"
 #include "game/item_text.hpp"
 #include "game/quest_handler.hpp"
@@ -144,8 +147,7 @@ void QuestHandler::sendQuestGiverStatusQueries() {
         if (entity->getType() != ObjectType::UNIT) continue;
         auto unit = std::static_pointer_cast<Unit>(entity);
         if (unit->getNpcFlags() & NPC_FLAG_QUESTGIVER) {
-            network::Packet qsPkt(wireOpcode(Opcode::CMSG_QUESTGIVER_STATUS_QUERY));
-            qsPkt.writeUInt64(guid);
+            network::Packet qsPkt = request::questgiverStatusQuery(guid);
             owner_.getSocket()->send(qsPkt);
         }
     }
@@ -516,6 +518,12 @@ QuestHandler::QuestHandler(GameHandler& owner)
 // Opcode registrations
 // ---------------------------------------------------------------------------
 
+uint8_t QuestHandler::readExpansionQuestStatus(network::Packet& packet, void* self) {
+    auto* qh = static_cast<QuestHandler*>(self);
+    if (auto* parsers = qh->owner_.getPacketParsers()) return parsers->readQuestGiverStatus(packet);
+    return packet.readUInt8();
+}
+
 void QuestHandler::registerOpcodes(DispatchTable& table) {
 
     // ---- SMSG_GOSSIP_MESSAGE ----
@@ -525,6 +533,8 @@ void QuestHandler::registerOpcodes(DispatchTable& table) {
     table[Opcode::SMSG_QUESTGIVER_QUEST_LIST] = [this](network::Packet& packet) { handleQuestgiverQuestList(packet); };
 
     // ---- SMSG_GOSSIP_COMPLETE ----
+    // AC-layout: SMSG_GOSSIP_COMPLETE - AzerothCore 4e80596 PlayerMenu::SendCloseGossip writes
+    // `WorldPacket data(SMSG_GOSSIP_COMPLETE, 0)`, no body; handleGossipComplete reads nothing.
     table[Opcode::SMSG_GOSSIP_COMPLETE] = [this](network::Packet& packet) { handleGossipComplete(packet); };
 
     // ---- SMSG_NPC_TEXT_UPDATE ----
@@ -532,14 +542,10 @@ void QuestHandler::registerOpcodes(DispatchTable& table) {
 
     // ---- SMSG_GOSSIP_POI ----
     table[Opcode::SMSG_GOSSIP_POI] = [this](network::Packet& packet) {
-        if (!packet.hasRemaining(20)) return;
-        /*uint32_t flags =*/ packet.readUInt32();
-        float poiX = packet.readFloat();
-        float poiY = packet.readFloat();
-        uint32_t icon = packet.readUInt32();
-        uint32_t data = packet.readUInt32();
-        std::string name = packet.readString();
-        GossipPoi poi; poi.x = poiX; poi.y = poiY; poi.icon = icon; poi.data = data; poi.name = std::move(name);
+        GossipPoiData d;   // 4.1892 parseGossipPoi (session_packets.cpp)
+        if (!parseGossipPoi(packet, d)) return;
+        const float poiX = d.x, poiY = d.y; const uint32_t icon = d.icon;
+        GossipPoi poi; poi.x = d.x; poi.y = d.y; poi.icon = d.icon; poi.data = d.importance; poi.name = std::move(d.name);
         if (gossipPois_.size() >= 200) gossipPois_.erase(gossipPois_.begin());
         gossipPois_.push_back(std::move(poi));
         LOG_DEBUG("SMSG_GOSSIP_POI: x=", poiX, " y=", poiY, " icon=", icon);
@@ -549,6 +555,8 @@ void QuestHandler::registerOpcodes(DispatchTable& table) {
     table[Opcode::SMSG_QUESTGIVER_QUEST_DETAILS] = [this](network::Packet& packet) { handleQuestDetails(packet); };
 
     // ---- SMSG_QUESTLOG_FULL ----
+    // AC-layout: SMSG_QUESTLOG_FULL - AzerothCore 4e80596 WorldPackets::Quest::QuestLogFull::Write returns the
+    // empty packet; nothing is read.
     table[Opcode::SMSG_QUESTLOG_FULL] = [this](network::Packet& /*packet*/) {
         const std::string msg = "Your quest log is full (" +
             std::to_string(maxQuestLogSlots()) + " quests). Abandon a quest to make room.";
@@ -585,9 +593,10 @@ void QuestHandler::registerOpcodes(DispatchTable& table) {
 
     // ---- SMSG_QUESTGIVER_STATUS ----
     table[Opcode::SMSG_QUESTGIVER_STATUS] = [this](network::Packet& packet) {
-        if (packet.hasRemaining(9)) {
-            uint64_t npcGuid = packet.readUInt64();
-            uint8_t status = owner_.getPacketParsers()->readQuestGiverStatus(packet);
+        QuestgiverStatusEntry e;   // 4.1892 parseQuestgiverStatus (session_packets.cpp)
+        if (parseQuestgiverStatus(packet, e, &QuestHandler::readExpansionQuestStatus, this)) {
+            const uint64_t npcGuid = e.guid;
+            const uint8_t status = e.status;
             LOG_INFO("SMSG_QUESTGIVER_STATUS: npcGuid=0x", std::hex, npcGuid, std::dec,
                      " status=", static_cast<int>(status));
             npcQuestStatus_[npcGuid] = static_cast<QuestGiverStatus>(status);
@@ -596,14 +605,9 @@ void QuestHandler::registerOpcodes(DispatchTable& table) {
 
     // ---- SMSG_QUESTGIVER_STATUS_MULTIPLE ----
     table[Opcode::SMSG_QUESTGIVER_STATUS_MULTIPLE] = [this](network::Packet& packet) {
-        if (!packet.hasRemaining(4)) return;
-        uint32_t count = packet.readUInt32();
-        for (uint32_t i = 0; i < count; ++i) {
-            if (!packet.hasRemaining(9)) break;
-            uint64_t npcGuid = packet.readUInt64();
-            uint8_t status = owner_.getPacketParsers()->readQuestGiverStatus(packet);
-            npcQuestStatus_[npcGuid] = static_cast<QuestGiverStatus>(status);
-        }
+        std::vector<QuestgiverStatusEntry> marks;   // 4.1892 parseQuestgiverStatusMultiple (session_packets.cpp)
+        if (!parseQuestgiverStatusMultiple(packet, marks, &QuestHandler::readExpansionQuestStatus, this)) return;
+        for (const auto& e : marks) npcQuestStatus_[e.guid] = static_cast<QuestGiverStatus>(e.status);
     };
 
     // ---- SMSG_QUESTUPDATE_FAILED ----
@@ -621,10 +625,42 @@ void QuestHandler::registerOpcodes(DispatchTable& table) {
         }
     };
 
+    // ---- MSG_QUEST_PUSH_RESULT (server -> client) ----
+    // Player::SendPushToPartyResponse / WorldSession::HandleQuestPushResult write QuestPushResult:
+    // ObjectGuid (full uint64) of the member it is about + uint8 QuestShareMessages. The client used to drop it,
+    // so the sharer never saw "... has accepted your quest" or the reasons a share failed. The texts are
+    // GlobalStrings' ERR_QUEST_PUSH_*_S (3.3.5a); mangos servers write the same two fields.
+    table[Opcode::MSG_QUEST_PUSH_RESULT] = [this](network::Packet& packet) {
+        if (!packet.hasRemaining(9)) { packet.skipAll(); return; }
+        const uint64_t guid = packet.readUInt64();
+        const uint8_t msg = packet.readUInt8();
+        std::string who = owner_.lookupName(guid);
+        if (who.empty()) who = "Your party member";
+        std::string text;
+        switch (msg) {
+            case 0:  text = "Sharing quest with " + who + "..."; break;            // ERR_QUEST_PUSH_SUCCESS_S
+            case 1:  text = who + " is not eligible for that quest."; break;        // ERR_QUEST_PUSH_INVALID_S
+            case 2:  text = who + " has accepted your quest."; break;               // ERR_QUEST_PUSH_ACCEPTED_S
+            case 3:  text = who + " has declined your quest."; break;               // ERR_QUEST_PUSH_DECLINED_S
+            case 4:  text = who + " is busy."; break;                               // ERR_QUEST_PUSH_BUSY_S
+            case 5:  text = who + "'s quest log is full."; break;                   // ERR_QUEST_PUSH_LOG_FULL_S
+            case 6:  text = who + " is already on that quest."; break;              // ERR_QUEST_PUSH_ONQUEST_S
+            case 7:  text = who + " has completed that quest."; break;              // ERR_QUEST_PUSH_ALREADY_DONE_S
+            case 8:  text = who + " cannot take that quest today."; break;          // ERR_QUEST_PUSH_NOT_DAILY_S
+            case 9:  text = "Quest sharing timer has expired."; break;              // ERR_QUEST_PUSH_TIMER_EXPIRED_S
+            case 10: text = "You are not in a party."; break;                       // ERR_QUEST_PUSH_NOT_IN_PARTY_S
+            default: return;
+        }
+        // Deviation: the retail client routes these through UI_INFO_MESSAGE/the error frame by message; here
+        // the failures go to the error frame as well as chat, the progress/accept lines to chat only.
+        if (msg != 0 && msg != 2) owner_.addUIError(text);
+        owner_.addSystemChatMessage(text);
+    };
+
     // ---- SMSG_QUESTUPDATE_FAILEDTIMER ----
     table[Opcode::SMSG_QUESTUPDATE_FAILEDTIMER] = [this](network::Packet& packet) {
-        if (packet.hasRemaining(4)) {
-            uint32_t questId = packet.readUInt32();
+        uint32_t questId = 0;   // 4.1892 parseQuestIdOnly (QuestUpdateFailedTimer::Write)
+        if (parseQuestIdOnly(packet, questId)) {
             std::string questTitle;
             for (const auto& q : questLog_)
                 if (q.questId == questId && !q.title.empty()) { questTitle = q.title; break; }
@@ -636,10 +672,9 @@ void QuestHandler::registerOpcodes(DispatchTable& table) {
 
     // ---- SMSG_QUESTGIVER_QUEST_FAILED ----
     table[Opcode::SMSG_QUESTGIVER_QUEST_FAILED] = [this](network::Packet& packet) {
-        // uint32 questId + uint32 reason
-        if (packet.hasRemaining(8)) {
-            uint32_t questId = packet.readUInt32();
-            uint32_t reason = packet.readUInt32();
+        // uint32 questId + uint32 reason - 4.1892 parseQuestgiverQuestFailed (session_packets.cpp)
+        uint32_t questId = 0, reason = 0;
+        if (parseQuestgiverQuestFailed(packet, questId, reason)) {
             std::string questTitle;
             for (const auto& q : questLog_)
                 if (q.questId == questId && !q.title.empty()) { questTitle = q.title; break; }
@@ -667,7 +702,28 @@ void QuestHandler::registerOpcodes(DispatchTable& table) {
             uint32_t failReason = packet.readUInt32();
             pendingTurnInRewardRequest_ = false;
             const char* reasonStr = "Unknown";
-            switch (failReason) {
+            const bool wotlkReasons = !isClassicLikeExpansion() && !isActiveExpansion("tbc");
+            if (wotlkReasons) {
+                // AzerothCore 4e80596 QuestFailedReason (QuestDef.h): 7 is "already done" and
+                // 18 is a second "already on" (INVALIDREASON_QUEST_ALREADY_ON2); the old table read 18
+                // as "already completed" and so resynced an accepted quest as a finished one. The texts
+                // are the enum's DESCRIPTION lines. Mapped onto the 13/18 handling below as 13 = on
+                // quest, 18 = done.
+                switch (failReason) {
+                    case 0:  reasonStr = "You don't meet the requirements for that quest"; break;
+                    case 1:  reasonStr = "You are not high enough level for that quest"; break;
+                    case 6:  reasonStr = "That quest is not available to your race"; break;
+                    case 7:  reasonStr = "You have completed that quest"; failReason = 18; break;
+                    case 12: reasonStr = "You can only be on one timed quest at a time"; break;
+                    case 13: case 18: reasonStr = "You are already on that quest"; failReason = 13; break;
+                    case 16: reasonStr = "This quest requires an expansion enabled account"; break;
+                    case 21: reasonStr = "You don't have the required items with you"; break;
+                    case 23: reasonStr = "You don't have enough money for that quest"; break;
+                    case 26: reasonStr = "You have already completed 25 daily quests today"; break;
+                    case 27: reasonStr = "You cannot complete quests once you have reached tired time"; break;
+                    case 29: reasonStr = "You have completed that daily quest today"; break;
+                }
+            } else switch (failReason) {
                 case 0: reasonStr = "Don't have quest"; break;
                 case 1: reasonStr = "Quest level too low"; break;
                 case 4: reasonStr = "Insufficient money"; break;
@@ -710,9 +766,10 @@ void QuestHandler::registerOpcodes(DispatchTable& table) {
 
     // ---- SMSG_QUESTGIVER_QUEST_COMPLETE ----
     table[Opcode::SMSG_QUESTGIVER_QUEST_COMPLETE] = [this](network::Packet& packet) {
-        if (packet.hasRemaining(4)) {
-            uint32_t questId = packet.readUInt32();
-            LOG_INFO("Quest completed: questId=", questId);
+        QuestRewardedData reward;   // 4.1892 parseQuestgiverQuestComplete (QuestGiverQuestComplete::Write)
+        if (parseQuestgiverQuestComplete(packet, reward)) {
+            const uint32_t questId = reward.questId;
+            LOG_INFO("Quest completed: questId=", questId, " xp=", reward.experience, " money=", reward.money);
             if (pendingTurnInQuestId_ == questId) {
                 pendingTurnInQuestId_ = 0;
                 pendingTurnInNpcGuid_ = 0;
@@ -750,15 +807,13 @@ void QuestHandler::registerOpcodes(DispatchTable& table) {
     // ---- SMSG_QUESTUPDATE_ADD_KILL ----
     table[Opcode::SMSG_QUESTUPDATE_ADD_KILL] = [this](network::Packet& packet) {
         size_t rem = packet.getRemainingSize();
-        if (rem >= 12) {
-            uint32_t questId = packet.readUInt32();
+        QuestAddKillData kill;   // 4.1892 parseQuestUpdateAddKill (QuestUpdateAddKill::Write)
+        if (rem >= 12 && parseQuestUpdateAddKill(packet, kill)) {
+            const uint32_t questId = kill.questId;
             clearPendingQuestAccept(questId);
-            uint32_t entry = normalizeQuestObjectiveEntry(packet.readUInt32());
-            uint32_t count = packet.readUInt32();
-            uint32_t reqCount = 0;
-            if (packet.hasRemaining(4)) {
-                reqCount = packet.readUInt32();
-            }
+            uint32_t entry = normalizeQuestObjectiveEntry(kill.entry);
+            uint32_t count = kill.count;
+            uint32_t reqCount = kill.required;
 
             LOG_INFO("Quest kill update: questId=", questId, " entry=", entry,
                      " count=", count, "/", reqCount);
@@ -837,6 +892,8 @@ void QuestHandler::registerOpcodes(DispatchTable& table) {
     };
 
     // ---- SMSG_QUESTUPDATE_ADD_ITEM ----
+    // AC-layout: SMSG_QUESTUPDATE_ADD_ITEM - AzerothCore 4e80596 WorldPackets::Quest::QuestUpdateAddItem::Write
+    // returns the empty packet, so the eight-byte read below finds nothing to read from AzerothCore.
     table[Opcode::SMSG_QUESTUPDATE_ADD_ITEM] = [this](network::Packet& packet) {
         if (packet.hasRemaining(8)) {
             uint32_t itemId = packet.readUInt32();
@@ -954,8 +1011,8 @@ void QuestHandler::registerOpcodes(DispatchTable& table) {
                     break;
                 }
             }
-        } else if (rem >= 4) {
-            uint32_t questId = packet.readUInt32();
+        } else if (uint32_t questId = 0; rem >= 4 && parseQuestIdOnly(packet, questId)) {
+            // the AC shape: QuestUpdateComplete::Write, the quest id alone (parseQuestIdOnly).
             clearPendingQuestAccept(questId);
             // Visible at the default log level. This is the answer to "I did
             // the thing and nothing happened": it separates a server that
@@ -1093,8 +1150,31 @@ void QuestHandler::registerOpcodes(DispatchTable& table) {
             }
         }
 
-        const QuestQueryTextCandidate parsed = pickBestQuestQueryTexts(packet.getData(), isClassicLayout);
-        const QuestQueryObjectives objs = extractQuestQueryObjectives(packet.getData(), questLogStride);
+        // WotLK: PlayerMenu::SendQuestQueryResponse read field by field (parseQuestQueryResponse,
+        // notice_packets.cpp). When it reads the whole packet its values are used; the scoring readers below
+        // stay for the other layouts and for a body that does not read to its end.
+        QuestQueryData acQuest;
+        bool acLayout = false;
+        if (isActiveExpansion("wotlk")) {
+            network::Packet copy(packet.getOpcode(), packet.getData());
+            acLayout = parseQuestQueryResponse(copy, acQuest) && copy.getReadPos() == copy.getSize();
+        }
+        if (acLayout) {
+            questLevel = acQuest.level;
+            zoneOrSort = acQuest.zoneOrSort;
+        }
+        QuestQueryTextCandidate parsed = pickBestQuestQueryTexts(packet.getData(), isClassicLayout);
+        QuestQueryObjectives objs = extractQuestQueryObjectives(packet.getData(), questLogStride);
+        if (acLayout) {
+            parsed.title = normalizeQuestText(acQuest.title, true);
+            parsed.objectives = normalizeQuestText(acQuest.objectives, false);
+            parsed.description = normalizeQuestText(acQuest.details, false);
+            parsed.completionText = normalizeQuestText(acQuest.completedText, false);
+            parsed.score = std::max(parsed.score, 1000);
+            for (size_t i = 0; i < 4; ++i) objs.kills[i] = {acQuest.npcOrGo[i], acQuest.npcOrGoCount[i]};
+            for (size_t i = 0; i < 6; ++i) objs.items[i] = {acQuest.requiredItem[i], acQuest.requiredItemCount[i]};
+            objs.valid = true;
+        }
         // What the text and objective parses actually found, at warning so it
         // survives the default log. Two reports meet here: a blank description
         // panel, and no objectives shown on screen or in the log. The text
@@ -1126,7 +1206,19 @@ void QuestHandler::registerOpcodes(DispatchTable& table) {
                     parsed.debugThirdRaw.substr(0, 50), "\"",
                     " objParse: valid=", objs.valid ? 1 : 0,
                     " kills=", objKills, " items=", objItems);
-        const QuestQueryRewardsData rwds = QuestQueryRewardsParser::parse(packet.getData(), questLogStride);
+        QuestQueryRewardsData rwds = QuestQueryRewardsParser::parse(packet.getData(), questLogStride);
+        if (acLayout) {
+            rwds.rewardMoney = acQuest.rewardMoney;
+            rwds.itemId = acQuest.rewardItem; rwds.itemCount = acQuest.rewardItemCount;
+            rwds.choiceItemId = acQuest.choiceItem; rwds.choiceItemCount = acQuest.choiceItemCount;
+            rwds.sourceItemId = acQuest.sourceItem; rwds.rewardSpellId = acQuest.rewardSpell;
+            rwds.xpId = acQuest.xpId; rwds.rewardHonor = acQuest.rewardHonor;
+            rwds.bonusTalents = acQuest.bonusTalents; rwds.arenaPoints = acQuest.arenaPoints;
+            rwds.rewardTitleId = acQuest.titleId;
+            rwds.factionId = acQuest.factionId; rwds.factionValueId = acQuest.factionValue;
+            rwds.factionValueOverride = acQuest.factionOverride;
+            rwds.valid = true;
+        }
 
         for (auto& q : questLog_) {
             if (q.questId != questId) continue;
@@ -1250,10 +1342,8 @@ void QuestHandler::registerOpcodes(DispatchTable& table) {
 
     // ---- SMSG_QUESTUPDATE_ADD_PVP_KILL ----
     table[Opcode::SMSG_QUESTUPDATE_ADD_PVP_KILL] = [this](network::Packet& packet) {
-        if (packet.hasRemaining(12)) {
-            uint32_t questId = packet.readUInt32();
-            uint32_t count   = packet.readUInt32();
-            uint32_t reqCount = packet.readUInt32();
+        // AC QuestUpdateAddPvPKill::Write: QuestId, CurrentCount, RequiredCount (parseU32TripleNotice).
+        if (uint32_t questId = 0, count = 0, reqCount = 0; parseU32TripleNotice(packet, questId, count, reqCount)) {
 
             constexpr uint32_t PVP_KILL_ENTRY = 0u;
             for (auto& quest : questLog_) {
@@ -1285,16 +1375,10 @@ void QuestHandler::registerOpcodes(DispatchTable& table) {
 
     // ---- Completed quests response (moved from GameHandler) ----
     table[Opcode::SMSG_QUERY_QUESTS_COMPLETED_RESPONSE] = [this](network::Packet& packet) {
-        if (packet.hasRemaining(4)) {
-            uint32_t count = packet.readUInt32();
-            if (count <= 4096) {
-                for (uint32_t i = 0; i < count; ++i) {
-                    if (!packet.hasRemaining(4)) break;
-                    uint32_t questId = packet.readUInt32();
-                    owner_.completedQuestsRef().insert(questId);
-                }
-                LOG_DEBUG("SMSG_QUERY_QUESTS_COMPLETED_RESPONSE: ", count, " completed quests");
-            }
+        std::vector<uint32_t> done;   // 4.1892 parseQueryQuestsCompletedResponse (session_packets.cpp)
+        if (parseQueryQuestsCompletedResponse(packet, done)) {
+            owner_.completedQuestsRef().insert(done.begin(), done.end());
+            LOG_DEBUG("SMSG_QUERY_QUESTS_COMPLETED_RESPONSE: ", done.size(), " completed quests");
         }
         packet.skipAll();
     };
@@ -1457,8 +1541,7 @@ bool QuestHandler::requestQuestQuery(uint32_t questId, bool force) {
     if (questId == 0 || owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return false;
     if (!force && pendingQuestQueryIds_.count(questId)) return false;
 
-    network::Packet pkt(wireOpcode(Opcode::CMSG_QUEST_QUERY));
-    pkt.writeUInt32(questId);
+    network::Packet pkt = request::questQuery(questId);
     owner_.getSocket()->send(pkt);
     pendingQuestQueryIds_.insert(questId);
 
@@ -1466,9 +1549,7 @@ bool QuestHandler::requestQuestQuery(uint32_t questId, bool force) {
     if (owner_.getPacketParsers() && owner_.getPacketParsers()->questLogStride() == 5) {
         const uint32_t wirePoiQuery = wireOpcode(Opcode::CMSG_QUEST_POI_QUERY);
         if (wirePoiQuery != 0xFFFF) {
-            network::Packet poiPkt(static_cast<uint16_t>(wirePoiQuery));
-            poiPkt.writeUInt32(1);          // count = 1
-            poiPkt.writeUInt32(questId);
+            network::Packet poiPkt = request::questPoiQuery({questId});
             owner_.getSocket()->send(poiPkt);
         }
     }
@@ -1494,12 +1575,9 @@ void QuestHandler::acceptQuest() {
         // Ensure it's in our local log even if server already has it
         addQuestToLocalLogIfMissing(questId, currentQuestDetails_.title, currentQuestDetails_.objectives);
         requestQuestQuery(questId, false);
-        applyQuestStateFromFields(owner_.lastPlayerFieldsRef());
-        owner_.setQuestTracked(questId, true);
         // Re-query NPC status from server
         if (npcGuid && owner_.getSocket()) {
-            network::Packet qsPkt(wireOpcode(Opcode::CMSG_QUESTGIVER_STATUS_QUERY));
-            qsPkt.writeUInt64(npcGuid);
+            network::Packet qsPkt = request::questgiverStatusQuery(npcGuid);
             owner_.getSocket()->send(qsPkt);
         }
         dismissQuestDetails();
@@ -1551,8 +1629,7 @@ void QuestHandler::acceptQuest() {
 
     // Re-query quest giver status so marker updates (! → ?)
     if (npcGuid) {
-        network::Packet qsPkt(wireOpcode(Opcode::CMSG_QUESTGIVER_STATUS_QUERY));
-        qsPkt.writeUInt64(npcGuid);
+        network::Packet qsPkt = request::questgiverStatusQuery(npcGuid);
         owner_.getSocket()->send(qsPkt);
     }
 }
@@ -1580,6 +1657,12 @@ void QuestHandler::declineQuest(bool announce) {
     // Declining and dismissing leave the client in the same state and always
     // did, character for character.
     dismissQuestDetails(announce);
+    // the server's half of a decline: CMSG_QUESTGIVER_CANCEL carries nothing and AzerothCore 4e80596
+    // QuestHandler.cpp HandleQuestgiverCancel answers it with PlayerTalkClass->SendCloseGossip().
+    if (owner_.getState() == WorldState::IN_WORLD && owner_.getSocket()) {
+        const uint32_t wire = wireOpcode(Opcode::CMSG_QUESTGIVER_CANCEL);
+        if (wire != 0xFFFF) owner_.getSocket()->send(network::Packet(static_cast<uint16_t>(wire)));
+    }
 }
 
 void QuestHandler::closeGossip() {
@@ -1654,8 +1737,7 @@ void QuestHandler::chooseQuestReward(uint32_t rewardIndex) {
 
     // Re-query quest giver status so markers update
     if (npcGuid) {
-        network::Packet qsPkt(wireOpcode(Opcode::CMSG_QUESTGIVER_STATUS_QUERY));
-        qsPkt.writeUInt64(npcGuid);
+        network::Packet qsPkt = request::questgiverStatusQuery(npcGuid);
         owner_.getSocket()->send(qsPkt);
     }
 }
@@ -1687,8 +1769,7 @@ void QuestHandler::abandonQuest(uint32_t questId) {
 
     if (slotIndex >= 0 && slotIndex < 25) {
         if (owner_.getState() == WorldState::IN_WORLD && owner_.getSocket()) {
-            network::Packet pkt(wireOpcode(Opcode::CMSG_QUESTLOG_REMOVE_QUEST));
-            pkt.writeUInt8(static_cast<uint8_t>(slotIndex));
+            network::Packet pkt = request::questLogRemoveQuest(static_cast<uint8_t>(slotIndex));
             owner_.getSocket()->send(pkt);
         }
     } else {
@@ -1710,8 +1791,7 @@ void QuestHandler::abandonQuest(uint32_t questId) {
             if (entity->getType() != ObjectType::UNIT) continue;
             auto unit = std::static_pointer_cast<Unit>(entity);
             if (unit->getNpcFlags() & NPC_FLAG_QUESTGIVER) {
-                network::Packet qsPkt(wireOpcode(Opcode::CMSG_QUESTGIVER_STATUS_QUERY));
-                qsPkt.writeUInt64(guid);
+                network::Packet qsPkt = request::questgiverStatusQuery(guid);
                 owner_.getSocket()->send(qsPkt);
             }
         }
@@ -1733,8 +1813,7 @@ void QuestHandler::shareQuestWithParty(uint32_t questId) {
         owner_.raiseUiError("You must be in a group to share a quest.");
         return;
     }
-    network::Packet pkt(wireOpcode(Opcode::CMSG_PUSHQUESTTOPARTY));
-    pkt.writeUInt32(questId);
+    network::Packet pkt = request::pushQuestToParty(questId);
     owner_.getSocket()->send(pkt);
     // Local feedback: find quest title
     for (const auto& q : questLog_) {
@@ -1749,8 +1828,7 @@ void QuestHandler::shareQuestWithParty(uint32_t questId) {
 void QuestHandler::acceptSharedQuest() {
     if (!pendingSharedQuest_ || !owner_.getSocket()) return;
     pendingSharedQuest_ = false;
-    network::Packet pkt(wireOpcode(Opcode::CMSG_QUEST_CONFIRM_ACCEPT));
-    pkt.writeUInt32(sharedQuestId_);
+    network::Packet pkt = request::questConfirmAccept(sharedQuestId_);
     owner_.getSocket()->send(pkt);
     // Auto-track the accepted shared quest, same as a normal accept.
     owner_.setQuestTracked(sharedQuestId_, true);
@@ -2052,16 +2130,14 @@ void QuestHandler::applyQuestStateFromFields(const FlatFieldMap& fields) {
         uint32_t questId = idIt->second;
         if (questId == 0) continue;
 
-        // Server fields also introduce quests accepted before login or by a
-        // server script. A pending local Accept click is not required.
-        if (!hasQuestInLog(questId)) {
+        // Add quest to local log only if we have a pending accept for it
+        if (!hasQuestInLog(questId) && pendingQuestAcceptTimeouts_.count(questId) != 0) {
             addQuestToLocalLogIfMissing(questId, "Quest #" + std::to_string(questId), "");
             requestQuestQuery(questId, false);
             // Re-query quest giver status for the NPC that gave us this quest
             auto pendingIt = pendingQuestAcceptNpcGuids_.find(questId);
             if (pendingIt != pendingQuestAcceptNpcGuids_.end() && pendingIt->second != 0 && owner_.getSocket()) {
-                network::Packet qsPkt(wireOpcode(Opcode::CMSG_QUESTGIVER_STATUS_QUERY));
-                qsPkt.writeUInt64(pendingIt->second);
+                network::Packet qsPkt = request::questgiverStatusQuery(pendingIt->second);
                 owner_.getSocket()->send(qsPkt);
             }
             clearPendingQuestAccept(questId);
@@ -2156,8 +2232,7 @@ void QuestHandler::triggerQuestAcceptResync(uint32_t questId, uint64_t npcGuid, 
     requestQuestQuery(questId, true);
 
     if (npcGuid != 0) {
-        network::Packet qsPkt(wireOpcode(Opcode::CMSG_QUESTGIVER_STATUS_QUERY));
-        qsPkt.writeUInt64(npcGuid);
+        network::Packet qsPkt = request::questgiverStatusQuery(npcGuid);
         owner_.getSocket()->send(qsPkt);
 
         auto queryPkt = owner_.getPacketParsers()
@@ -2196,9 +2271,7 @@ void QuestHandler::handleGossipMessage(network::Packet& packet) {
     if (currentGossip_.titleTextId > 0 && !npcTextCache_.count(currentGossip_.titleTextId)) {
         uint32_t wireOp = wireOpcode(Opcode::CMSG_NPC_TEXT_QUERY);
         if (wireOp != 0xFFFF && owner_.getSocket()) {
-            network::Packet qPkt(static_cast<uint16_t>(wireOp));
-            qPkt.writeUInt32(currentGossip_.titleTextId);
-            qPkt.writeUInt64(currentGossip_.npcGuid);
+            network::Packet qPkt = request::npcTextQuery(currentGossip_.titleTextId, currentGossip_.npcGuid);
             owner_.getSocket()->send(qPkt);
         }
     }
@@ -2219,6 +2292,9 @@ void QuestHandler::handleGossipMessage(network::Packet& packet) {
     }
 }
 
+// AC-layout: SMSG_QUESTGIVER_QUEST_LIST - AzerothCore 4e80596 PlayerMenu::SendQuestGiverQuestList: npc guid,
+// greeting/title string, uint32 emote delay, uint32 emote, uint8 count, count x { uint32 questID, uint32 icon,
+// int32 level, uint32 flags, uint8 repeatable, title }; read in that order below (WotLK has the flags field).
 void QuestHandler::handleQuestgiverQuestList(network::Packet& packet) {
     if (!packet.hasRemaining(8)) return;
 
@@ -2388,18 +2464,15 @@ void QuestHandler::handleGossipComplete(network::Packet& packet) {
 }
 
 void QuestHandler::handleNpcTextUpdate(network::Packet& packet) {
-    if (!packet.hasRemaining(4)) return;
-    uint32_t textId = packet.readUInt32();
-    // 8 text entries: each has probability(4) + text0 + text1 + lang(4) + 6 emote fields(24)
-    for (int i = 0; i < 8; ++i) {
-        if (!packet.hasRemaining(4)) break;
-        /*float prob =*/ packet.readFloat();
-        if (!packet.hasData()) break;
-        std::string text0 = packet.readString();
-        if (!packet.hasData()) break;
-        std::string text1 = packet.readString();
-        if (!packet.hasRemaining(28)) break; // lang(4) + 6×emote(4) = 28
-        packet.setReadPos(packet.getReadPos() + 28);
+    // AC WorldSession::HandleNpcTextQueryOpcode: id, 8 options (parseNpcText, notice_packets.cpp);
+    // a body cut short keeps the options read before the cut.
+    NpcTextData nt;
+    const bool whole = parseNpcText(packet, nt);
+    if (nt.options.empty() && !whole && nt.textId == 0) return;
+    const uint32_t textId = nt.textId;
+    for (auto& opt : nt.options) {
+        std::string text0 = std::move(opt.text0);
+        std::string text1 = std::move(opt.text1);
         if (!text0.empty() && !npcTextCache_.count(textId)) {
             npcTextCache_[textId] = std::move(text0);
         } else if (!text1.empty() && !npcTextCache_.count(textId)) {
@@ -2445,12 +2518,12 @@ void QuestHandler::handleQuestPoiQueryResponse(network::Packet& packet) {
     //       uint32 unk2
     //       uint32 pointCount
     //       per point: int32 x, int32 y
-    if (!packet.hasRemaining(4)) return;
-    const uint32_t questCount = packet.readUInt32();
-    for (uint32_t qi = 0; qi < questCount; ++qi) {
-        if (!packet.hasRemaining(8)) return;
-        const uint32_t questId  = packet.readUInt32();
-        const uint32_t poiCount = packet.readUInt32();
+    // AC WorldSession::HandleQuestPOIQuery, read by parseQuestPoiQueryResponse (notice_packets.cpp);
+    // the quests read whole before a cut are kept.
+    std::vector<QuestPoiQuestData> quests;
+    (void)parseQuestPoiQueryResponse(packet, quests);
+    for (const auto& quest : quests) {
+        const uint32_t questId = quest.questId;
 
         // Remove any previously added POI markers for this quest
         gossipPois_.erase(
@@ -2466,24 +2539,15 @@ void QuestHandler::handleQuestPoiQueryResponse(network::Packet& packet) {
             if (q.questId == questId) { questTitle = q.title; break; }
         }
 
-        for (uint32_t pi = 0; pi < poiCount; ++pi) {
-            if (!packet.hasRemaining(32)) return;
-            packet.readUInt32();  // poiId
-            const int32_t objIndex = static_cast<int32_t>(packet.readUInt32());
-            const uint32_t mapId    = packet.readUInt32();
-            packet.readUInt32();  // areaId
-            packet.readUInt32();  // floorId
-            packet.readUInt32();  // unk1
-            packet.readUInt32();  // unk2
-            const uint32_t pointCount = packet.readUInt32();
+        for (const auto& qp : quest.pois) {
+            const int32_t objIndex = qp.objectiveIndex;
+            const uint32_t mapId = qp.mapId;
+            const uint32_t pointCount = static_cast<uint32_t>(qp.points.size());
             if (pointCount == 0) continue;
-            if (packet.getRemainingSize() < pointCount * 8) return;
             float sumX = 0.0f, sumY = 0.0f;
-            for (uint32_t pt = 0; pt < pointCount; ++pt) {
-                const int32_t px = static_cast<int32_t>(packet.readUInt32());
-                const int32_t py = static_cast<int32_t>(packet.readUInt32());
-                sumX += static_cast<float>(px);
-                sumY += static_cast<float>(py);
+            for (const auto& pt : qp.points) {
+                sumX += static_cast<float>(pt.x);
+                sumY += static_cast<float>(pt.y);
             }
             // Skip POIs for maps other than the player's current map.
             if (mapId != owner_.currentMapIdRef()) continue;
@@ -2643,14 +2707,11 @@ void QuestHandler::handleQuestOfferReward(network::Packet& packet) {
 }
 
 void QuestHandler::handleQuestConfirmAccept(network::Packet& packet) {
-    size_t rem = packet.getRemainingSize();
-    if (rem < 4) return;
-
-    sharedQuestId_    = packet.readUInt32();
-    sharedQuestTitle_ = packet.readString();
-    if (packet.hasRemaining(8)) {
-        sharedQuestSharerGuid_ = packet.readUInt64();
-    }
+    QuestConfirmAcceptData d;   // 4.1892 parseQuestConfirmAccept (QuestConfirmAccept::Write)
+    if (!parseQuestConfirmAccept(packet, d)) return;
+    sharedQuestId_    = d.questId;
+    sharedQuestTitle_ = d.title;
+    if (d.sharerGuid) sharedQuestSharerGuid_ = d.sharerGuid;
 
     sharedQuestSharerName_.clear();
     auto entity = owner_.getEntityManager().getEntity(sharedQuestSharerGuid_);

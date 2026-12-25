@@ -27,12 +27,15 @@ wrap('GetNumGossipOptions',function()local m=merchant();return m and (m.vendor o
 wrap('SelectGossipOption',function(i)if i==1 then return command('merchant_open')end end)
 wrap('GetMerchantNumItems',function()local m=merchant();return m and m.open and #m.items or 0 end)
 wrap('GetMerchantItemInfo',function(i)local v=item(i);if v then
-    return v.name,v.icon,v.price,v.bundle,v.remaining,true,nil end end)
+    return v.name,v.icon,v.price,v.bundle,v.remaining,true,v.cost~=nil end end)
 wrap('GetMerchantItemLink',function(i)local v=item(i);if v then
     return '|cffffffff|Hitem:'..v.id..':0:0:0:0:0:0:0|h['..v.name..']|h|r' end end)
 wrap('GetMerchantItemMaxStack',function(i)local v=item(i);return v and math.max(1,math.floor(v.stack/v.bundle)) or 1 end)
-wrap('GetMerchantItemCostInfo',function()return 0,0,0 end)
-wrap('GetMerchantItemCostItem',function()end)
+-- 4.963 ItemExtendedCost: honor, arena points and the turn-in items an offer asks for.
+wrap('GetMerchantItemCostInfo',function(i)local v=item(i);local c=v and v.cost
+    if not c then return 0,0,0 end;return c.honor,c.arena,#c.items end)
+wrap('GetMerchantItemCostItem',function(i,k)local v=item(i);local t=v and v.cost and v.cost.items[k]
+    if t then return t.icon,t.count,'|cffffffff|Hitem:'..t.id..':0:0:0:0:0:0:0|h['..t.name..']|h|r' end end)
 wrap('BuyMerchantItem',function(i,count)
     local v=item(i);count=count or 1
     if not v or not merchant().open or type(count)~='number' or count~=math.floor(count) or count<1 then return false end
@@ -51,13 +54,24 @@ wrap('PickupMerchantItem',function(i)
     return false
 end)
 wrap('CanMerchantRepair',function()local m=merchant();return m and m.open and m.repair or false end)
-wrap('GetRepairAllCost',function()return 0,false end)
-wrap('RepairAllItems',function()if CanMerchantRepair() then return command('merchant_repair') end end)
-wrap('InRepairMode',function()return false end)
-wrap('ShowRepairCursor',function()if CanMerchantRepair() then return command('merchant_repair') end end)
-wrap('HideRepairCursor',function()end)
-wrap('CanGuildBankRepair',function()return false end)
-wrap('GetGuildBankWithdrawMoney',function()return 0 end)
+wrap('GetRepairAllCost',function()local m=merchant();local cost=m and m.repairCost or 0;return cost,cost>0 end)
+wrap('RepairAllItems',function(guild)if CanMerchantRepair() then return command('merchant_repair',guild and 200 or nil) end end) -- 4.997 the guild's money
+-- 4.976 the repair cursor: a worn slot or a backpack cell clicked while it is shown is repaired alone.
+local repairMode=false
+wrap('InRepairMode',function()return repairMode and CanMerchantRepair() or false end)
+wrap('ShowRepairCursor',function()if CanMerchantRepair() then repairMode=true end end)
+wrap('HideRepairCursor',function()repairMode=false end)
+local function repairWrap(name,slotOf)
+    local online=rawget(_G,name)
+    _G[name]=function(...)
+        if state() and repairMode and CanMerchantRepair() then local id=slotOf(...);if id then return command('merchant_repair',id) end end
+        if type(online)=='function' then return online(...) end
+    end
+end
+repairWrap('PickupInventoryItem',function(slot)if type(slot)=='number' and slot>=1 and slot<=19 then return slot end end)
+repairWrap('PickupContainerItem',function(b,i)local cell=WoWPS_BagCell and WoWPS_BagCell(b,i);if cell then return 100+cell end end) -- 4.1004 the bags' cells too
+wrap('CanGuildBankRepair',function()local m=merchant();return m and m.open and m.repair and m.guildRepair or false end)
+wrap('GetGuildBankWithdrawMoney',function()local m=merchant();return m and m.guildWithdraw or 0 end)
 wrap('CloseMerchant',function()return command('merchant_close')end)
 local function buyback(i)
     local m=merchant()
@@ -74,7 +88,7 @@ wrap('GetBuybackItemLink',function(i)local v=buyback(i);if v then
 wrap('BuybackItem',function(i)local v=buyback(i);if v then return command('merchant_buyback',v.id) end;return false end)
 local useContainer=UseContainerItem
 local function sell(bag,slot)
-    local s=state();local v=s and bag==0 and s.bags[slot]
+    local s=state();local cell=WoWPS_BagCell and WoWPS_BagCell(bag,slot);local v=s and cell and s.bags[cell] -- 4.1004
     if v then return command('merchant_sell',v.id,v.count) end
     return false
 end

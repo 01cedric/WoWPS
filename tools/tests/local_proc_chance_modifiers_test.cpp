@@ -7,7 +7,7 @@ static LocalSpellDefinition modifier(uint32_t id,uint8_t operation,bool percenta
                                     std::array<uint32_t,3> mask={0,0,0x40000000}) {
     LocalSpellDefinition d;d.id=id;d.talentId=id;d.talentRank=1;d.passive=true;
     d.allowableClasses=128;d.spellFamily=3;
-    d.passiveCastModifiers[0]={operation,percentage,true,amount,mask};return d;
+    d.passiveCastModifiers[0]={operation,percentage,true,false,amount,mask};return d;
 }
 static void component() {
     auto c=rewardContent();auto p=rewardPlayer(1);p.classId=8;p.level=80;

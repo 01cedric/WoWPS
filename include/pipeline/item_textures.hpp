@@ -28,6 +28,9 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#include <array>
+#include <cstdint>
+#include <utility>
 
 namespace wowee {
 namespace pipeline {
@@ -64,6 +67,13 @@ inline const char* itemComponentDir(int region) {
 /// `texName` is the value out of ItemDisplayInfo, without a folder or extension.
 std::string resolveItemRegionTexture(AssetManager& assets, int region,
                                      const std::string& texName, bool isFemale);
+
+/// 4.1071 the Guild Tabard (item 5976): the guild's background, emblem and border over the torso regions
+/// (TorsoUpper 3 the _TU halves, TorsoLower 4 the _TL ones) of Textures\GuildEmblems, as the client draws the
+/// tabard of a guild member. emblem: style, colour, border style, border colour, background colour.
+inline constexpr uint32_t kGuildTabardItemId = 5976;
+void appendGuildTabardLayers(AssetManager& assets, const std::array<uint8_t,5>& emblem,
+                             std::vector<std::pair<int, std::string>>& regionLayers);
 
 /// The model and texture an item display names.
 ///

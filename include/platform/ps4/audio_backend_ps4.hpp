@@ -11,6 +11,9 @@ namespace wowee {
 namespace platform {
 namespace ps4 {
 
+// AudioOut is process-wide. Each owner opens and closes its own output port.
+int ensureAudioOutInitialized();
+
 /// Fills `out` with the sceAudioOut backend callbacks (48 kHz, stereo, float).
 void miniaudioBackendCallbacks(ma_backend_callbacks& out);
 

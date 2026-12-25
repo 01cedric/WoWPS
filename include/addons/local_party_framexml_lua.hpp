@@ -8,9 +8,11 @@ local function wrap(name,fn)
     _G[name]=function(...)if state() then return fn(previous,...) end
         if type(previous)=='function' then return previous(...) end end
 end
+-- 4.1002 in a raid, party1-4 are the other members of the player's own subgroup (GetNumPartyMembers).
 local function others()
-    local out={};local p=party()
-    for _,m in ipairs(p and p.members or {})do if m.guid~=state().bankOwner then out[#out+1]=m end end
+    local out={};local p=party();local own
+    if p and p.raid then for _,m in ipairs(p.members)do if m.guid==state().bankOwner then own=m.subgroup end end end
+    for _,m in ipairs(p and p.members or {})do if m.guid~=state().bankOwner and (own==nil or m.subgroup==own) then out[#out+1]=m end end
     return out
 end
 local function member(unit)
@@ -38,6 +40,13 @@ wrap('AcceptGroup',function()local p=party();return p and command('accept','',p.
 local function decline()local p=party();return p and command('decline','',p.inviteId)end
 wrap('DeclineGroup',decline);wrap('DeclineInvite',decline)
 wrap('LeaveParty',function()return command('leave')end)
+-- 4.34 the resurrection offered by another character (RESURRECT_REQUEST):
+-- a player's offer brings no sickness and runs no release timer.
+wrap('AcceptResurrect',function()local s=state();return s.resurrectOffered and __WoWPSLocalCommand('resurrect',1)or false end)
+wrap('DeclineResurrect',function()local s=state();return s.resurrectOffered and __WoWPSLocalCommand('resurrect',0)or false end)
+wrap('ResurrectGetOfferer',function()local s=state();if s.resurrectOffered and s.resurrectCaster~='' then return s.resurrectCaster end;return nil end)
+wrap('ResurrectHasSickness',function()return false end)
+wrap('ResurrectHasTimer',function()return false end) -- a player's offer: neither
 wrap('UninviteUnit',function(_,name)return namedCommand('remove',name)end)
 wrap('PromoteToLeader',function(_,name)return namedCommand('promote',name)end)
 wrap('GetNumPartyMembers',function()return #others()end)
@@ -45,23 +54,16 @@ wrap('GetRealNumPartyMembers',function()return #others()end)
 wrap('GetNumSubgroupMembers',function()return #others()end)
 wrap('GetNumGroupMembers',function()local p=party();return p and #p.members or 0 end)
 wrap('IsInGroup',function()return #others()>0 end)
-wrap('IsInRaid',function()return false end)
-wrap('GetNumRaidMembers',function()return 0 end)
-wrap('GetRealNumRaidMembers',function()return 0 end)
-wrap('IsRaidLeader',function()return false end)
-wrap('IsRaidOfficer',function()return false end)
+-- 4.1002 the raid queries, raid units and loot rules are the base API's, which reads the local
+-- realm's group (SMSG_GROUP_LIST) - IsInRaid, GetNumRaidMembers, IsRaidLeader/Officer, UnitInRaid,
+-- GetLootMethod/Threshold, ConvertToRaid, SetLootMethod/Threshold, the subgroups and assistants.
 wrap('IsPartyLeader',function()local p=party();return p and p.leader==state().bankOwner or false end)
 wrap('UnitIsPartyLeader',function(_,unit)local p=party();local m=member(unit or 'player');return p and m and m.guid==p.leader or false end)
 wrap('UnitIsGroupLeader',function(_,unit)return UnitIsPartyLeader(unit)end)
 wrap('GetPartyLeaderIndex',function()local p=party();for i,m in ipairs(others())do if m.guid==p.leader then return i end end;return 0 end)
 wrap('UnitInParty',function(_,unit)return member(unit)~=nil end)
 wrap('UnitPlayerOrPetInParty',function(_,unit)return member(unit)~=nil end)
-wrap('UnitInRaid',function()return nil end)
-wrap('UnitPlayerOrPetInRaid',function()return false end)
-wrap('GetLootMethod',function()return #others()>0 and 'roundrobin' or 'freeforall',nil,nil end)
-wrap('GetLootThreshold',function()return 2 end)
-local function unsupported()if UIErrorsFrame then UIErrorsFrame:AddMessage('Local parties use round-robin loot. Loot rolls, other loot modes and raids are not supported yet.',1,.2,.2)end;return false end
-for _,name in ipairs({'ConvertToRaid','ConvertToParty','SetLootMethod','SetLootThreshold','SetRaidSubgroup','SwapRaidSubgroup','PromoteToAssistant','DemoteAssistant'})do wrap(name,unsupported)end
+wrap('ConvertToParty',function()return false end) -- not a 3.3.5 call: a raid becomes a party as it shrinks
 local classes={'WARRIOR','PALADIN','HUNTER','ROGUE','PRIEST','DEATHKNIGHT','SHAMAN','MAGE','WARLOCK',false,'DRUID'}
 local classNames={'Warrior','Paladin','Hunter','Rogue','Priest','Death Knight','Shaman','Mage','Warlock',false,'Druid'}
 local races={'Human','Orc','Dwarf','NightElf','Scourge','Tauren','Gnome','Troll',false,'BloodElf','Draenei'}

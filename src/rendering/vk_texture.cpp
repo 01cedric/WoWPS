@@ -562,7 +562,7 @@ bool VkTexture::finalizeSampler(VkDevice device, const VkSamplerCreateInfo& samp
         ownsSampler_ = false;
         return sampler_ != VK_NULL_HANDLE;
     }
-    if (vkCreateSampler(device, &samplerInfo, nullptr, &sampler_) != VK_SUCCESS) {
+    if (trackedVkCreateSampler(device, &samplerInfo, nullptr, &sampler_) != VK_SUCCESS) {
         LOG_ERROR("Failed to create texture sampler");
         return false;
     }
@@ -628,7 +628,7 @@ void VkTexture::destroy(VkDevice device, VmaAllocator allocator) {
         return;
     }
     if (sampler_ != VK_NULL_HANDLE && ownsSampler_) {
-        vkDestroySampler(device, sampler_, nullptr);
+        trackedVkDestroySampler(device, sampler_, nullptr);
     }
     sampler_ = VK_NULL_HANDLE;
     ownsSampler_ = false;

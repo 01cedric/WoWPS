@@ -27,9 +27,18 @@ int main(int argc,char** argv) {
     if(!gameplay.loadContent((assets/"world.json").string(),error)){std::cerr<<error<<"\n";return 1;}
     gameplay.seedGameObjectRandom(12340);gameplay.useContent(gameplay.sharedContent());
     const auto& content=gameplay.content();
-    assert(content.gameObjects.size()==861);assert(content.worldEvents.size()==9);assert(content.gameObjectPools.size()==14);
+    // 2.42: go_bells / go_darkmoon_faire_music (audio-only GameObjectScripts,
+    // no gameplay effect) are now installed as plain decorations (861 -> 863),
+    // and go_bells' own "Hourly Bells" game_event is newly materialized (9 -> 10).
+    // 2.43: Blastenheimer 5000 Ultra Cannon (180515, type-10 GOOBER) is a
+    // second allowlisted entry - its SmartAI resolves entirely to a cosmetic
+    // custom animation (863 -> 864).
+    // 2.84: the Lunar Festival (holiday 327) is scheduled, its lantern installs
+    // (864 -> 865, a decoration), and Noblegarden runs too (10 -> 12 events).
+    // 2.88: ten more holiday events from the world script archive (22).
+    assert(content.gameObjects.size()==865);assert(content.worldEvents.size()==22);assert(content.gameObjectPools.size()==14);
     std::map<LocalGameObjectKind,size_t> kinds;for(const auto& object:content.gameObjects)++kinds[object.kind];
-    assert(kinds[LocalGameObjectKind::Decorative]==606 && kinds[LocalGameObjectKind::Chair]==79 &&
+    assert(kinds[LocalGameObjectKind::Decorative]==610 && kinds[LocalGameObjectKind::Chair]==79 &&
            kinds[LocalGameObjectKind::Chest]==67 && kinds[LocalGameObjectKind::Resource]==109);
     // Only doors/chests/resources own shared state; decorations and chairs never do.
     assert(gameplay.gameObjectStates().size()==176);
@@ -39,7 +48,7 @@ int main(int argc,char** argv) {
         size_t active=0;for(auto id:pool.members)if(gameplay.gameObjectState(id)->status!=kLocalGameObjectDormant)++active;return active;
     };
     for(const auto& pool:content.gameObjectPools)assert(activeInPool(pool)==pool.maxActive);
-    std::cout<<"PASS 861 reviewed objects: 606 presentation, 79 chairs, 67 chests, 109 resources; 14 pools hold max_limit\n";
+    std::cout<<"PASS 865 reviewed objects: 610 presentation, 79 chairs, 67 chests, 109 resources; 14 pools hold max_limit\n";
 
     const std::array<uint32_t,8> staticExpected={26785,26786,26794,26795,26796,26797,26798,26799};
     for(auto id:staticExpected) {
@@ -53,9 +62,23 @@ int main(int argc,char** argv) {
     auto seasonalPlayer=playerAt(gameplay,*seasonal);
     assert(!localGameObjectVisible(*seasonal,seasonalPlayer));seasonalPlayer.phaseMask|=seasonal->requiredPhaseMask;assert(localGameObjectVisible(*seasonal,seasonalPlayer));
     // Arena Tournament: start == end in game_event, so AzerothCore never activates it.
-    const auto arena=std::find_if(content.worldEvents.begin(),content.worldEvents.end(),[](const auto& row){return row.clock==LocalWorldEventClock::Interval;});
-    assert(arena!=content.worldEvents.end()&&arena->name=="Arena Tournament"&&arena->intervalStartSeconds==arena->intervalEndSeconds);
+    // 2.42: go_bells (AzerothCore go_scripts.cpp, audio-only) is now installed
+    // and belongs to the real "Hourly Bells" game_event - matched by name so
+    // this stays robust to worldEvents' order alongside it.
+    const auto arena=std::find_if(content.worldEvents.begin(),content.worldEvents.end(),[](const auto& row){return row.clock==LocalWorldEventClock::Interval&&row.name=="Arena Tournament";});
+    assert(arena!=content.worldEvents.end()&&arena->intervalStartSeconds==arena->intervalEndSeconds);
     for(int year:{2000,2010,2026,2399}){bool resolved=false;assert(!localIntervalEventActive(*arena,{year,1,1,14,0,1},resolved)&&resolved);}
+    const auto realBells=std::find_if(content.worldEvents.begin(),content.worldEvents.end(),[](const auto& row){return row.clock==LocalWorldEventClock::Interval&&row.name=="Hourly Bells";});
+    assert(realBells!=content.worldEvents.end()&&realBells->occurrenceMinutes==60&&realBells->lengthMinutes==1&&realBells->intervalStartSeconds<realBells->intervalEndSeconds);
+    const auto* goBells=content.gameObject(26743);
+    assert(goBells&&goBells->kind==LocalGameObjectKind::Decorative&&goBells->requiredPhaseMask==realBells->activePhaseMask);
+    // 2.43: Blastenheimer 5000 Ultra Cannon (180515, guid 12679) - a type-10
+    // GOOBER whose SmartAI (On Gossip Hello -> CREATE_TIMED_EVENT -> On Timed
+    // Event Triggered -> SEND_GO_CUSTOM_ANIM) has no gameplay effect - is
+    // installed as a Darkmoon-Faire-gated decoration (its own game_event
+    // membership carries over unchanged, same as any other reviewed object).
+    const auto* blastenheimer=content.gameObject(12679);
+    assert(blastenheimer&&blastenheimer->kind==LocalGameObjectKind::Decorative&&blastenheimer->requiredPhaseMask);
     LocalWorldEventSchedule bells;bells.id=1;bells.name="Hourly Bells";bells.clock=LocalWorldEventClock::Interval;bells.activePhaseMask=2;
     bells.intervalStartSeconds=localDateSeconds(2010,1,1,1,0,0);bells.intervalEndSeconds=localDateSeconds(2030,1,1,1,0,0);bells.occurrenceMinutes=60;bells.lengthMinutes=1;
     assert(validLocalWorldEventSchedule(bells));bool resolved=false;

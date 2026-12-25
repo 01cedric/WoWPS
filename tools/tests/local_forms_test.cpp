@@ -46,6 +46,8 @@
 //   Player::InitDataForForm             Player.cpp:10755-10800 - sends nothing.
 // Audit: the source audit.
 #include "game/local_bots.hpp"
+#include <chrono>
+#include <random>
 #define private public
 #include "game/local_realm.hpp"
 #undef private
@@ -517,8 +519,10 @@ void formLists() {
                    "kLocalForms row " + std::to_string(f.spell) + " has a bar entry");
         }
     }
-    expect(entries == 14 && modelled == 8,
-           "the bar table is 14 entries, 8 of them forms this realm models");
+    // 4.1518 Metamorphosis joined the bar (15 entries); since 4.335 and the later form rounds every bar
+    // form is one the realm models.
+    expect(entries == 15 && modelled == 15,
+           "the bar table is 15 entries, all of them forms this realm models");
     expect(allShapeshiftForms(7).size() == 1 && allShapeshiftForms(7)[0].spellId == 2645 &&
            allShapeshiftForms(7)[0].formId == 16,
            "a shaman now has the Ghost Wolf button it never had");
@@ -531,10 +535,9 @@ void formLists() {
         for (const auto& e : allShapeshiftForms(clazz))
             if (!localFormProfile(e.spellId)) { ++unmodelled; expect(!accepted(e.spellId),
                    "bar entry " + std::to_string(e.spellId) + " is one the local realm refuses"); }
-    expect(unmodelled == 6,
-           "six entries - Stealth, Shadowform, Moonkin, Tree of Life and the two flight forms - are "
-           "client forms this realm does not model, kept for connected play and filtered out of the "
-           "local stance bar by its acceptance test");
+    expect(unmodelled == 0,
+           "every client form on the bar - Stealth, Shadowform, Moonkin, Tree of Life and the two flight "
+           "forms included - is now one the realm models");
     // The presences are not shapeshift auras at all.
     for (auto id : {48266u, 48263u, 48265u}) {
         bool hasShapeshiftEffect = false;

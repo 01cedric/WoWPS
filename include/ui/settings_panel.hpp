@@ -153,6 +153,24 @@ public:
     bool pendingAutoSellGrey = false;
     bool pendingAutoRepair = false;
     bool pendingIdleCameraOrbit = true;
+    // Solo-Balance (game/local_solo_balance.hpp): the single-player realm's
+    // optional rebalancing, handed to the local realm each frame.
+    bool pendingSoloBalance = false;
+    bool pendingSoloCompanion = false;
+    bool pendingSoloDanger = false;
+    bool pendingSoloSkillGain = false;
+    bool pendingSoloProfessions = false;
+    int pendingSoloXpRate = 0;  // 0 = 1.0, 1 = 0.82
+    // On by default, but nothing happens until the master switch (off) is on.
+    bool pendingSoloInstances = true;
+    // Controller (PS4 pad): the defaults are the values input_ps4.cpp had.
+    float pendingStickDeadzone = 0.20f;
+    float pendingLookSpeed = 1.0f;
+    float pendingCursorSpeed = 1.0f;
+    // Playerbots: world bot count (read when a realm starts) and companions'
+    // extra follow distance in yards.
+    int pendingWorldBotCount = 10;
+    float pendingBotFollowExtra = 0.0f;
 
     // ---- Pending soundtrack ----
     bool pendingUseOriginalSoundtrack = true;

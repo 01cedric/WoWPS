@@ -11,6 +11,7 @@
 #include "addons/lua_handler_globals.hpp"
 #include "addons/addon_lua_snippets.hpp"
 #include "addons/lua_api_registrations.hpp"
+#include "addons/consoleport_bridge.hpp"
 
 extern "C" {
 #include <lua.h>
@@ -267,6 +268,10 @@ void AddonManager::scanAddons(const std::string& addonsPath) {
     LOG_INFO("AddonManager: scanned ", scannedDirs, " directories, registered ",
              addons_.size(), " addons (", loadOnDemand, " load-on-demand, ",
              noToc, " without a .toc, ", duplicates, " duplicate)");
+    defaultDisabled_.clear();
+    for (const auto* list : {&addons_, &lodAddons_})
+        for (const TocFile& toc : *list)
+            if (toc.isDefaultDisabled()) defaultDisabled_.insert(toc.addonName);
     // Load persisted enable/disable choices now that we know which addons exist.
     loadEnabledState();
 }
@@ -575,14 +580,46 @@ void AddonManager::loadAllAddons() {
     }
     luaEngine_.setAddonList(enabled);
     int loaded = 0, failed = 0, skipped = 0;
+    // An addon waits for the ones its .toc requires (RequiredDeps,
+    // Dependencies, Dep*), and is not loaded at all if one of them is missing,
+    // disabled or failed - 3.3.5a's DEP_MISSING / DEP_DISABLED. Passes repeat
+    // while one of them made progress, so the order on disk does not matter.
+    loadedAddons_.clear();
+    std::vector<const TocFile*> pending;
     for (const auto& addon : addons_) {
         if (!isAddonEnabled(addon.addonName)) {
             LOG_INFO("AddonManager: skipping disabled addon: ", addon.addonName);
             skipped++;
             continue;
         }
-        if (loadAddon(addon)) loaded++;
-        else failed++;
+        pending.push_back(&addon);
+    }
+    for (bool progress = true; progress && !pending.empty();) {
+        progress = false;
+        for (auto it = pending.begin(); it != pending.end();) {
+            std::string missing;
+            if (!requiredDepsLoaded(**it, missing)) { ++it; continue; }
+            if (loadAddon(**it)) { loaded++; loadedAddons_.insert((*it)->addonName); }
+            else failed++;
+            it = pending.erase(it);
+            progress = true;
+        }
+    }
+    for (const TocFile* addon : pending) {
+        std::string missing;
+        requiredDepsLoaded(*addon, missing);
+        LOG_WARNING("AddonManager: not loading ", addon->addonName, ": it requires ", missing,
+                    ", which is missing, disabled or failed");
+        skipped++;
+    }
+    // Listed means loaded for a startup addon (IsAddOnLoaded), so one held
+    // back for its dependencies leaves the list.
+    if (!pending.empty()) {
+        std::erase_if(enabled, [&](const TocFile& a) {
+            return std::any_of(pending.begin(), pending.end(),
+                               [&](const TocFile* p) { return p->addonName == a.addonName; });
+        });
+        luaEngine_.setAddonList(enabled);
     }
     addonsLoaded_ = true;
     LOG_INFO("AddonManager: loaded ", loaded, " addons",
@@ -594,7 +631,24 @@ void AddonManager::loadAllAddons() {
 
 bool AddonManager::isAddonEnabled(const std::string& addonName) const {
     auto it = addonEnabled_.find(addonName);
-    return (it == addonEnabled_.end()) ? true : it->second;  // default: enabled
+    // Default: enabled, unless the .toc says `## DefaultState: disabled`
+    // (ConsolePortKeyboard and ConsolePortAdvanced ship that way).
+    if (it == addonEnabled_.end()) return defaultDisabled_.count(addonName) == 0;
+    return it->second;
+}
+
+bool AddonManager::requiredDepsLoaded(const TocFile& addon, std::string& missing) const {
+    const auto fold = [](std::string v) {
+        for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return v;
+    };
+    for (const std::string& dep : addon.getRequiredDeps()) {
+        bool found = false;
+        for (const std::string& loaded : loadedAddons_)
+            if (fold(loaded) == fold(dep)) { found = true; break; }
+        if (!found) { missing = dep; return false; }
+    }
+    return true;
 }
 
 void AddonManager::setAddonEnabled(const std::string& addonName, bool enabled) {
@@ -1542,7 +1596,9 @@ bool AddonManager::executeSourceFile(const std::string& path) {
     const auto text = interfaceSource_.read(path);
     if (!text) { LOG_ERROR("[FRAMEXML_SOURCE] missing/oversized: ", path); return false; }
     frameXmlCheckpoint("Lua compile/execute", path.c_str());
-    const bool loaded = luaEngine_.executeSource(*text, "@" + path);
+    // Inside an addon's load its files, the ones its XML pulls in included,
+    // receive (addonName, privateTable) as `...`.
+    const bool loaded = luaEngine_.executeSource(*text, "@" + path, currentAddon_);
     frameXmlCheckpoint(loaded ? "Lua complete" : "Lua failed", path.c_str());
     return loaded;
 }
@@ -1740,7 +1796,21 @@ bool AddonManager::loadAddon(const TocFile& addon) {
         }
     }
 
+    // ConsolePort reads its controller calibration on ADDON_LOADED; the
+    // client's built-in mapper (addons/consoleport_bridge.hpp) has its keys
+    // bound and its WoWmapper table in place before the first file runs.
+    if (addon.addonName == "ConsolePort" &&
+        !luaEngine_.executeSource(consoleport::seedLua(), "=ConsolePortBridge")) {
+        LOG_WARNING("AddonManager: the ConsolePort calibration seed failed: ", luaEngine_.lastError());
+    }
+
     bool success = true;
+    // Restored on the way out: a file can LoadAddOn another addon mid-load.
+    struct CurrentAddon {
+        std::string& slot; std::string saved;
+        CurrentAddon(std::string& s, const std::string& name) : slot(s), saved(s) { slot = name; }
+        ~CurrentAddon() { slot = saved; }
+    } current{currentAddon_, addon.addonName};
     for (const auto& filename : addon.files) {
         std::string lower = filename;
         for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -1814,6 +1884,22 @@ bool AddonManager::loadAddOnByName(const std::string& name, std::string& reason)
         return false;
     }
     if (!isAddonEnabled(found->addonName)) { reason = "DISABLED"; return false; }
+    // A third-party addon's required dependencies come first: a load-on-demand
+    // one is loaded along with it, as 3.3.5a's LoadAddOn does, and one that is
+    // not there is DEP_MISSING (ConsolePortHelp needs ConsolePort). The
+    // Blizzard_ addons keep the order FrameXML itself asks for them in.
+    if (found->addonName.compare(0, 9, "Blizzard_") != 0) {
+        for (const std::string& dep : found->getRequiredDeps()) {
+            if (isAddOnLoadedByName(dep)) continue;
+            bool startup = false;
+            for (const std::string& loaded : loadedAddons_) startup = startup || lowered(loaded) == lowered(dep);
+            if (startup) continue;
+            std::string depReason;
+            if (lowered(dep) != key && loadAddOnByName(dep, depReason) && isAddOnLoadedByName(dep)) continue;
+            reason = "DEP_MISSING";
+            return false;
+        }
+    }
 
     // Recorded before loading, not after: the addon's own files run during
     // this call and one of them may call LoadAddOn on the same name, which
@@ -1859,8 +1945,7 @@ bool AddonManager::interfaceCommandBoolean(const std::string& expression) {
 void AddonManager::fireEvent(const std::string& event, const std::vector<std::string>& args) {
     if (!addonsLoaded_) return;
     luaEngine_.fireEvent(event, args);
-    if (originalInterfaceLoaded_ && luaEngine_.luaErrorCount() != originalErrorBaseline_)
-        failOriginalInterface("Lua event handler failed");
+    // LuaEngine reports individual callback errors. Bootstrap validates its own baseline.
 }
 
 void AddonManager::update(float deltaTime) {
@@ -1872,17 +1957,12 @@ void AddonManager::update(float deltaTime) {
         return;
     }
     try {
-        if (originalInterfaceLoaded_ && (missingOriginalInterfaceRoot() ||
-            luaEngine_.luaErrorCount() != originalErrorBaseline_)) {
+        if (originalInterfaceLoaded_ && missingOriginalInterfaceRoot()) {
             failOriginalInterface("original UI runtime state failed");
             discardPartialInterface();
             return;
         }
         luaEngine_.dispatchOnUpdate(deltaTime);
-        if (originalInterfaceLoaded_ && luaEngine_.luaErrorCount() != originalErrorBaseline_) {
-            failOriginalInterface("original UI OnUpdate failed");
-            discardPartialInterface();
-        }
     } catch (const std::bad_alloc&) {
         failOriginalInterface("original UI runtime allocation failed");
         discardPartialInterface();
@@ -1917,6 +1997,7 @@ bool AddonManager::discardPartialInterface() {
     addons_.clear();
     lodAddons_.clear();
     lodLoaded_.clear();
+    loadedAddons_.clear();
     characterName_.clear();
     luaEngine_.shutdown(false); // release first; error reports may allocate
     // A discarded VM must not trigger another discard on every native UI tick.
@@ -1935,6 +2016,7 @@ bool AddonManager::unloadAll() {
     addons_.clear();
     lodAddons_.clear();
     lodLoaded_.clear();
+    loadedAddons_.clear();
     addonsLoaded_ = false;
     // Closing the state is what disposes of the interface: the widget tree
     // goes down with it, so the frames FrameXML built are gone rather than

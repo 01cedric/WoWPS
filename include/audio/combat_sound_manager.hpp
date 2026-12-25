@@ -4,6 +4,7 @@
 #include <memory>
 #include <string>
 #include <cstdint>
+#include <unordered_map>
 
 namespace wowee {
 namespace pipeline {
@@ -48,6 +49,25 @@ public:
 
     void playImpact(WeaponSize weaponSize, ImpactType impactType, bool isCrit = false);
 
+
+    // the original's melee sounds: WeaponImpactSounds.dbc by the
+    // weapon's sound subclass and what it struck, WeaponSwingSounds2.dbc for
+    // the swing. Item entries are Item.dbc ids (0 = none). Returns false when
+    // the tables are unavailable, and the caller keeps the fixed bank above.
+    struct MeleeSoundItems {
+        uint32_t weapon = 0;        // attacker's main hand
+        uint32_t victimChest = 0;   // struck body's chest piece
+        uint32_t victimOffhand = 0; // the blocking shield
+        uint32_t victimWeapon = 0;  // the parrying weapon
+    };
+    enum class MeleeOutcome { HIT, CRIT, MISS, DODGE, PARRY, BLOCK };
+    bool playMeleeFromTables(const MeleeSoundItems& items, MeleeOutcome outcome);
+
+    // the original's sheathe and draw sounds: SheatheSoundLookups.dbc
+    // (ItemClass, ItemSubclass, Material, CheckMaterial, SheatheSound,
+    // UnsheatheSound) by the drawn item's Item.dbc class, subclass and
+    // material. itemEntry is an Item.dbc id. Returns false when no row matches.
+    bool playSheathe(uint32_t itemEntry, bool sheathing);
 
     // Player character vocals
     enum class PlayerRace {
@@ -98,6 +118,20 @@ private:
     // State tracking
     float volumeScale_ = 1.0f;
     bool initialized_ = false;
+
+    // melee sound tables (built on first use)
+    struct ItemSoundInfo { uint32_t itemClass = 0, subclass = 0; int32_t soundOverride = -1, material = -1; };
+    struct ImpactRow { uint32_t normal[10] = {}; uint32_t crit[10] = {}; };
+    pipeline::AssetManager* assets_ = nullptr;
+    bool meleeTablesBuilt_ = false;
+    std::unordered_map<uint32_t, ItemSoundInfo> itemSounds_;
+    std::unordered_map<uint32_t, ImpactRow> impactRows_;
+    uint32_t swingSoundIds_[6] = {};
+    struct SheatheRow { uint32_t itemClass = 0, subclass = 0; int32_t material = 0; bool checkMaterial = false; uint32_t sheathe = 0, unsheathe = 0; };
+    std::vector<SheatheRow> sheatheRows_;
+    void buildMeleeTables();
+    [[nodiscard]] const ItemSoundInfo* itemSoundInfo(uint32_t entry) const;
+    bool playSoundEntryId(uint32_t soundId, float volumeMultiplier);
 
     // Helper methods
     bool loadSound(const std::string& path, CombatSample& sample, pipeline::AssetManager* assets);

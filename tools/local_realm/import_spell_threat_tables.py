@@ -9,7 +9,7 @@ a player's spellbook from `trainer_spell` (never from the client's
 SkillLineAbility.dbc). This repository's importer had neither: no cast added
 its table threat, and four proc copies with a stray class mask in
 SkillLineAbility (Lightning Overload's 49239/49240/49268/49269) were offered
-as trainable (docs/CURRENT_IMPLEMENTATION.md sections 3.3 and 7).
+as trainable.
 Both files are emitted verbatim and consumed by
 include/game/local_spell_threat.hpp and include/game/local_trainer_spells.hpp.
 

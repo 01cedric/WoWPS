@@ -1,3 +1,8 @@
+#include "game/local_party.hpp"
+#include "game/local_vehicle_summon_clicks.hpp"
+#include "game/local_bags.hpp"
+#include "game/local_guild_bank.hpp"
+#include "game/local_barber.hpp"
 #include "game/local_talents.hpp"
 #include "core/application.hpp"
 #include "ui/local_nameplate_policy.hpp"
@@ -9,9 +14,11 @@
 #include "game/local_realm.hpp"
 #include "game/local_services.hpp"
 #include "game/local_target_selection.hpp"
+#include "game/local_pvp_presentation.hpp"
 #include "game/local_quest_dialogue.hpp"
 #include "game/game_handler.hpp"
 #include "rendering/renderer.hpp"
+#include "rendering/animation_controller.hpp"
 #include "rendering/vk_context.hpp"
 #include "rendering/camera.hpp"
 #include "ui/ui_texture_load.hpp"
@@ -20,12 +27,16 @@
 #include "ui/keybinding_manager.hpp"
 #include "ui/local_action_cooldown.hpp"
 #include "core/logger.hpp"
+#include "game/local_quest_text.hpp"
 #include "core/window.hpp"
 #include "pipeline/asset_manager.hpp"
+#include "audio/audio_coordinator.hpp"
+#include "audio/npc_voice_manager.hpp"
 #include <imgui.h>
 #include <imgui_internal.h>
 #ifdef WOWEE_PS4
 #include "platform/ps4/input_ps4.hpp"
+#include "platform/ps4/context_cross.hpp"
 #include <orbis/Pad.h>
 #endif
 #include <algorithm>
@@ -53,7 +64,8 @@ std::string itemName(const game::LocalWorldContent& content, uint32_t id) {
 }
 std::string objectiveName(const game::LocalWorldContent& content, const game::LocalQuestObjective& objective) {
     if (objective.type == game::LocalQuestObjective::Type::Collect) return itemName(content, objective.entry);
-    if(objective.type==game::LocalQuestObjective::Type::Script)return objective.text;
+    if(objective.type==game::LocalQuestObjective::Type::Script||objective.type==game::LocalQuestObjective::Type::Event||
+       objective.type==game::LocalQuestObjective::Type::Object||objective.type==game::LocalQuestObjective::Type::Pvp)return objective.text;
     const auto* npc = content.npc(objective.entry);
     return npc ? npc->name : "Target " + std::to_string(objective.entry);
 }
@@ -75,9 +87,9 @@ void Application::renderLocalRealmOverlay() {
         localRealmVendorOpen_=localRealmTrainerOpen_=localRealmAuctionOpen_=false;
         localRealmNpcPanelOpen_=false;
     }
-    // UI actions enqueue/apply commands without replacing the NPC snapshot.
-    // Keep the existing per-frame copy: commands are allowed to mutate it.
-    const auto npcs = localRealm_->npcs();
+    // Local commands may refresh the view. Keep indices and recheck identity
+    // after callbacks instead of copying every NPC and its owned strings.
+    const auto& npcs = localRealm_->npcs();
     const auto& content = localRealm_->content();
     const auto& io = ImGui::GetIO();
     const bool panelsOpen = localRealmMenuOpen_ || localRealmDialogueNpc_ ||
@@ -101,6 +113,7 @@ void Application::renderLocalRealmOverlay() {
         return visible;
     };
     auto target = [&]() -> const game::LocalRealmNpc* {
+        if (!localRealmTarget_) return nullptr;
         for (const auto& npc : npcs) if (npc.guid == localRealmTarget_) return &npc;
         return nullptr;
     };
@@ -108,27 +121,62 @@ void Application::renderLocalRealmOverlay() {
         localRealmTarget_ = guid;
         if (gameHandler) gameHandler->setTargetGuidRaw(guid);
     };
-    std::vector<const game::LocalRealmNpc*> nearby;
-    for (const auto& npc : npcs)
-        if (npc.mapId == self.mapId && npc.instanceId == self.instanceId && distanceTo(self, npc) < 100.0f) nearby.push_back(&npc);
-    std::sort(nearby.begin(), nearby.end(), [&](const auto* a, const auto* b) {
-        return distanceTo(self, *a) < distanceTo(self, *b);
+    struct Candidate { float distance2; size_t index; uint64_t guid; };
+    std::vector<Candidate> nearby;
+    const float radius = localRealmNpcPanelOpen_ ? 100.f : ui::LocalTargetNameDistance;
+    for (size_t i=0; i<npcs.size(); ++i) {
+        const auto& npc=npcs[i];
+        if (npc.mapId!=self.mapId || npc.instanceId!=self.instanceId) continue;
+        const float x=self.x-npc.x, y=self.y-npc.y, z=self.z-npc.z;
+        const float d=x*x+y*y+z*z;
+        if (d<=radius*radius) nearby.push_back({d,i,npc.guid});
+    }
+    std::sort(nearby.begin(),nearby.end(),[](const Candidate& a,const Candidate& b) {
+        return a.distance2!=b.distance2 ? a.distance2<b.distance2 : a.index<b.index;
     });
+    const auto resolve=[&](const Candidate& c)->const game::LocalRealmNpc* {
+        return c.index<npcs.size() && npcs[c.index].guid==c.guid ? &npcs[c.index] : nullptr;
+    };
     bool toggleTarget=pressed(ImGuiKey_Tab);
 #ifdef WOWEE_PS4
     const auto& targetPad=platform::ps4::padState();
-    if(keys && localFrameXml_.ready() && targetPad.connected &&
+    // Not while ConsolePort's mapper has the pad: Triangle is its CP_R_UP then.
+    if(keys && localFrameXml_.ready() && targetPad.connected && !platform::ps4::inputExternalMapper() &&
        !platform::ps4::inputTextFocus() && !platform::ps4::keyboardCapturesInput() && (targetPad.pressed&ORBIS_PAD_BUTTON_TRIANGLE))toggleTarget=true;
 #endif
     if(toggleTarget && !self.dead){
-        const auto next=ui::toggledLocalTarget(localRealmTarget_,game::nearestLivingLocalTarget(self,npcs));
+        const auto next=ui::toggledLocalTarget(localRealmTarget_,game::nearestLivingLocalPvpTarget(self,localRealm_->players(),localRealm_->battlegroundView(),npcs));
         if(!next){localRealm_->stopAttack();if(gameHandler)gameHandler->clearFocus();}
         select(next);
         LOG_INFO("[PAD_TARGET] ",next?"selected nearest target":"cleared target");
     }
-    auto interactWith = [&](const game::LocalRealmNpc& npc) {
+    const auto* nearbyCorpse = [&]() -> const game::LocalRealmNpc* {
+        if (self.dead || self.vehicleGuid || !keys) return nullptr;
+        const game::LocalRealmNpc* best=nullptr;
+        for (const auto& row:nearby) {
+            if (row.distance2 > 64.f) break;
+            const auto* n=resolve(row);
+            if (!n || !n->dead || !n->lootable || n->npcHidden || n->npcUnsummoned ||
+                n->npcDespawned || n->scriptActorRetired) continue;
+            if (n->guid==localRealmTarget_) return n;
+            if (!best) best=n;
+        }
+        return best;
+    }();
+    auto interactWith = [&](game::LocalRealmNpc npc) {
         if (self.dead) return;
-        if (npc.dead) { localRealm_->loot(npc.guid); return; }
+        // a looted corpse with UNIT_FLAG_SKINNABLE is skinned (Spell::EffectSkinning).
+        // P20 LAN269 CMSG_LOOT opens the corpse's loot window (SMSG_LOOT_RESPONSE); the items are taken from it.
+        if (npc.dead) {
+            if (npc.skinnable && !npc.lootable) localRealm_->skin(npc.guid);
+            else {
+                const bool opened=localRealm_->openLoot(npc.guid);
+                LOG_INFO("[LOCAL_LOOT] corpse=",npc.entry," guid=",npc.guid," opened=",opened,
+                         " slots=",localRealm_->lootWindow().slots.size()," money=",localRealm_->lootWindow().money,
+                         " result=",localRealm_->actionStatus());
+            }
+            return;
+        }
         if(npc.vehicleId) {
             // Prefer the driving seat, then a free passenger seat. The host
             // rechecks occupancy when the command arrives.
@@ -141,12 +189,16 @@ void Application::renderLocalRealmOverlay() {
             localRealm_->enterVehicle(npc.guid,seat);
             return;
         }
+        // a spell click that summons and boards a vehicle (a stabled tournament mount).
+        if(game::localVehicleSummonClick(npc.entry)){localRealm_->enterVehicle(npc.guid,0);return;}
         // The realm validates range, map, life state and faction. Preserve its
         // diagnostic when the selected character cannot be spoken to.
         if (!localRealm_->interact(npc.guid) || !game::localNpcInTalkRange(self,npc)) return;
         if (localFrameXml_.open(npc.guid)) return;
+        if(npc.battlemaster && gameHandler && gameHandler->openLocalBattlemaster(npc.guid))return;
         if(gameHandler) gameHandler->greetLocalRealmNpc(npc);
         localRealmDialogueNpc_ = npc.guid;
+        localRealmGossipRevision_=0;localRealmGossipConfirm_=0;
         localRealmDialogueQuest_ = 0;
         localRealmDialogueFocus_ = true;
         localRealmNpcPanelOpen_ = localRealmInventoryOpen_ = localRealmJournalOpen_ = false;
@@ -154,11 +206,24 @@ void Application::renderLocalRealmOverlay() {
     auto interact = [&] {
         if (self.dead) return;
         if(self.vehicleGuid){localRealm_->exitVehicle();return;}
+        if(const auto flag=localRealm_->nearbyBattlegroundFlag()){localRealm_->useBattlegroundFlag(flag->guid);return;}
+        if(const auto node=localRealm_->nearbyArathiBasinNode()){localRealm_->useArathiBasinNode(node->guid);return;}
         if(const auto* object=localRealm_->nearbyGameObject()){useLocalRealmObject(object->id);return;}
+        if(const auto questgiver=localRealm_->nearbyTransientQuestgiver()) {
+            if(!localRealm_->interact(questgiver->guid))return;
+            if(localFrameXml_.open(questgiver->guid))return;
+            localRealmDialogueNpc_=questgiver->guid;localRealmDialogueQuest_=0;localRealmDialogueFocus_=true;
+            localRealmGossipRevision_=0;localRealmGossipConfirm_=0;
+            localRealmNpcPanelOpen_=localRealmInventoryOpen_=localRealmJournalOpen_=false;
+            return;
+        }
+        // a summoned portal (GAMEOBJECT_TYPE_SPELLCASTER) in reach.
+        if(const auto portal=localRealm_->nearbySpellcasterObject()){localRealm_->useTransientObject(portal->guid,gameHandler?gameHandler->getTargetGuid():localRealmTarget_);return;} // 4.368 a meeting stone summons the selection
         const auto* npc = target();
         if (!npc || distanceTo(self, *npc) > 8.0f) {
             npc = nullptr;
-            for (const auto* candidate : nearby) {
+            for (const auto& row : nearby) {
+                const auto* candidate=resolve(row); if(!candidate) continue;
                 if (distanceTo(self, *candidate) <= 8.0f &&
                     ((!candidate->hostile && !candidate->dead) || candidate->lootable)) {
                     npc = candidate; select(npc->guid); break;
@@ -170,17 +235,54 @@ void Application::renderLocalRealmOverlay() {
     };
     const auto* actionTarget = target();
     const bool mailboxOwnsAction = !actionTarget || actionTarget->dead || !actionTarget->hostile;
-    const auto* nearbyObject=localRealm_->nearbyGameObject();
-    if(keys && !self.dead && !self.vehicleGuid && mailboxOwnsAction && nearbyObject) {
-        const auto prompt="Square / 4: "+nearbyObject->name;
+    const auto nearbyFlag=localRealm_->nearbyBattlegroundFlag();
+    const auto nearbyAbNode=nearbyFlag?std::nullopt:localRealm_->nearbyArathiBasinNode();
+    if(keys&&!self.dead&&!self.vehicleGuid&&nearbyFlag) {
+        game::LocalObjectTemplate flagTemplate;
+        const auto name=localRealm_->objectTemplate(nearbyFlag->entry,flagTemplate)&&!flagTemplate.name.empty()?
+            flagTemplate.name:std::string("Battleground flag");
+        const auto prompt="X / Square / 4: "+name;
         ImGui::GetForegroundDrawList()->AddText(ImVec2(24.f,io.DisplaySize.y*.58f),IM_COL32(255,220,130,255),prompt.c_str());
     }
-    if(keys && !self.dead && !self.vehicleGuid && !nearbyObject && mailboxOwnsAction && game::nearbyLocalMailbox(content,self))
-        ImGui::GetForegroundDrawList()->AddText(ImVec2(24.f,io.DisplaySize.y*.58f),IM_COL32(255,220,130,255),"Square: Mailbox");
+    if(keys&&!self.dead&&!self.vehicleGuid&&nearbyAbNode) {
+        game::LocalObjectTemplate nodeTemplate;
+        const auto name=localRealm_->objectTemplate(nearbyAbNode->entry,nodeTemplate)&&!nodeTemplate.name.empty()?
+            nodeTemplate.name:std::string("Arathi Basin node");
+        const auto prompt="X / Square / 4: "+name;
+        ImGui::GetForegroundDrawList()->AddText(ImVec2(24.f,io.DisplaySize.y*.58f),IM_COL32(255,220,130,255),prompt.c_str());
+    }
+    const auto* nearbyObject=nearbyFlag||nearbyAbNode?nullptr:localRealm_->nearbyGameObject();
+    if(keys && !self.dead && !self.vehicleGuid && mailboxOwnsAction && nearbyObject) {
+        const auto prompt="X / Square / 4: "+nearbyObject->name;
+        ImGui::GetForegroundDrawList()->AddText(ImVec2(24.f,io.DisplaySize.y*.58f),IM_COL32(255,220,130,255),prompt.c_str());
+    }
+    // One transientObjects() build for both scans below (it copies and filters the realm's list on every call).
+    std::vector<game::LocalTransientObjectView> transientView;bool transientViewBuilt=false;
+    auto transients=[&]()->const std::vector<game::LocalTransientObjectView>* {
+        if(!transientViewBuilt){transientView=localRealm_->transientObjects();transientViewBuilt=true;}
+        return &transientView;};
+    const auto nearbySummonedQuestgiver=nearbyFlag||nearbyAbNode||nearbyObject?std::nullopt:localRealm_->nearbyTransientQuestgiver(transients());
+    if(keys && mailboxOwnsAction && nearbySummonedQuestgiver) {
+        const auto prompt="X / Square / 4: "+nearbySummonedQuestgiver->name;
+        ImGui::GetForegroundDrawList()->AddText(ImVec2(24.f,io.DisplaySize.y*.58f),IM_COL32(255,220,130,255),prompt.c_str());
+    }
+    const auto nearbyPortal=nearbyFlag||nearbyAbNode||nearbyObject||nearbySummonedQuestgiver?std::nullopt:localRealm_->nearbySpellcasterObject(transients());
+    if(keys && !self.dead && !self.vehicleGuid && mailboxOwnsAction && nearbyPortal) {
+        game::LocalObjectTemplate portalTemplate;
+        const auto prompt="X / Square / 4: "+(localRealm_->objectTemplate(nearbyPortal->entry,portalTemplate)&&!portalTemplate.name.empty()?portalTemplate.name:std::string("Portal"));
+        ImGui::GetForegroundDrawList()->AddText(ImVec2(24.f,io.DisplaySize.y*.58f),IM_COL32(255,220,130,255),prompt.c_str());
+    }
+    if(keys && !self.dead && !self.vehicleGuid && !nearbyFlag && !nearbyAbNode && !nearbyObject && !nearbySummonedQuestgiver && !nearbyPortal && mailboxOwnsAction && game::nearbyLocalMailbox(content,self))
+        ImGui::GetForegroundDrawList()->AddText(ImVec2(24.f,io.DisplaySize.y*.58f),IM_COL32(255,220,130,255),"X / Square: Mailbox");
+    else if(keys && !self.dead && !self.vehicleGuid && !nearbyFlag && !nearbyAbNode && !nearbyObject && !nearbySummonedQuestgiver && !nearbyPortal && mailboxOwnsAction && game::localGuildVaultNear(self))
+        ImGui::GetForegroundDrawList()->AddText(ImVec2(24.f,io.DisplaySize.y*.58f),IM_COL32(255,220,130,255),"X / Square: Guild Vault"); // 4.860
     const game::LocalRealmNpc* vehicle=nullptr;
-    for(const auto& npc:npcs)if(npc.guid==self.vehicleGuid){vehicle=&npc;break;}
-    const auto* vehicleKit=vehicle?content.vehicleKit(vehicle->vehicleId):nullptr;
-    const auto publishedVehicleCasts=localRealm_->vehicleCasts();
+    std::optional<game::LocalRealmNpc> vehicleSnapshot;
+    if(self.vehicleGuid) for(const auto& npc:npcs)if(npc.guid==self.vehicleGuid){
+        vehicleSnapshot.emplace(npc);vehicle=&*vehicleSnapshot;break;
+    }
+    const auto* vehicleKit=vehicle?content.vehicleKitFor(vehicle->vehicleId,localVehicleBarEntry(*vehicle)):nullptr;
+    const auto publishedVehicleCasts=self.vehicleGuid ? localRealm_->vehicleCasts() : std::vector<game::LocalVehicleCast>{};
     const game::LocalVehicleCast* vehicleCast=nullptr;
     for(const auto& cast:publishedVehicleCasts)if(cast.sourceGuid==self.vehicleGuid && cast.ownerGuid==self.guid){vehicleCast=&cast;break;}
     auto* vehicleTree=localFrameXml_.ready() && addonManager_ && addonManager_->getLuaEngine()?
@@ -242,20 +344,58 @@ void Application::renderLocalRealmOverlay() {
             addonManager_->runInterfaceCommand("UseAction("+std::to_string(addons::kLocalVehicleFirstAction+slot)+")");
             return;
         }
+#ifndef WOWEE_PS4
+        // a destination ability waits for the ground point the cursor picks (the targeting circle).
+        if(game::localVehicleAbilityGroundTargeted(ability.hitEntry,ability.creditEntry) && gameHandler){gameHandler->beginVehicleGroundTargeting(slot,ability.spellId);return;} // P16 or a gunship cannon
+#endif
         localRealm_->useVehicleAbility(slot,ability.projectileSpeed>0?0:
             ability.repair?self.vehicleGuid:localRealmTarget_);
     };
     auto primaryAction = [&](bool contextual) {
         // Corpse recovery owns the contextual action before mail, NPCs or
         // combat. The authority checks corpse identity, map/instance and range.
-        if (self.ghost) { localRealm_->reclaimCorpse(); return; }
+        // an offered resurrection is answered first (RESURRECT_REQUEST).
+        if (self.dead && self.resurrectGuid) { localRealm_->answerResurrect(true); return; }
+        // a targeted spirit healer away from the corpse: its resurrection (durability loss and sickness).
+        if (self.ghost) {
+            const auto* healer = target();
+            if (healer && healer->npcSpiritHealer && !localRealm_->canReclaimCorpse()) { localRealm_->spiritResurrect(healer->guid); return; }
+            localRealm_->reclaimCorpse(); return;
+        }
+        if (self.dead && localRealm_->canSelfRes()) { localRealm_->selfRes(); return; } // 4.167
         if (self.dead) return;
         if(self.vehicleGuid){if(contextual)leaveVehicle();else useVehicleSlot(localVehicleAbilitySlot_);return;}
+        if (contextual && nearbyCorpse && (!actionTarget || actionTarget->dead)) {
+            const auto corpse=*nearbyCorpse;
+            select(corpse.guid);interactWith(corpse);return;
+        }
+        if(contextual&&nearbyAbNode){localRealm_->useArathiBasinNode(nearbyAbNode->guid);return;}
         if(contextual && mailboxOwnsAction && nearbyObject){useLocalRealmObject(nearbyObject->id);return;}
+        if(contextual && mailboxOwnsAction && nearbySummonedQuestgiver){interact();return;}
         if(contextual && mailboxOwnsAction && gameHandler)if(const auto* mailbox=game::nearbyLocalMailbox(content,self)) {
             gameHandler->openMailbox(mailbox->guid);return;
         }
+        // a barber chair within reach: sit on it and open the shop.
+        if(contextual && mailboxOwnsAction && gameHandler)if(const auto* chair=game::localBarberChairNear(self,game::kLocalBarberChairUseDistance)) {
+            gameHandler->interactWithGameObject(game::localBarberChairGuid(*chair));return;
+        }
+        // a guild vault: the guild bank window (the realm checks the vault at each request).
+        if(contextual && mailboxOwnsAction && gameHandler)if(const auto* vault=game::localGuildVaultNear(self)) {
+            gameHandler->openGuildBank(game::localGuildVaultGuid(*vault));return;
+        }
         const auto* npc = target();
+        // a Lightwell within reach: its spellclick (the authority checks
+        // party, range, the forbidden renew and the charges).
+        if (contextual && !(npc && npc->hostile && !npc->dead)) {
+            for (const auto& well : localRealm_->pets())
+                if (well.kind == game::LocalPetKind::Totem && game::localLightwellRank(well.entry) && !well.dead &&
+                    well.mapId == self.mapId && well.instanceId == self.instanceId) {
+                    const float dx = well.x - self.x, dy = well.y - self.y, dz = well.z - self.z;
+                    if (dx*dx + dy*dy + dz*dz <= game::kLocalObjectInteractionDistance * game::kLocalObjectInteractionDistance) {
+                        localRealm_->interact(well.guid); return;
+                    }
+                }
+        }
         // The snapshot's hostile flag is personalized by the authoritative
         // realm using LocalGameplay::canAttack, including neutral mobs. A
         // quest marker by itself never makes an attackable NPC friendly.
@@ -283,7 +423,48 @@ void Application::renderLocalRealmOverlay() {
     };
 #ifdef WOWEE_PS4
     const auto& actionPad=platform::ps4::padState();
-    if(keys && self.vehicleGuid && actionPad.connected && !platform::ps4::keyboardCapturesInput() &&
+    // The raw-pad vehicle aim and contextual Square are this client's own
+    // mapping; ConsolePort's mapper (inputExternalMapper) owns those buttons.
+    const bool clientPadMapping=!platform::ps4::inputExternalMapper();
+    auto& cross=platform::ps4::contextCross;
+    cross.focused=localFrameXml_.padBarFocused() || panelsOpen || originalPanelOpen;
+    const bool worldUse=keys && clientPadMapping && localFrameXml_.ready() && !cross.focused &&
+        !self.dead && !self.vehicleGuid && actionPad.connected &&
+        !platform::ps4::keyboardCapturesInput() && !platform::ps4::inputTextFocus();
+    const game::LocalRealmNpc* talk=nullptr;
+    bool objectUse=false;
+    if(worldUse) {
+        const auto usable=[&](const game::LocalRealmNpc* n) {
+            return n && !n->npcHidden && !n->npcUnsummoned && !n->npcDespawned && !n->scriptActorRetired &&
+                (game::localNpcInTalkRange(self,*n) || (n->dead && (n->lootable || n->skinnable) &&
+                 n->mapId==self.mapId && n->instanceId==self.instanceId && distanceTo(self,*n)<=8.f));
+        };
+        if (nearbyCorpse && !usable(actionTarget)) talk=nearbyCorpse;
+        else if(usable(actionTarget)) talk=actionTarget;
+        for(const auto& row:nearby) {
+            if(talk || row.distance2>64.f) break;
+            if(const auto* n=resolve(row);usable(n)) talk=n;
+        }
+        objectUse=nearbyFlag || nearbyAbNode || nearbyObject || nearbySummonedQuestgiver || nearbyPortal ||
+            (gameHandler && (game::nearbyLocalMailbox(content,self) || game::localGuildVaultNear(self) ||
+                            game::localBarberChairNear(self,game::kLocalBarberChairUseDistance)));
+    }
+    cross.nearby=talk || objectUse;
+    if((cross.interact || (talk && talk->dead && talk->lootable)) && cross.nearby && !ui::interfaceConsumedKey(ImGuiKey_GamepadFaceDown) &&
+       (actionPad.pressed&ORBIS_PAD_BUTTON_CROSS) && !(actionPad.buttons&ORBIS_PAD_BUTTON_TRIANGLE)) {
+        if(talk && (!objectUse || talk==actionTarget || (talk->dead && talk->lootable))) {
+            const auto chosen=*talk;
+            select(chosen.guid);
+            interactWith(chosen);
+        } else if(nearbyFlag || nearbyAbNode || nearbyObject || nearbySummonedQuestgiver || nearbyPortal) interact();
+        else if(const auto* box=game::nearbyLocalMailbox(content,self)) gameHandler->openMailbox(box->guid);
+        else if(const auto* vault=game::localGuildVaultNear(self)) gameHandler->openGuildBank(game::localGuildVaultGuid(*vault));
+        else if(const auto* chair=game::localBarberChairNear(self,game::kLocalBarberChairUseDistance))
+            gameHandler->interactWithGameObject(game::localBarberChairGuid(*chair));
+        ui::noteInterfaceConsumedKey(ImGuiKey_GamepadFaceDown);
+        return;
+    }
+    if(keys && clientPadMapping && self.vehicleGuid && actionPad.connected && !platform::ps4::keyboardCapturesInput() &&
        !platform::ps4::inputTextFocus()) {
         const bool yawModifier=(actionPad.buttons&ORBIS_PAD_BUTTON_L2)!=0;
         const bool pitchModifier=(actionPad.buttons&ORBIS_PAD_BUTTON_R2)!=0;
@@ -309,7 +490,7 @@ void Application::renderLocalRealmOverlay() {
             ui::noteInterfaceConsumedKey(ImGuiKey_GamepadFaceLeft);
         }
     }
-    if(keys && (localFrameXml_.ready() || self.vehicleGuid) && !localFrameXml_.padBarFocused() && actionPad.connected &&
+    if(keys && clientPadMapping && (localFrameXml_.ready() || self.vehicleGuid) && !localFrameXml_.padBarFocused() && actionPad.connected &&
        !platform::ps4::keyboardCapturesInput() && (actionPad.pressed&ORBIS_PAD_BUTTON_SQUARE) &&
        !platform::ps4::inputTextFocus() &&
        (!self.vehicleGuid || !(actionPad.buttons&(ORBIS_PAD_BUTTON_L1|ORBIS_PAD_BUTTON_R1|ORBIS_PAD_BUTTON_L2|ORBIS_PAD_BUTTON_R2))) &&
@@ -331,12 +512,16 @@ void Application::renderLocalRealmOverlay() {
         // Square selects the talk/attack action for the current target.
         primaryAction(contextual);
     }
-    if (!self.vehicleGuid && pressed(ImGuiKey_2)) cast(false);
+    if (!self.vehicleGuid && pressed(ImGuiKey_2)) {
+        if (self.dead && self.resurrectGuid) localRealm_->answerResurrect(false); // 4.34 decline
+        else if (self.dead && !self.ghost) localRealm_->respawn(); // 4.167 release instead (4.989 the release is no longer automatic)
+        else cast(false);
+    }
     if (!self.vehicleGuid && pressed(ImGuiKey_3)) cast(true);
     if (pressed(ImGuiKey_4)) { if(self.vehicleGuid)leaveVehicle();else interact(); }
     if(self.vehicleGuid) {
         if(keys && !vehicleKit)ImGui::GetForegroundDrawList()->AddText(ImVec2(24.f,io.DisplaySize.y*.58f),
-            IM_COL32(255,220,130,255),"Square / 4: Exit   L2+Square / V: Next seat");
+            IM_COL32(255,220,130,255),"X / Square / 4: Exit   L2+Square / V: Next seat");
         if(pressed(ImGuiKey_V))nextVehicleSeat();
         for(size_t i=0;i<game::kLocalVehicleAbilities;++i)if(pressed(ImGuiKey(int(ImGuiKey_F1)+i)))useVehicleSlot(uint8_t(i));
         if(originalVehicleBar && !panelsOpen && !originalPanelOpen) {
@@ -349,7 +534,7 @@ void Application::renderLocalRealmOverlay() {
                     IM_COL32(255,220,100,230),3.f,0,2.f);
             }
             ImGui::GetForegroundDrawList()->AddText(ImVec2(24.f,io.DisplaySize.y*.58f),IM_COL32(255,220,130,255),
-                "L1/R1: select   R2+Square / F1-F6: use\nL2+Square / V: next seat   Square / 4: exit");
+                "L1/R1: select   R2+Square / F1-F6: use\nL2+Square / V: next seat   X / Square / 4: exit");
             if(vehicleCast) {
                 const auto* spell=content.spell(vehicleCast->spellId);
                 const auto tenths=(vehicleCast->remainingMs+99)/100;
@@ -376,7 +561,7 @@ void Application::renderLocalRealmOverlay() {
                     const auto cooldown=std::max(vehicle->vehicleCooldownMs[i],vehicle->vehicleGlobalCooldownMs);
                     ImGui::PushID(int(i));
                     ImGui::BeginDisabled(vehicleCast || cooldown ||
-                        (a.powerType==game::LocalVehiclePowerType::Energy && vehicle->vehiclePower<a.powerCost) || self.dead ||
+                        (a.powerType!=game::LocalVehiclePowerType::None && vehicle->vehiclePower<a.powerCost) || self.dead ||
                         (a.projectileSpeed>0 && !localVehicleAim_.settled()));
                     const auto label=std::string(i==localVehicleAbilitySlot_?"> ":"  ")+"F"+std::to_string(i+1)+": "+(spell?spell->name:"Ability");
                     if(ImGui::Button(label.c_str())){localVehicleAbilitySlot_=uint8_t(i);useVehicleSlot(uint8_t(i));}
@@ -401,7 +586,7 @@ void Application::renderLocalRealmOverlay() {
                     if(!localVehicleAim_.settled())ImGui::TextUnformatted("Updating aim...");
                 }
                 ImGui::TextDisabled("L1/R1: select   R2+Square / F1-F6: use");
-                ImGui::TextDisabled("L2+Square / V: next seat   Square / 4: exit");
+                ImGui::TextDisabled("L2+Square / V: next seat   X / Square / 4: exit");
                 if(ImGui::Button("Next seat"))nextVehicleSeat();
                 ImGui::SameLine();if(ImGui::Button("Exit vehicle"))leaveVehicle();
                 if(vehicleCast){ImGui::SameLine();if(ImGui::Button("Cancel cast"))localRealm_->cancelCast();}
@@ -440,7 +625,7 @@ void Application::renderLocalRealmOverlay() {
             localRealmDialogueQuest_ = 0;
             localRealmDialogueFocus_ = true;
         }
-        else if (localRealmDialogueNpc_) localRealmDialogueNpc_ = 0;
+        else if (localRealmDialogueNpc_) {localRealm_->closeGossip();localRealmDialogueNpc_ = 0;}
         // A service window sits on top of the conversation that opened it, so
         // Back closes it first and leaves the player still talking - which is
         // where they were when they opened it.
@@ -528,13 +713,15 @@ void Application::renderLocalRealmOverlay() {
     // the projection already flips Y, so the viewport conversion must not.
     if (auto* camera = renderer->getCamera()) {
         auto* draw = ImGui::GetBackgroundDrawList();
+        const auto viewProjection=camera->getViewProjectionMatrix();
         unsigned plateCount = 0;
-        for (const auto* npc : nearby) {
+        for (const auto& row : nearby) {
+            const auto* npc=resolve(row); if(!npc) continue;
             const bool isTarget = npc->guid == localRealmTarget_;
             if (!ui::localNpcPlateVisible(distanceTo(self,*npc), isTarget, npc->dead, npc->lootable) ||
                 (!isTarget && plateCount >= ui::LocalNpcPlateLimit)) continue;
             const auto canonical = coords::serverToCanonical(glm::vec3(npc->x, npc->y, npc->z + 2.3f));
-            const glm::vec4 clip = camera->getViewProjectionMatrix() * glm::vec4(coords::canonicalToRender(canonical), 1);
+            const glm::vec4 clip = viewProjection * glm::vec4(coords::canonicalToRender(canonical), 1);
             if (clip.w <= 0.01f) continue;
             const glm::vec3 ndc = glm::vec3(clip) / clip.w;
             if (std::abs(ndc.x) > 1 || std::abs(ndc.y) > 1 || ndc.z < 0 || ndc.z > 1) continue;
@@ -598,6 +785,7 @@ void Application::renderLocalRealmOverlay() {
         }
         return (ImTextureID)(uintptr_t)found->second;
     };
+#ifndef WOWEE_PS4
     auto unitFrame = [&](const char* id, ImVec2 pos, const char* name,
                          uint32_t level, uint32_t hp, uint32_t maxHp,
                          uint32_t power, uint32_t maxPower, bool hostile, bool player) {
@@ -630,6 +818,14 @@ void Application::renderLocalRealmOverlay() {
     if(const auto* npc=target()) {
         unitFrame("##localTargetFrame",ImVec2(margin+310*scale,margin),npc->name.c_str(),npc->level,
                   npc->health,npc->maxHealth,0,0,npc->hostile,false);
+    } else {
+        const auto& players=localRealm_->players();
+        const auto human=std::find_if(players.begin(),players.end(),[&](const auto& player){
+            return player.guid==localRealmTarget_&&player.mapId==self.mapId&&player.instanceId==self.instanceId;
+        });
+        if(human!=players.end())unitFrame("##localTargetFrame",ImVec2(margin+310*scale,margin),human->name.c_str(),human->level,
+            human->health,human->maxHealth,human->mana,human->maxMana,
+            game::localPvpViewRelation(self,*human,localRealm_->battlegroundView())==game::LocalPvpRelation::Enemy||localRealm_->duelOpponent(human->guid),false);
     }
 
     if(self.castingSpellId||self.castStatus==game::LocalCastStatus::Interrupted||self.castStatus==game::LocalCastStatus::Failed) {
@@ -685,7 +881,7 @@ void Application::renderLocalRealmOverlay() {
         if(clicked&&!disabled)action();
         ImGui::PopID();ImGui::SameLine();
     };
-    actionButton("attack","Interface/Icons/Ability_MeleeDamage.blp","S",self.ghost?"Reclaim corpse nearby — Square / 1":"Talk / Attack / Loot — Square | Attack — R2 + Square",self.dead&&!self.ghost,[&]{primaryAction(true);});
+    actionButton("attack","Interface/Icons/Ability_MeleeDamage.blp","S",self.dead&&self.resurrectGuid?"Accept resurrection — Square / 1":self.ghost?"Reclaim corpse nearby — Square / 1":"Talk / Attack / Loot — Square | Attack — R2 + Square",self.dead&&!self.ghost&&!self.resurrectGuid,[&]{primaryAction(true);});
     for(bool healing:{false,true}) {
         const auto* spell=selectedSpell(healing);
         const auto path=spell?localRealmSpellIconPaths_.find(spell->iconId):localRealmSpellIconPaths_.end();
@@ -708,6 +904,7 @@ void Application::renderLocalRealmOverlay() {
     ImGui::TextUnformatted("R3: cursor / camera | Cross: jump / cursor click | Triangle: target / clear target | Options: close");
     ImGui::End();
     }
+#endif
     localRealmNotice_.observe(localRealm_->actionStatusRevision(),
         localRealm_->error().empty()?localRealm_->actionStatus():localRealm_->error(),ImGui::GetTime());
     const float noticeAlpha=localRealmNotice_.alpha(ImGui::GetTime());
@@ -724,12 +921,26 @@ void Application::renderLocalRealmOverlay() {
     // centred notice. Revisions are monotonic per realm session.
     for(const auto& dialogue:scriptDialogues)if(dialogue.chatType && dialogue.revision>localCreatureChatRevision_) {
         localCreatureChatRevision_=dialogue.revision;
+        // P13 SMSG_EMOTE of EMOTE_STATE_DANCE at the own character (the Piccolo's): the character's own dance, as /dance plays it.
+        if(dialogue.emoteId==10&&gameHandler&&dialogue.speakerGuid==gameHandler->getPlayerGuid()){if(auto* ac=renderer?renderer->getAnimationController():nullptr)ac->playEmote("dance");}
+        else if(dialogue.emoteId&&gameHandler)gameHandler->presentLocalEmote(dialogue.speakerGuid,dialogue.emoteId); // 4.1085 SMSG_EMOTE
+        if(dialogue.chatType==game::kLocalDialogueZoneUnderAttack){if(gameHandler)gameHandler->presentZoneUnderAttack(dialogue.soundId);continue;} // 4.1380
+        if(dialogue.chatType==game::kLocalDialogueMusic){if(gameHandler)gameHandler->presentLocalMusic(dialogue.soundId);continue;} // 4.1810 SMSG_PLAY_MUSIC
+        if(dialogue.chatType==game::kLocalDialogueSoundOnly) { // 4.1085 SMSG_PLAY_SOUND
+            if(dialogue.soundId&&audioCoordinator_)if(auto* voices=audioCoordinator_->getNpcVoiceManager())voices->playCreatureTextSound(dialogue.soundId);
+            continue;
+        }
         if(!gameHandler)continue;
         game::MessageChatData chat;
         chat.type=static_cast<game::ChatType>(dialogue.chatType);chat.language=game::ChatLanguage::UNIVERSAL;
         chat.senderGuid=dialogue.speakerGuid;chat.receiverGuid=self.guid;chat.receiverName=self.name;chat.message=dialogue.text;
         for(const auto& npc:npcs)if(npc.guid==dialogue.speakerGuid){chat.senderName=npc.name;break;}
-        gameHandler->addLocalChatMessage(chat);
+        if (chat.senderGuid != self.guid && !game::localBotGuid(chat.senderGuid)) {
+            if (chat.senderName.empty()) chat.senderName="NPC";
+            gameHandler->addLocalChatMessage(chat);
+        }
+        // the line's creature_text sound (SMSG_PLAY_SOUND).
+        if(dialogue.soundId&&audioCoordinator_)if(auto* voices=audioCoordinator_->getNpcVoiceManager())voices->playCreatureTextSound(dialogue.soundId);
     }
     std::erase_if(scriptDialogues,[](const auto& dialogue){return dialogue.chatType!=0;});
     if(!scriptDialogues.empty()) {
@@ -756,15 +967,17 @@ void Application::renderLocalRealmOverlay() {
         ImGui::End();
     }
 
+    // 2.71: the partner may be a quest-giver gameobject (dialogueTarget).
+    game::LocalRealmNpc dialoguePartner;
     if (localRealmDialogueNpc_) {
-        const auto found = std::find_if(npcs.begin(), npcs.end(), [&](const auto& n) {
-            return n.guid == localRealmDialogueNpc_;
-        });
-        if (found == npcs.end() || !game::localNpcInTalkRange(self,*found)) {
+        const bool closedByAuthority=!localRealmDialogueQuest_ && localRealmGossipRevision_ &&
+            (!self.gossip.open() || self.gossip.npcGuid!=localRealmDialogueNpc_);
+        if (closedByAuthority || !localRealm_->dialogueTarget(localRealmDialogueNpc_,dialoguePartner) || !game::localNpcInTalkRange(self,dialoguePartner)) {
             localRealmDialogueNpc_ = 0;
             localRealmDialogueQuest_ = 0;
+            localRealmGossipRevision_=0;localRealmGossipConfirm_=0;
         } else {
-            const auto& npc = *found;
+            const auto& npc = dialoguePartner;
             // GossipFrame's authored 384x512 layout: retain the aspect and the
             // four individual texture tiles. Scaling a whole texture to an
             // arbitrary panel rectangle distorts the frame and clips its sides.
@@ -794,7 +1007,7 @@ void Application::renderLocalRealmOverlay() {
             ImGui::PushTextWrapPos(315*s);
             ImGui::TextColored(ImVec4(1,.84f,.38f,1),"%s",npc.name.c_str());
             ImGui::PopTextWrapPos();
-            const auto quests=localRealm_->questsForNpc(npc.entry);
+            const auto quests=localRealm_->questsFor(npc);
             // 2.40: the creature's gossip page as the authority holds it.
             const auto& gossip=self.gossip;
             const bool gossipHere=gossip.open()&&gossip.npcGuid==npc.guid;
@@ -823,11 +1036,15 @@ void Application::renderLocalRealmOverlay() {
             if(selected) {
                 ImGui::TextWrapped("%s",selected->title.c_str());
                 ImGui::Separator();
-                std::string description=selected->description;
-                for(size_t p=0;(p=description.find("$N",p))!=std::string::npos;p+=self.name.size()) description.replace(p,2,self.name);
-                for(size_t p=0;(p=description.find("$B",p))!=std::string::npos;++p) description.replace(p,2,"\n");
-                ImGui::TextWrapped("%s",description.c_str());
+                // PlayerMenu's pages: QUEST_DETAILS (QuestDescription, then the objectives' LogDescription),
+                // QUEST_REQUEST_ITEMS while incomplete (CompletionText), QUEST_OFFER_REWARD at the turn-in (RewardText).
+                const bool turnIn=progress&&progress->status==game::LocalQuestStatus::Complete;
+                const std::string& page=turnIn&&!selected->rewardText.empty()?selected->rewardText:
+                                        progress&&!turnIn&&!selected->progressText.empty()?selected->progressText:
+                                        !selected->details.empty()?selected->details:selected->description;
+                ImGui::TextWrapped("%s",game::localQuestTextExpand(self,page).c_str());
                 ImGui::Spacing();ImGui::TextUnformatted("Quest Objectives");
+                if(!selected->objectivesText.empty()&&!turnIn)ImGui::TextWrapped("%s",game::localQuestTextExpand(self,selected->objectivesText).c_str());
                 for(size_t i=0;i<selected->objectives.size();++i) {
                     const auto& o=selected->objectives[i];
                     const auto done=progress && i<progress->progress.size()?progress->progress[i]:0;
@@ -933,8 +1150,12 @@ void Application::renderLocalRealmOverlay() {
                         for (uint32_t nodeId : destinations) {
                             const auto* node = travel.node(nodeId);
                             if (!node) continue;
-                            const auto* route = travel.directPath(npc.taxiNodeId, nodeId);
-                            const uint32_t cost = route ? route->cost : 0;
+                            // the whole route's price; a destination can be several legs away.
+                            const auto* self = localRealm_->localPlayer();
+                            const auto legs = self ? travel.route(npc.taxiNodeId, nodeId, self->knownTaxiNodes)
+                                                   : std::vector<const game::LocalTaxiPath*>{};
+                            uint32_t cost = 0;
+                            for (const auto* leg : legs) cost += leg->cost;
                             char row[192];
                             std::snprintf(row, sizeof(row), "%s  -  %u copper##taxi%u",
                                           node->name.c_str(), cost, nodeId);
@@ -1008,7 +1229,7 @@ void Application::renderLocalRealmOverlay() {
                     ImGui::SetKeyboardFocusHere(-1);localRealmDialogueFocus_=false;
                 }
             } else {
-                if(ImGui::Button("Goodbye",ImVec2(138*s,24*s)))localRealmDialogueNpc_=0;
+                if(ImGui::Button("Goodbye",ImVec2(138*s,24*s))){localRealm_->closeGossip();localRealmDialogueNpc_=0;}
                 if(localRealmDialogueFocus_ && !localRealmDialogueQuest_) {
                     ImGui::SetKeyboardFocusHere(-1);localRealmDialogueFocus_=false;
                 }
@@ -1025,7 +1246,8 @@ void Application::renderLocalRealmOverlay() {
                    ImVec2(width, io.DisplaySize.y-165*scale), &localRealmNpcPanelOpen_);
         ImGui::TextUnformatted("Select a character (R3: Cursor, Cross: Confirm)");
         if (ImGui::BeginChild("nearby", ImVec2(0,135*scale), ImGuiChildFlags_Borders)) {
-            for (const auto* npc : nearby) {
+            for (const auto& row : nearby) {
+            const auto* npc=resolve(row); if(!npc) continue;
                 char label[256];
                 std::snprintf(label,sizeof(label),"%s  %.0f m##%llu", npc->name.c_str(),
                               distanceTo(self,*npc),static_cast<unsigned long long>(npc->guid));
@@ -1104,7 +1326,7 @@ void Application::renderLocalRealmOverlay() {
             const auto title = quest ? quest->title : "Quest " + std::to_string(progress.id);
             ImGui::TextWrapped("%s%s", progress.status==game::LocalQuestStatus::Complete ? "Complete: " : "", title.c_str());
             if (quest) {
-                ImGui::TextWrapped("%s",quest->description.c_str());
+                ImGui::TextWrapped("%s",quest->objectivesText.empty()?quest->description.c_str():game::localQuestTextExpand(self,quest->objectivesText).c_str()); // 4.1327 the log's Objectives
                 for (size_t i=0;i<quest->objectives.size();++i) {
                     const auto& objective = quest->objectives[i];
                     const uint32_t done = i<progress.progress.size() ? progress.progress[i] : 0;
@@ -1150,7 +1372,7 @@ void Application::renderLocalRealmOverlay() {
         }
         ImGui::EndChild();
         ImGui::Separator();
-        ImGui::Text("Inventory: %zu / %zu slots",self.inventory.size(),game::LocalGameplay::MaxInventory);
+        ImGui::Text("Inventory: %zu / %u slots",self.inventory.size(),game::localInventoryCapacity(self)); // 4.1004 the backpack and bags
         ImGui::TextDisabled("Equipped copies remain in inventory.");
         for (size_t inventoryIndex = 0; inventoryIndex < self.inventory.size(); ++inventoryIndex) {
             const auto& stack = self.inventory[inventoryIndex];
@@ -1179,8 +1401,31 @@ void Application::renderLocalRealmOverlay() {
                     }
                     ImGui::EndCombo();
                 }
+            } else if (localRealm_->itemEnchantsGear(item->id)) {
+                // an item enchant: the worn item it is applied to.
+                const auto slots = localRealm_->itemEnchantSlots(item->id);
+                if (!slots) ImGui::TextDisabled("No worn item fits");
+                for (size_t slot = 0; slot < game::kLocalEquipmentSlotCount; ++slot) if (slots & (1u << slot)) {
+                    ImGui::PushID(static_cast<int>(slot));
+                    if (ImGui::Button(game::kLocalEquipmentSlotNames[slot])) localRealm_->useItemOnEquipment(item->id, static_cast<uint8_t>(slot));
+                    ImGui::PopID();ImGui::SameLine();
+                }
+                ImGui::NewLine();
+            } else if (localRealm_->itemOpensLocks(item->id)) {
+                // a skeleton key: the first locked bag item it opens.
+                const auto target = localRealm_->itemKeyTarget(item->id);
+                if (!target) ImGui::TextDisabled("No locked item it opens");
+                else if (ImGui::Button("Unlock")) localRealm_->useItemOnItem(item->id, target);
+            } else if (localRealm_->itemTargetsWeapon(item->id)) {
+                // a rogue poison: the worn weapon it is applied to.
+                if (ImGui::Button("Apply to main hand")) localRealm_->useItemOnWeapon(item->id, false);
+                ImGui::SameLine();
+                if (ImGui::Button("Apply to off hand")) localRealm_->useItemOnWeapon(item->id, true);
             } else if (item->heal || item->mana) {
                 if (ImGui::Button("Use")) localRealm_->useItem(item->id);
+            } else if (item->startQuest) {
+                // 2.70: an item that begins a quest.
+                if (ImGui::Button("Begin quest")) localRealm_->useItem(item->id);
             }
             ImGui::EndDisabled();
             ImGui::PopID();
@@ -1206,7 +1451,16 @@ void Application::renderLocalRealmOverlay() {
     if (self.dead) {
         // A passive hint must not capture keyboard/gamepad navigation: the
         // released ghost needs to walk back from the graveyard immediately.
-        const char* hint = !self.ghost ? "You have died. Releasing your spirit..." :
+        // an offered resurrection names its caster.
+        std::string offer;
+        if (self.resurrectGuid) {
+            std::string caster="Someone";
+            for (const auto& other : localRealm_->players()) if (other.guid==self.resurrectGuid) { caster=other.name; break; }
+            offer=caster+" wants to resurrect you. Square / 1: Accept   2: Decline";
+        }
+        if (offer.empty() && !self.ghost && localRealm_->canSelfRes())
+            offer="Square / 1: Use Reincarnation   2: Release Spirit"; // 4.167
+        const char* hint = !offer.empty() ? offer.c_str() : !self.ghost ? "You have died. Releasing your spirit..." :
             localRealm_->canReclaimCorpse() ? "Square / 1: Reclaim your corpse" :
             "Return to your corpse. Press Square / 1 when nearby to revive.";
         const ImVec2 size=ImGui::CalcTextSize(hint);

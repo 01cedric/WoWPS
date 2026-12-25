@@ -30,9 +30,9 @@ namespace {
 /// fails if they disagree. Seventeen rows outlived their element before that
 /// rule existed.
 ///
-/// Five elements are left drawing: the minimap, the world map, the zone text,
-/// the taxi picker and the settings panel behind the game menu. The first four
-/// are shared surfaces, where this client draws into a frame FrameXML owns
+/// Four elements are left drawing: the minimap, the world map, the zone text
+/// and the taxi picker (4.1896: the settings panel behind the game menu went to
+/// FrameXML's own options panels). All four are shared surfaces, where this client draws into a frame FrameXML owns
 /// rather than beside it, so this flag has no last one to turn off.
 struct Entry {
     UiElement element;
@@ -88,7 +88,9 @@ constexpr std::array<Entry, 52> kElements{{
     {UiElement::Taxi,         "taxi"},
     {UiElement::Stable,       "stable", false},
     {UiElement::Book,         "book", false},
-    {UiElement::GameMenu,          "gamemenu"},
+    // handed over: the original Video, Sound and Interface panels run on CVars
+    // (tools/options_cvar_census.py); this client's own window stays reachable as an extra panel.
+    {UiElement::GameMenu,          "gamemenu", false},
     {UiElement::Help,              "help", false},
     {UiElement::BattlegroundScore, "bgscore", false},
     {UiElement::Totems,       "totems", false},
@@ -363,12 +365,8 @@ const Suppress kSuppress[] = {
         // this, talking to a flight master put TaxiFrame over this client's
         // map, each with its own set of pins.
         {UiElement::Taxi,       "TaxiFrame"},
-        // The menu itself is FrameXML's. The three options frames behind it
-        // are not: its Video, Sound and Interface buttons are routed to this
-        // client's settings panel, because FrameXML's own are shells and the
-        // sixty-odd settings live here.
-        {UiElement::GameMenu,   "InterfaceOptionsFrame "
-                                "VideoOptionsFrame AudioOptionsFrame"},
+        // no GameMenu row any more: the menu and the three options frames
+        // behind it are FrameXML's, driven through their CVars.
         // Found by the unaccounted-element check on its first run. The world
         // map was neither handed over nor hidden, so FrameXML's drew over this
         // client's own. It appears in the check list, which is what made it

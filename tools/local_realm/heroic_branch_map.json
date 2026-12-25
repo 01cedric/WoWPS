@@ -1,0 +1,216 @@
+{
+ "comment": "4.1900 reviewed AzerothCore heroic / 25-player branches the ports carry without a counted call in the same file's port block (instance_systems_census.py section 11): azerothcore = path:line under src/server/scripts, port = repository file, anchor = text that must occur there, why = the review note. uncarried: reviewed branches the ports do not carry (path:line, why); each lowers its file's credit cap so the per-file call count cannot cover it.",
+ "entries": [
+  {
+   "azerothcore": "Northrend/IcecrownCitadel/boss_the_lich_king.cpp:1361",
+   "port": "include/game/local_boss_ports_icc3.inc",
+   "anchor": "void justReachedHome() override {if(!gossipOff())setNpcFlags(1);}",
+   "why": "Tirion's JustReachedHome: the same DONE / heroic-unavailable test, through gossipOff() (whose one isHeroic() call is credited to his Reset's 1289)."
+  },
+  {
+   "azerothcore": "Northrend/IcecrownCitadel/boss_the_lich_king.cpp:2417",
+   "port": "include/game/local_creature_ai.inc",
+   "anchor": "bool isHeroic() const {return spawnMode()>=(raidMap()?2u:1u);}",
+   "why": "npc_valkyr_shadowguard's IsHeroic() helper definition (its inner Map::IsHeroic): the ports' LocalCreatureAI::isHeroic."
+  },
+  {
+   "azerothcore": "Northrend/IcecrownCitadel/boss_the_lich_king.cpp:2417",
+   "port": "include/game/local_creature_ai.inc",
+   "anchor": "bool isHeroic() const {return spawnMode()>=(raidMap()?2u:1u);}",
+   "why": "the second count of the same definition line (the helper and the call inside it)."
+  },
+  {
+   "azerothcore": "Northrend/IcecrownCitadel/boss_the_lich_king.cpp:2960",
+   "port": "include/game/local_creature_ai.inc",
+   "anchor": "bool isHeroic() const {return spawnMode()>=(raidMap()?2u:1u);}",
+   "why": "npc_terenas_menethil's IsHeroic() helper definition: LocalCreatureAI::isHeroic."
+  },
+  {
+   "azerothcore": "Northrend/IcecrownCitadel/boss_the_lich_king.cpp:2960",
+   "port": "include/game/local_creature_ai.inc",
+   "anchor": "bool isHeroic() const {return spawnMode()>=(raidMap()?2u:1u);}",
+   "why": "the second count of the same definition line."
+  },
+  {
+   "azerothcore": "Northrend/IcecrownCitadel/boss_the_lich_king.cpp:3020",
+   "port": "include/game/local_boss_ports_icc3.inc",
+   "anchor": "case evHarvestSouls: { // 4.1899 heroic",
+   "why": "npc_strangulate_vehicle's heroic Harvest Souls teleport: the heroic event teleports the platform itself (the normal soul's lift is evHarvestSoul's), chosen by the credited 1034 branch."
+  },
+  {
+   "azerothcore": "Northrend/IcecrownCitadel/boss_the_lich_king.cpp:3083",
+   "port": "include/game/local_boss_ports_icc3.inc",
+   "anchor": "events.schedule(evTalk3,25000);events.schedule(evDestroySoul,60000);",
+   "why": "Terenas' !IsHeroic() intro (half health, Destroy Soul at 1 min, the third line): PortTerenasFrostmourneNormal, the normal room's own struct (36823); the heroic Terenas 39217 is the Lich King's summon without them."
+  },
+  {
+   "azerothcore": "Northrend/IcecrownCitadel/boss_the_lich_king.cpp:3138",
+   "port": "include/game/local_boss_ports_icc3.inc",
+   "anchor": "soulsRestored=true;}); // Restore Souls 73650",
+   "why": "Terenas' heroic Restore Souls at his first line: evFrostmourneHeroic's scheduled line sets soulsRestored."
+  },
+  {
+   "azerothcore": "Northrend/IcecrownCitadel/boss_blood_prince_council.cpp:354",
+   "port": "include/game/local_boss_ports_icc2.inc",
+   "anchor": "void damageDealt(uint64_t victim,uint32_t& damage) override {icc2orb::dealt(*this,victim,damage);} // 4.1899 DamageDealt",
+   "why": "Keleseth's DamageDealt over RAID_MODE(23000, 25000): PortBloodPrince::damageDealt (all three princes) -> icc2orb::dealt, whose raidMode call sits outside a port block."
+  },
+  {
+   "azerothcore": "Northrend/IcecrownCitadel/boss_blood_prince_council.cpp:624",
+   "port": "include/game/local_boss_ports_icc2.inc",
+   "anchor": "void damageDealt(uint64_t victim,uint32_t& damage) override {icc2orb::dealt(*this,victim,damage);} // 4.1899 DamageDealt",
+   "why": "Taldaram's DamageDealt: the same shared PortBloodPrince::damageDealt."
+  },
+  {
+   "azerothcore": "Northrend/IcecrownCitadel/boss_blood_prince_council.cpp:918",
+   "port": "include/game/local_boss_ports_icc2.inc",
+   "anchor": "void damageDealt(uint64_t victim,uint32_t& damage) override {icc2orb::dealt(*this,victim,damage);} // 4.1899 DamageDealt",
+   "why": "Valanar's DamageDealt: the same shared PortBloodPrince::damageDealt."
+  },
+  {
+   "azerothcore": "Northrend/IcecrownCitadel/boss_blood_prince_council.cpp:1348",
+   "port": "include/game/local_boss_ports_icc2.inc",
+   "anchor": "struct PortBallOfFlame : LocalCreatureAI {\n    void damageDealt",
+   "why": "npc_ball_of_flame's DamageDealt: PortBallOfFlame::damageDealt -> icc2orb::dealt."
+  },
+  {
+   "azerothcore": "Northrend/CrusadersColiseum/TrialOfTheCrusader/boss_twin_valkyr.cpp:152",
+   "port": "include/game/local_boss_ports_toc.inc",
+   "anchor": "// The essences. npc_essence_of_twin's OnGossipHello gives the character Light or Dark Essence (65686 / 65684), whose absorb",
+   "why": "The difficulty switch only picks the mode's spell ids of the essences, empowerments and touches (a SpellDifficulty pick written out); the port carries the essences as its own state for every mode and the touches' damage by the GetDifficulty() - 1 factor (counted at 839)."
+  },
+  {
+   "azerothcore": "Northrend/CrusadersColiseum/TrialOfTheCrusader/boss_twin_valkyr.cpp:349",
+   "port": "include/game/local_boss_ports_toc.inc",
+   "anchor": "// The essences. npc_essence_of_twin's OnGossipHello gives the character Light or Dark Essence (65686 / 65684), whose absorb",
+   "why": "Lightbane's essence id per difficulty: the same spell-id pick, carried by the mode-independent essence state."
+  },
+  {
+   "azerothcore": "Northrend/CrusadersColiseum/TrialOfTheCrusader/boss_twin_valkyr.cpp:366",
+   "port": "include/game/local_boss_ports_toc.inc",
+   "anchor": "// The essences. npc_essence_of_twin's OnGossipHello gives the character Light or Dark Essence (65686 / 65684), whose absorb",
+   "why": "Darkbane's essence id per difficulty: the same."
+  },
+  {
+   "azerothcore": "Northrend/CrusadersColiseum/TrialOfTheCrusader/boss_twin_valkyr.cpp:585",
+   "port": "include/game/local_boss_ports_toc.inc",
+   "anchor": "// The essences. npc_essence_of_twin's OnGossipHello gives the character Light or Dark Essence (65686 / 65684), whose absorb",
+   "why": "npc_essence_of_twin (light): its essence / touch / effect ids per difficulty - the same spell-id pick."
+  },
+  {
+   "azerothcore": "Northrend/CrusadersColiseum/TrialOfTheCrusader/boss_twin_valkyr.cpp:631",
+   "port": "include/game/local_boss_ports_toc.inc",
+   "anchor": "// The essences. npc_essence_of_twin's OnGossipHello gives the character Light or Dark Essence (65686 / 65684), whose absorb",
+   "why": "npc_essence_of_twin (dark): the same."
+  },
+  {
+   "azerothcore": "Northrend/AzjolNerub/AzjolNerub/boss_anubarak.cpp:166",
+   "port": "include/game/local_boss_ports_northrend5b.inc",
+   "anchor": "if(isHeroic())events.schedule(evGuardian,7000);",
+   "why": "SUBMERGE_50's heroic second Guardian: scheduleSubmerged serves all three submerge phases with one call (credited at 155)."
+  },
+  {
+   "azerothcore": "Northrend/AzjolNerub/AzjolNerub/boss_anubarak.cpp:181",
+   "port": "include/game/local_boss_ports_northrend5b.inc",
+   "anchor": "if(isHeroic())events.schedule(evGuardian,7000);",
+   "why": "SUBMERGE_25's heroic second Guardian: the same shared call."
+  },
+  {
+   "azerothcore": "Northrend/AzjolNerub/AzjolNerub/boss_anubarak.cpp:185",
+   "port": "include/game/local_boss_ports_northrend5b.inc",
+   "anchor": "if(isHeroic())events.schedule(evVenomancer,29000);",
+   "why": "SUBMERGE_25's heroic second Venomancer: the phase >= 2 block's call, shared with SUBMERGE_50 (credited at 170)."
+  },
+  {
+   "azerothcore": "Northrend/AzjolNerub/AzjolNerub/boss_anubarak.cpp:188",
+   "port": "include/game/local_boss_ports_northrend5b.inc",
+   "anchor": "largeLeft=isHeroic()?4:2;",
+   "why": "SUBMERGE_25's large-summon count: the same shared phase >= 2 assignment (credited at 173)."
+  },
+  {
+   "azerothcore": "Northrend/ChamberOfAspects/RubySanctum/boss_halion.cpp:770",
+   "port": "include/game/local_boss_ports_p16k.inc",
+   "anchor": "(the heroic east / west pair: Vehicle 718 has",
+   "why": "npc_orb_carrier's heroic east / west cutter: Vehicle 718 has no third and fourth seat, so the branch never fires at the pin either; the port documents it."
+  },
+  {
+   "azerothcore": "Northrend/ChamberOfAspects/RubySanctum/boss_halion.cpp:985",
+   "port": "include/game/local_boss_ports_p16k.inc",
+   "anchor": "const float scale=(ai.isHeroic()?1.25f:1.f)*(ai.is25ManRaid()?1.5f:1.f);",
+   "why": "spell_halion_damage_aoe_summon's heroic: the explosion's 1.25 factor here and the both-realm patch (the isHeroic() at the patch tick) in HalionMarks, outside a port block."
+  },
+  {
+   "azerothcore": "Northrend/ChamberOfAspects/RubySanctum/boss_halion.cpp:986",
+   "port": "include/game/local_boss_ports_p16k.inc",
+   "anchor": "const float scale=(ai.isHeroic()?1.25f:1.f)*(ai.is25ManRaid()?1.5f:1.f);",
+   "why": "the same script's 25-player 1.5 factor."
+  },
+  {
+   "azerothcore": "Northrend/Naxxramas/boss_maexxna.cpp:161",
+   "port": "include/game/local_boss_ports_mechanisms.inc",
+   "anchor": "const uint32_t count=raidMode(1u,2u);",
+   "why": "Web Wrap's summon loop RAID_MODE(1, 2): one count serves the target pick (153) and the loop."
+  },
+  {
+   "azerothcore": "Northrend/VaultOfArchavon/boss_toravon.cpp:139",
+   "port": "include/game/local_boss_ports_raids_wrath.inc",
+   "anchor": "Frozen Orb (72091 force-casts",
+   "why": "Frozen Orb's RAID_MODE(1, 3) target count: the spell force-casts at Toravon Frozen Orb Stalkers, none of which the pin's creature table places, so it summons nothing in either mode; the port documents it."
+  },
+  {
+   "azerothcore": "Northrend/IcecrownCitadel/boss_the_lich_king.cpp:2988",
+   "port": "include/game/local_boss_ports_icc3.inc",
+   "anchor": "void returnTaken() {",
+   "why": "npc_strangulate_vehicle ends the mode's room-holding teleport aura (Harvest Souls / Harvest Soul Teleport); the port holds no such aura and ends each mode's stay by its own path - returnTaken for the heroic room, returnSouls for the normal soul."
+  },
+  {
+   "azerothcore": "Northrend/IcecrownCitadel/boss_the_lich_king.cpp:3235",
+   "port": "include/game/local_boss_ports_icc3.inc",
+   "anchor": "void returnSouls() {",
+   "why": "spell_the_lich_king_restore_soul removes the mode's teleport aura before ACTION_TELEPORT_BACK; the port's ACTION_TELEPORT_BACK returns the soul (returnSouls) without an aura to remove, the heroic room by returnTaken."
+  },
+  {
+   "azerothcore": "Northrend/Ulduar/Ulduar/ulduar.cpp:545",
+   "port": "include/game/local_creature_ports.inc",
+   "anchor": "const uint32_t quest=(difficulty&1u)?13816u:13607u;",
+   "why": "AreaTrigger_at_celestial_planetarium_enterance's Is25ManRaid() quest pick: areaTriggerPort case 5401 reads the instance's raid difficulty (odd: 25 player), outside a port block."
+  },
+  {
+   "azerothcore": "Northrend/IcecrownCitadel/boss_blood_queen_lana_thel.cpp:918",
+   "port": "include/game/local_achievements.hpp",
+   "anchor": "case 12780: case 13011: case 13012: case 13013: {",
+   "why": "achievement_once_bitten_twice_shy GetSpawnMode() % 2: localInstanceCriteriaMeet reads the instance difficulty % 2 with Lana'thel _vampires (the port character mark 12780), outside a port block."
+  },
+  {
+   "azerothcore": "Northrend/IcecrownCitadel/boss_icecrown_gunship_battle.cpp:1196",
+   "port": "include/game/local_boss_ports_igb.inc",
+   "anchor": "if(is25ManRaid())summonSlots(kSlotMage1,kSlotMortar4);",
+   "why": "P16 npc_muradin_bronzebeard_igb's ACTION_SPAWN_ALL_ADDS Is25ManRaid() opening adds: one captain port (36948 / 36939) runs both scripts' DoAction; its single call is credited to Saurfang's copy at :860."
+  },
+  {
+   "azerothcore": "Northrend/IcecrownCitadel/boss_icecrown_gunship_battle.cpp:1334",
+   "port": "include/game/local_boss_ports_igb.inc",
+   "anchor": "summonSlots(kSlotMarine1,is25ManRaid()?kSlotMarine4:kSlotMarine2);",
+   "why": "P16 Muradin's EVENT_ADDS marine slots: the shared captain port's call, credited to Saurfang's :995."
+  },
+  {
+   "azerothcore": "Northrend/IcecrownCitadel/boss_icecrown_gunship_battle.cpp:1335",
+   "port": "include/game/local_boss_ports_igb.inc",
+   "anchor": "summonSlots(kSlotSergeant1,is25ManRaid()?kSlotSergeant2:kSlotSergeant1);",
+   "why": "P16 Muradin's EVENT_ADDS sergeant slots: the shared captain port's call, credited to Saurfang's :996."
+  },
+  {
+   "azerothcore": "Northrend/IcecrownCitadel/boss_icecrown_gunship_battle.cpp:1361",
+   "port": "include/game/local_boss_ports_igb.inc",
+   "anchor": "if(summonSlots(kSlotRifleman1,is25ManRaid()?kSlotRifleman8:kSlotRifleman4)",
+   "why": "P16 Muradin's EVENT_CHECK_RIFLEMAN slots: the shared captain port's call, credited to Saurfang's :1022."
+  },
+  {
+   "azerothcore": "Northrend/IcecrownCitadel/boss_icecrown_gunship_battle.cpp:1372",
+   "port": "include/game/local_boss_ports_igb.inc",
+   "anchor": "if(summonSlots(kSlotMortar1,is25ManRaid()?kSlotMortar4:kSlotMortar2)",
+   "why": "P16 Muradin's EVENT_CHECK_MORTAR slots: the shared captain port's call, credited to Saurfang's :1033."
+  }
+ ],
+ "uncarried": []
+}

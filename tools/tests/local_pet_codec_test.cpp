@@ -7,7 +7,7 @@
 using namespace wowee::game;
 
 int main() {
-    static_assert(SaveVersion == 31 && lan::GameplayVersion == 86);
+    static_assert(SaveVersion >= 69 && lan::GameplayVersion == 276); // 4.1747 at least that save format (the version moves on)
     LocalRealmPet pet;
     pet.guid = kLocalPetGuidPrefix | 7;
     pet.ownerGuid = 1; pet.entry = 416; pet.displayId = 4449;
@@ -38,6 +38,18 @@ int main() {
     assert(cells == 24);
 
     Writer baseline; writePet(baseline, pet);
+    // Save68 private stable/book data must never grow the public actor deck.
+    auto privateActor=pet;privateActor.petNumber=123;
+    privateActor.petType=0;privateActor.petExperience=42;privateActor.petHappiness=99;
+    privateActor.petWasRenamed=true;privateActor.petActionBar="private text";
+    privateActor.loadedActionBar[3]=pet::packPetAction(pet::ActionType::Enabled,7800);
+    privateActor.spellBook.spells[7800]={pet::ActionType::Enabled,LocalPetSpellState::New,LocalPetSpellType::Normal};
+    privateActor.spellBook.autocast={7800};
+    privateActor.pendingSavedSpells={{7800,pet::ActionType::Enabled}};
+    Writer privateWire;writePet(privateWire,privateActor);
+    assert(privateWire.bytes==baseline.bytes);
+    Reader publicReader(privateWire.bytes.data(),privateWire.bytes.size());
+    assert(readPet(publicReader)==pet&&publicReader.done());
     const size_t autocastOffset = 111;
     auto save30 = baseline.bytes;
     save30.erase(save30.begin() + autocastOffset);
@@ -79,6 +91,6 @@ int main() {
     assert(pet::populatedPetActionSlot(pet::defaultPetActionSlot(9))); // Passive = 0.
     assert(!pet::populatedPetActionSlot(0));
     assert(!pet::populatedPetActionSlot(0xFF000001));
-    std::cout << "PASS pet Save31/LAN86: 24 state cells; Save29/30 migration; malformed/truncated data; "
+    std::cout << "PASS pet Save109/LAN276: private identity/book/button rows excluded; 24 state cells; Save29/30 migration; malformed/truncated data; "
                  "maximum UDP deck; nine rank bars; zero-ID command buttons\n";
 }

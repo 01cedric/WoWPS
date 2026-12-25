@@ -21,9 +21,9 @@ from import_azerothcore import PINNED_COMMIT, REPOSITORY, sql_rows
 NONE, ACTIVE, COMPLETE, REWARDED, ALL = 1, 2, 4, 8, 15
 MAX_ALTERNATIVES, MAX_PREDICATES, MAX_PLAYER_CONDITIONS, MAX_PREVIOUS_RULES = 16, 16, 16, 16
 PINNED_SQL_HASHES = {
-    "quest_template.sql": "5dc7e6c92ea6875a5fc68cf5d3e33150e86cda5819a11af0c59217b24c63a37f",
-    "quest_template_addon.sql": "ca1081203af9dc5ab9b948d94652a66674d116ce387f629595ec38f89c4af5d2",
-    "conditions.sql": "1a40806e454211118e0b459e09eb70e0e09807987ead6b321bbd371b93ffeb7d",
+    "quest_template.sql": "d39e2c6007385dd15ebd276bb3177050cfe76a49b7161c4210e0a15ec2bea898",
+    "quest_template_addon.sql": "b718e045ef4109d8775a448f512b19feef48d31dd2fec154a6226eba16152dc5",
+    "conditions.sql": "b17d2e2af268c87d49504d228166f431cfde2ccbf63be86cad8e8497692695a9",
 }
 SOURCE_BASE = f"{REPOSITORY}/blob/{PINNED_COMMIT}/"
 SEMANTIC_SOURCES = [SOURCE_BASE + p for p in (
@@ -37,6 +37,21 @@ SEMANTIC_SOURCES = [SOURCE_BASE + p for p in (
 
 class Unsupported(ValueError):
     """A valid upstream rule cannot be represented faithfully by this runtime."""
+
+
+
+_POOLS = None
+
+
+def pooled_quests():
+    """2.87: patch_quest_catalog's quest pools (quest -> (pool, max, members))."""
+    global _POOLS
+    if _POOLS is None:
+        import sys as _sys
+        _sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from patch_quest_catalog import _pooled_quests
+        _POOLS = {q: v for q, v in _pooled_quests().items() if v}
+    return _POOLS
 
 
 def read_pack(path):
@@ -99,10 +114,12 @@ def canonical(alternatives):
         for predicate in predicates:
             if len(predicate) == 5:
                 kind, identifier, value, bank, negative = predicate
-                if kind not in ("item", "reputation", "spell") or type(identifier) is not int or not 0 < identifier <= 0xffffffff \
+                if kind not in ("item", "reputation", "spell", "zone", "class", "achievement", "spawnmask", "area", "dailydone", "rewardedrepeatable", "timeddone", "aura", "worldstate") or type(identifier) is not int or \
+                        not 0 < identifier <= 0xffffffff \
                         or type(value) is not int or not 0 <= value <= 0xffffffff or type(bank) is not bool or type(negative) is not bool \
-                        or (kind == "item" and not value) or (kind == "reputation" and (not 0 < value <= 255 or bank)) \
-                        or (kind == "spell" and (value or bank)):
+                        or (kind == "item" and not value) or (kind == "timeddone" and (not 1 <= value <= 3 or bank)) or (kind == "reputation" and (not 0 < value <= 255 or bank)) \
+                        or (kind == "aura" and (value > 2 or bank)) or (kind == "worldstate" and bank) \
+                        or (kind in ("spell", "zone", "class", "achievement", "spawnmask", "area", "dailydone", "rewardedrepeatable") and (value or bank)):
                     raise ValueError("Invalid normalized player predicate")
                 player.add(predicate)
                 continue
@@ -141,7 +158,110 @@ def serialize_predicate(predicate):
         return {"itemId": identifier, "count": value, "includeBank": bank, "negated": negative}
     if kind == "reputation":
         return {"factionId": identifier, "rankMask": value, "negated": negative}
+    if kind == "zone":
+        return {"zoneId": identifier, "negated": negative}  # 4.1337
+    if kind == "class":
+        return {"classMask": identifier, "negated": negative}  # 4.1337
+    if kind == "timeddone":
+        return {"timedQuestDone": identifier, "resetKind": value, "negated": negative}  # P15
+    if kind == "rewardedrepeatable":
+        return {"rewardedRepeatable": identifier, "negated": negative}  # P15
+    if kind == "area":
+        return {"areaId": identifier, "negated": negative}  # P15
+    if kind == "dailydone":
+        return {"dailyQuestDone": identifier, "negated": negative}  # P15
+    if kind == "spawnmask":
+        return {"spawnMask": identifier, "negated": negative}  # P15
+    if kind == "achievement":
+        return {"achievementId": identifier, "negated": negative}  # 4.1337
+    if kind == "aura":
+        return {"auraSpell": identifier, "effectIndex": value, "negated": negative}  # P15
+    if kind == "worldstate":
+        return {"worldState": identifier, "value": value, "negated": negative}  # P15
     return {"spellId": identifier, "negated": negative}
+
+
+# P15 libstdc++'s _Prime_rehash_policy bucket counts (hashtable-aux.cc __prime_list from 17 on; its __fast_bkt below 14).
+_LIBSTDCXX_PRIMES = (17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97, 103, 109, 113, 127, 137, 139,
+                     149, 157, 167, 179, 193, 199, 211, 227, 241, 257, 277, 293, 313, 337, 359, 383, 409, 439, 467, 503, 541,
+                     577, 619, 661, 709, 761, 823, 887, 953, 1031, 1109, 1193, 1289, 1381, 1493, 1613, 1741, 1879, 2029, 2179,
+                     2357, 2549, 2753, 2971, 3209, 3469, 3739, 4027, 4349, 4703, 5087, 5503, 5953, 6427, 6949, 7517, 8123, 8783,
+                     9497, 10273, 11113, 12011, 12983, 14033, 15173, 16411, 17749, 19183, 20753, 22447, 24281, 26267, 28411,
+                     30727, 33223, 35933, 38873, 42043, 45481, 49201, 53201, 57557, 62233, 67307, 72817, 78779, 85229, 92203,
+                     99733, 107897, 116731, 126271, 136607, 147793, 159871, 172933, 187091, 202409, 218971, 236897, 256279)
+_LIBSTDCXX_FAST_BUCKETS = (2, 2, 2, 3, 5, 5, 7, 7, 11, 11, 11, 11, 13, 13)
+
+
+def libstdcxx_iteration_order(keys):
+    """P15 the iteration order of a std::unordered_map<uint32, T> (libstdc++, unique keys, max_load_factor 1, std::hash the
+    identity) after inserting `keys` in that order: _M_insert_unique_node / _M_insert_bucket_begin, _M_rehash_aux (unique)
+    and _Prime_rehash_policy::_M_need_rehash / _M_next_bkt (at least 11 buckets on the first insert, growth factor 2).
+    ObjectMgr::LoadQuests fills its QuestMap from `SELECT ... FROM quest_template` (InnoDB: primary key order) and walks it
+    to push Quest::prevQuests, so this order decides SatisfyQuestPreviousQuest's early returns on a libstdc++ build."""
+    state = {'resize': 0}
+
+    def next_bkt(n):
+        if n < len(_LIBSTDCXX_FAST_BUCKETS):
+            if n == 0:
+                return 1
+            state['resize'] = _LIBSTDCXX_FAST_BUCKETS[n]
+            return _LIBSTDCXX_FAST_BUCKETS[n]
+        for prime in _LIBSTDCXX_PRIMES:
+            if prime >= n:
+                state['resize'] = prime
+                return prime
+        raise ValueError("unordered_map simulation exceeds its prime table")
+
+    head, nxt, count, nbkt, buckets = None, {}, 0, 1, [None]
+    BEFORE = object()  # _M_before_begin
+
+    def follow(before):
+        return head if before is BEFORE else nxt[before]
+
+    def link(before, node):
+        nonlocal head
+        if before is BEFORE:
+            head = node
+        else:
+            nxt[before] = node
+
+    for key in keys:
+        if key in nxt:
+            continue
+        if count + 1 > state['resize']:
+            minimum = max(count + 1, 0 if state['resize'] else 11)
+            if minimum >= nbkt:
+                n = next_bkt(max(minimum + 1, nbkt * 2))
+                fresh, p, head, first = [None] * n, head, None, 0
+                while p is not None:
+                    after, b = nxt[p], p % n
+                    if fresh[b] is None:
+                        nxt[p], head, fresh[b] = head, p, BEFORE
+                        if nxt[p] is not None:
+                            fresh[first] = p
+                        first = b
+                    else:
+                        nxt[p] = follow(fresh[b])
+                        link(fresh[b], p)
+                    p = after
+                buckets, nbkt = fresh, n
+            else:
+                state['resize'] = nbkt
+        b = key % nbkt
+        if buckets[b] is not None:
+            nxt[key] = follow(buckets[b])
+            link(buckets[b], key)
+        else:
+            nxt[key], head = head, key
+            if nxt[key] is not None:
+                buckets[nxt[key] % nbkt] = key
+            buckets[b] = BEFORE
+        count += 1
+    order, p = [], head
+    while p is not None:
+        order.append(p)
+        p = nxt[p]
+    return order
 
 
 def compile_rules(catalog, templates, addons, conditions):
@@ -168,10 +288,47 @@ def compile_rules(catalog, templates, addons, conditions):
 
     def ordinary(quest):
         a = ref(quest)
-        # This gate runtime has no daily/weekly/monthly/seasonal reward history.
-        # Exact IsSeasonal() sort list from pinned QuestDef.h/SharedDefines.h.
-        if a.get("specialflags", 0) & (1 | 16) or templates[quest].get("flags", 0) & (0x1000 | 0x8000) \
-                or templates[quest].get("questsortid") in (-22, -284, -366, -369, -370, -374, -376):
+        # This gate runtime has no daily/weekly/monthly reward history. 2.73:
+        # a seasonal quest (IsSeasonal's holiday sorts) is done once per
+        # character locally, so its rules are ordinary ones.
+        if a.get("specialflags", 0) & (1 | 16) or templates[quest].get("flags", 0) & (0x1000 | 0x8000):
+            raise Unsupported(f"repeatable or seasonal prerequisite {quest}")
+        return a
+
+    def repeatable(quest):
+        a = ref(quest)
+        return bool(a.get("specialflags", 0) & (1 | 16) or templates[quest].get("flags", 0) & (0x1000 | 0x8000))
+
+    def timed_kind(quest):
+        # the runtime's resetKind: 1 daily (QUEST_FLAGS_DAILY), 2 weekly (QUEST_FLAGS_WEEKLY), 3 monthly (SpecialFlags 16)
+        flags, special = templates[quest].get("flags", 0), ref(quest).get("specialflags", 0)
+        return 1 if flags & 0x1000 else 2 if flags & 0x8000 else 3 if special & 16 else 0
+
+    def previous_ref(source):
+        # P15 Player::SatisfyQuestPreviousQuest: a repeatable previous quest (ObjectMgr::LoadQuests makes every daily,
+        # weekly and monthly one repeatable; Quest::IsSeasonal excludes repeatables) is read by IsQuestRewarded - rewarded
+        # at least once (the runtime's rewardedRepeatableQuests) - when positive, and by GetQuestStatus (the log alone, no
+        # reward status for a repeatable) when negative. Its own each-from-all exclusive group (< 0) stays unsupported.
+        quest = abs(source)
+        if repeatable(quest):
+            if ref(quest).get("exclusivegroup", 0) < 0:
+                raise Unsupported(f"repeatable or seasonal prerequisite {quest}")
+            return ref(quest)
+        return ordinary(quest)
+
+    def own(quest):
+        # 2.70: the runtime takes a plain repeatable quest again after its
+        # reward (no history entry); daily, weekly and monthly quests, and
+        # any repeatable or seasonal quest another rule names, stay closed.
+        # 2.73: a seasonal quest (a holiday sort) has its own gate; locally it
+        # is done once per character (no per-year history).
+        # 2.85: a repeatable daily or weekly quest has its own reset records
+        # (timedQuestRewards; SatisfyQuestDay / SatisfyQuestWeek).
+        a = ref(quest)
+        timed = templates[quest].get("flags", 0) & (0x1000 | 0x8000)
+        # P15 a repeatable monthly quest (SpecialFlags 16 | 1) has its own reset records too (4.1726, timedQuestRewards kind 3:
+        # SatisfyQuestMonth).
+        if (a.get("specialflags", 0) & 16 and not a.get("specialflags", 0) & 1) or (timed and not a.get("specialflags", 0) & 1):
             raise Unsupported(f"repeatable or seasonal prerequisite {quest}")
         return a
 
@@ -192,14 +349,48 @@ def compile_rules(catalog, templates, addons, conditions):
             return "item", quest, extra, bool(value3), negative
         if value3:
             raise Unsupported("unexpected quest condition parameter")
+        # P15 ConditionMgr::Meets CONDITION_AURA (1): Unit::HasAuraEffect(ConditionValue1, ConditionValue2) of the character
+        # (Congratulations! 12604: On Patrol 51573 and On Patrol Heartbeat Script 53707); CONDITION_WORLD_STATE (11):
+        # ConditionValue2 == sWorldState->getWorldState(ConditionValue1) (Apprentice Angler 8194: the Fishing Extravaganza's
+        # winner, 198).
+        if kind == 1:
+            if extra > 2:
+                raise Unsupported("invalid aura effect index")
+            return "aura", quest, extra, False, negative
+        if kind == 11:
+            return "worldstate", quest, extra, False, negative
         if kind == 5:
             if not 0 < extra <= 255:
                 raise Unsupported("invalid reputation rank mask")
             return "reputation", quest, extra, False, negative
+        # 4.1338 CONDITION_ACTIVE_EVENT (12): the catalog quest's giverEvent holds it (patch_quest_catalog.py
+        # ACTIVE_EVENT_QUESTS - the host offers the quest only while the event runs); nothing for the gate.
+        if kind == 12:
+            if negative or extra or catalog.get(row["sourceentry"], {}).get("giverEvent") != quest:
+                raise Unsupported(f"unsupported quest availability condition {kind}")
+            return None
         if kind == 25:
             if extra:
                 raise Unsupported("unexpected spell quest condition parameter")
             return "spell", quest, 0, False, negative
+        # 4.1337 ConditionMgr: CONDITION_ZONEID (4) the character's zone, CONDITION_CLASS (15) its class in the mask,
+        # CONDITION_ACHIEVEMENT (17) Player::HasAchieved.
+        # P15 CONDITION_SPAWNMASK (19): (1 << the character's map's spawn mode) & value1 (at most SPAWNMASK_RAID_ALL 15).
+        # P15 CONDITION_AREAID (23): the character's area; CONDITION_DAILY_QUEST_DONE (43): Player::IsDailyQuestDone(value1).
+        if kind in (23, 43):
+            if extra:
+                raise Unsupported("unexpected quest condition parameter")
+            return {23: "area", 43: "dailydone"}[kind], quest, 0, False, negative
+        if kind == 19:
+            if extra or quest > 15:
+                raise Unsupported("invalid spawn mask quest condition")
+            return "spawnmask", quest, 0, False, negative
+        if kind in (4, 15, 17):
+            if extra:
+                raise Unsupported("unexpected quest condition parameter")
+            if kind == 15 and quest & ~0x7ff:
+                raise Unsupported("invalid class mask")
+            return {4: "zone", 15: "class", 17: "achievement"}[kind], quest, 0, False, negative
         ordinary(quest) if kind in (8, 9, 14, 28, 47) else None
         if kind in (8, 9, 14, 28) and extra:
             raise Unsupported("unexpected quest condition parameter")
@@ -222,7 +413,7 @@ def compile_rules(catalog, templates, addons, conditions):
         meta = {"questId": quest, "title": catalog[quest].get("title", ""), "features": []}
         row = {"id": quest, "maxLevel": 0, "alternatives": [], "unsupportedReason": ""}
         try:
-            a = ordinary(quest)
+            a = own(quest)
             maximum = a.get("maxlevel", 0)
             if not 0 <= maximum <= 80:
                 raise Unsupported("maximum quest level exceeds the local level cap")
@@ -238,22 +429,31 @@ def compile_rules(catalog, templates, addons, conditions):
             alternatives = [()]
             if previous:
                 alternatives = []
-                groups = {ordinary(abs(source)).get("exclusivegroup", 0) for source in previous}
+                groups = {previous_ref(source).get("exclusivegroup", 0) for source in previous}
                 ordered = any(group < 0 for group in groups)
+                traversal = sorted(previous)
                 if ordered and len(previous) > 1 and not (len(groups) == 1 and all(source > 0 for source in previous)):
-                    # QuestMap is unordered_map in the pinned core. SQL rows do
-                    # not determine its traversal order. Only compile multiple
-                    # early-return rules when all orderings provably agree.
-                    raise Unsupported("order-dependent predecessor traversal is not available from SQL")
+                    # QuestMap is unordered_map in the pinned core: SatisfyQuestPreviousQuest's early returns follow the order
+                    # ObjectMgr::LoadQuests pushed Quest::prevQuests while walking it - the quest's own PrevQuestId at its own
+                    # place, each NextQuestId at the naming quest's place (ObjectMgr.cpp:5253, 5791, 5803). P15 that walk is
+                    # libstdc++'s iteration order of the map filled in primary-key order (libstdcxx_iteration_order) - the
+                    # Wild Leather Boots / Leggings 2851 / 2852: 2847 is pushed first (2851 / 2852 come before 2848-2850), so
+                    # their gate is 2847 rewarded. (None of the pushing quests is in the reference's disables.)
+                    place = {q: i for i, q in enumerate(libstdcxx_iteration_order(sorted(templates)))}
+                    pusher = {source: min([place[quest]] * (source == a.get("prevquestid")) +
+                                          [place[s] for s in incoming[quest] if s == source]) for source in previous}
+                    traversal = sorted(previous, key=lambda source: (pusher[source], source))
+                    meta["features"].append("libstdcxxTraversal")
                 if ordered and len(previous) > MAX_PREVIOUS_RULES:
                     raise Unsupported("ordered previous rules exceed the runtime bound")
                 ordered_rules = []
-                for source in sorted(previous):
-                    prior = ordinary(abs(source))
+                for source in traversal:
+                    prior = previous_ref(source)
                     group = prior.get("exclusivegroup", 0)
                     members = exclusive[group] if group < 0 else {abs(source)}
                     for member in members:
-                        ordinary(member)
+                        if member != abs(source):
+                            ordinary(member)
                     if ordered:
                         requirements = [(member, REWARDED if source > 0 else NONE)
                                         for member in sorted(members - {abs(source)})]
@@ -261,6 +461,8 @@ def compile_rules(catalog, templates, addons, conditions):
                             raise Unsupported("ordered previous group exceeds the runtime bound")
                         ordered_rules.append({"when": serialize_predicate((abs(source), REWARDED if source > 0 else ALL ^ NONE)),
                                               "require": [serialize_predicate(p) for p in requirements]})
+                    elif source > 0 and repeatable(abs(source)):
+                        alternatives.append((("rewardedrepeatable", abs(source), 0, False, False),))  # P15
                     else:
                         alternatives.append(((abs(source), REWARDED if source > 0 else ALL ^ NONE),))
                 if ordered:
@@ -269,13 +471,28 @@ def compile_rules(catalog, templates, addons, conditions):
                     alternatives = [()]
                 else:
                     alternatives = canonical(alternatives)
-            checks = []
+            checks, player_checks = [], []
             group = a.get("exclusivegroup", 0)
             if group:
                 meta["features"].append("ExclusiveGroup")
-            if group > 0:
+            # 2.87: the exclusive group of a daily pool's members - the pool
+            # offers one of them per day, so the group adds nothing locally
+            # (a member left in the log from an earlier day does not block).
+            pooled = pooled_quests().get(quest)
+            if group > 0 and not (pooled and exclusive[group] <= set(pooled[2])):
                 for member in sorted(exclusive[group] - {quest}):
-                    ordinary(member)
+                    if repeatable(member):
+                        # P15 Player::SatisfyQuestExclusiveGroup with a repeatable member: not done this day / week / month
+                        # (SatisfyQuestDay / Week; the runtime's timedQuestRewards of its reset kind), not in the log
+                        # (GetQuestStatus: no reward status for a repeatable), and - unless both are repeatable - never
+                        # rewarded (IsQuestRewarded: rewardedRepeatableQuests). SatisfyQuestSeasonal holds (never seasonal).
+                        kind = timed_kind(member)
+                        if kind:
+                            player_checks.append(("timeddone", member, kind, False, True))
+                        if not repeatable(quest):
+                            player_checks.append(("rewardedrepeatable", member, 0, False, True))
+                    else:
+                        ordinary(member)
                     checks.append((member, NONE))
             target = a.get("breadcrumbforquestid", 0)
             if target:
@@ -288,20 +505,26 @@ def compile_rules(catalog, templates, addons, conditions):
             if breadcrumbs[quest]:
                 meta["features"].append("incomingBreadcrumb")
             target = templates[quest].get("rewardnextquest", 0)
+            # P15 SatisfyQuestNextChain (GetQuestStatus(next) == NONE) and SatisfyQuestPrevChain (m_QuestStatus of each quest
+            # leading here not active) read the quest log alone for a repeatable quest - its reward leaves no status
+            # (RemoveActiveQuest; GetQuestRewardStatus is false for a repeatable), as the runtime's status of a repeatable.
             if target:
-                ordinary(target)
+                ref(target) if repeatable(target) else ordinary(target)
                 checks.append((target, NONE))
                 meta["features"].append("RewardNextQuest")
             for source in sorted(chains[quest]):
-                ordinary(source)
+                ref(source) if repeatable(source) else ordinary(source)
                 checks.append((source, NONE | REWARDED))
             if chains[quest]:
                 meta["features"].append("incomingRewardNextQuest")
-            alternatives = conjunction(alternatives, [tuple(checks)])
+            alternatives = conjunction(alternatives, [tuple(checks) + tuple(player_checks)])
             if availability[quest]:
                 groups = collections.defaultdict(list)
                 for source in availability[quest]:
-                    groups[source["elsegroup"]].append(condition(source))
+                    compiled = condition(source)
+                    groups[source["elsegroup"]]
+                    if compiled is not None:
+                        groups[source["elsegroup"]].append(compiled)
                 alternatives = conjunction(alternatives, canonical(tuple(group) for group in groups.values()))
                 meta["features"].append("questAvailabilityConditions")
             if not alternatives:
@@ -379,7 +602,7 @@ def convert(root, output, report):
                                   "Missing positive dependencies stay required, including for historical saves; they are never deleted from an OR branch.",
                                   "Fresh-save dependency reachability is an over-approximation, not a gameplay completion claim.",
                                   "Repeatable/seasonal rules, failed quest states, unsupported conditions and reference templates fail closed.",
-                                  "SQL does not specify the upstream unordered-map predecessor order; order-dependent mixtures fail closed. Imported ordered rules are proven order-independent.",
+                                  "An order-dependent predecessor mixture follows libstdc++'s unordered_map iteration order of the primary-key-ordered quest load (P15); other imported ordered rules are proven order-independent.",
                                   "A companion gate replaces only the legacy scalar prerequisite, preserving all other runtime admission gates."],
                   "quests": details}
     if output.resolve() == report.resolve():

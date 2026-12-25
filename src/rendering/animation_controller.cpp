@@ -165,6 +165,12 @@ uint32_t AnimationController::getEmoteAnimByEmotesId(uint32_t emoteId) {
     return registry.animByEmotesId(emoteId);
 }
 
+uint32_t AnimationController::getEmoteRefByDbcId(uint32_t textEmoteId) {
+    auto& registry = EmoteRegistry::instance();
+    registry.loadFromDbc();
+    return registry.emoteRefByDbcId(textEmoteId);
+}
+
 bool AnimationController::isStateEmoteById(uint32_t emoteId) {
     auto& registry = EmoteRegistry::instance();
     registry.loadFromDbc();

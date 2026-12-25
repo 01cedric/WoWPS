@@ -254,7 +254,39 @@ struct CharCreateData {
 
 class CharCreatePacket {
 public:
-    static network::Packet build(const CharCreateData& data);
+    // 4.1878: AzerothCore CharacterHandler.cpp HandleCharCreateOpcode reads Name .. OutfitId and nothing after;
+    // the four trailing zero bytes are a Turtle/1.12 habit and only go out when classicTrailer is set.
+    static network::Packet build(const CharCreateData& data, bool classicTrailer = false);
+};
+
+/** CMSG_CHAR_RENAME - AzerothCore CharacterHandler.cpp HandleCharRenameOpcode: Guid >> Name. Sent for a character
+ *  whose SMSG_CHAR_ENUM flags carry CHARACTER_FLAG_RENAME (AT_LOGIN_RENAME). */
+class CharRenamePacket {
+public:
+    static network::Packet build(uint64_t guid, const std::string& newName);
+};
+
+/** The fields CMSG_CHAR_CUSTOMIZE carries after the guid. */
+struct CharCustomizeData {
+    std::string name;
+    uint8_t gender = 0;      // server value (0 male, 1 female)
+    uint8_t skin = 0, face = 0, hairStyle = 0, hairColor = 0, facialHair = 0;
+};
+
+/** CMSG_CHAR_CUSTOMIZE - AzerothCore CharacterHandler.cpp HandleCharCustomize: Guid >> Name >> Gender >> Skin
+ *  >> HairColor >> HairStyle >> FacialHair >> Face (that order, not CMSG_CHAR_CREATE's). Sent for a character whose
+ *  SMSG_CHAR_ENUM customize flags carry CHAR_CUSTOMIZE_FLAG_CUSTOMIZE (AT_LOGIN_CUSTOMIZE). */
+class CharCustomizePacket {
+public:
+    static network::Packet build(uint64_t guid, const CharCustomizeData& data);
+};
+
+/** 4.1904 CMSG_CHAR_FACTION_CHANGE / CMSG_CHAR_RACE_CHANGE - AzerothCore CharacterHandler.cpp
+ *  HandleCharFactionOrRaceChange: Guid >> Name >> Gender >> Skin >> HairColor >> HairStyle >> FacialHair >> Face >>
+ *  Race. Sent for a character whose SMSG_CHAR_ENUM customize flags carry CHAR_CUSTOMIZE_FLAG_FACTION / _RACE. */
+class CharFactionChangePacket {
+public:
+    static network::Packet build(uint64_t guid, const CharCustomizeData& data, uint8_t race, bool factionChange);
 };
 
 struct CharCreateResponseData {
@@ -310,7 +342,10 @@ public:
 struct AccountDataTimesData {
     uint32_t serverTime;                // Current server time (Unix timestamp)
     uint8_t unknown;                    // Unknown (always 1?)
-    uint32_t accountDataTimes[8];       // Timestamps for 8 account data slots
+    uint32_t accountDataTimes[8];       // Timestamps for 8 account data slots, indexed by slot (AccountDataType)
+    // which slots the packet carried (WorldSession::SendAccountDataTimes: GLOBAL_CACHE_MASK 0x15 before
+    // character select, PER_CHARACTER_CACHE_MASK 0xEA after login); a slot outside it says nothing.
+    uint32_t mask = 0;
 
     [[nodiscard]] bool isValid() const { return true; }
 };
@@ -551,6 +586,9 @@ struct UpdateBlock {
     // Raw movement flags from LIVING block (SWIMMING=0x200000, WALKING=0x100, CAN_FLY=0x800000, FLYING=0x1000000)
     // Used to initialise swim/walk/fly state on entity spawn (cold-join).
     uint32_t moveFlags = 0;
+
+    // UPDATEFLAG_VEHICLE: the unit's Vehicle.dbc id (0 when it is no vehicle).
+    uint32_t vehicleId = 0;
 
     // Transport data from LIVING movement block (MOVEMENTFLAG_ONTRANSPORT)
     bool onTransport = false;
@@ -1468,20 +1506,29 @@ public:
     static network::Packet build(bool ready);
 };
 
-// ============================================================
-// Duel
-// ============================================================
-
-/** CMSG_DUEL_ACCEPTED packet builder (no payload) */
-class DuelAcceptPacket {
+/** MSG_RAID_READY_CHECK_FINISHED (client to server) - AzerothCore GroupHandler.cpp HandleRaidReadyCheckFinishedOpcode
+ *  reads nothing; from the leader or an assistant it broadcasts the same opcode to the group. */
+class ReadyCheckFinishedPacket {
 public:
     static network::Packet build();
 };
 
-/** CMSG_DUEL_CANCELLED packet builder */
+// ============================================================
+// Duel
+// ============================================================
+
+/** CMSG_DUEL_ACCEPTED packet builder: the duel arbiter (flag object) guid.
+ *  4.1878: AzerothCore DuelHandler.cpp HandleDuelAcceptedOpcode reads `recvPacket >> guid` and compares it with
+ *  the opponent's PLAYER_DUEL_ARBITER; the empty packet sent before failed that read, so no duel ever started. */
+class DuelAcceptPacket {
+public:
+    static network::Packet build(uint64_t arbiterGuid);
+};
+
+/** CMSG_DUEL_CANCELLED packet builder: the duel arbiter guid (AzerothCore HandleDuelCancelledOpcode reads it). */
 class DuelCancelPacket {
 public:
-    static network::Packet build();
+    static network::Packet build(uint64_t arbiterGuid);
 };
 
 // ============================================================
@@ -1800,6 +1847,7 @@ struct GameObjectQueryResponseData {
     uint32_t displayId = 0;
     uint32_t data[24] = {};  // Type-specific data fields (e.g. data[0]=taxiPathId for MO_TRANSPORT)
     bool hasData = false;    // Whether data[] was parsed
+    float size = 1.0f;       // 4.1890 WotLK: the go size after the data fields
 
     [[nodiscard]] bool isValid() const { return entry != 0 && !name.empty(); }
 };
@@ -1904,6 +1952,7 @@ struct ItemQueryResponseData {
     /// the same four post-description words as pageTextId and thrown away
     /// until 2026-08-06, so every letter and book opened on parchment.
     uint32_t pageMaterial = 0;
+    uint32_t languageId = 0;     // item_template.LanguageID (0 = universal): ITEM_TEXT_TRANSLATION when the reader lacks it
     // Generic stat pairs for non-primary stats (hit, crit, haste, AP, SP, etc.)
     struct ExtraStat { uint32_t statType = 0; int32_t statValue = 0; };
     std::vector<ExtraStat> extraStats;
@@ -1993,7 +2042,9 @@ struct MonsterMoveData {
     uint8_t moveType = 0;  // 0=Normal, 1=Stop, 2=FacingSpot, 3=FacingTarget, 4=FacingAngle
     float facingAngle = 0;
     uint64_t facingTarget = 0;
+    float facingSpotX = 0, facingSpotY = 0, facingSpotZ = 0;  // moveType 2 (MonsterMoveFacingSpot)
     uint32_t splineFlags = 0;
+    uint32_t splineId = 0;  // 4.1512 MoveSpline::GetId(), echoed back in CMSG_MOVE_SPLINE_DONE
     uint32_t duration = 0;
     // Destination (final point of the spline, server coords)
     float destX = 0, destY = 0, destZ = 0;
@@ -2007,6 +2058,9 @@ class MonsterMoveParser {
 public:
     // WotLK 3.3.5a format: PackedGUID + uint8 unk + float[3] + uint32 splineId + uint8 moveType + ...
     static bool parse(network::Packet& packet, MonsterMoveData& data);
+    // Everything after the packed guid (AC PacketBuilder::WriteMonsterMove): shared with
+    // SMSG_MONSTER_MOVE_TRANSPORT, whose transport guid and seat sit between the two.
+    static bool parseBody(network::Packet& packet, MonsterMoveData& data);
     // Vanilla 1.12 format: PackedGUID + float[3] + uint32 timeInMs + uint8 moveType + ...
     // Used for Classic/TBC/Turtle WoW servers (no splineId, timeInMs before moveType)
     static bool parseVanilla(network::Packet& packet, MonsterMoveData& data);
@@ -2063,7 +2117,7 @@ struct AttackerStateUpdateData {
     int32_t totalDamage = 0;
     uint8_t subDamageCount = 0;
     std::vector<SubDamage> subDamages;
-    uint32_t victimState = 0;    // 0=hit, 1=dodge, 2=parry, 3=interrupt, 4=block, etc.
+    uint32_t victimState = 0;    // 4.1547 the cores' VictimState: 0 intact, 1 hit, 2 dodge, 3 parry, 4 interrupt, 5 blocks, 6 evades, 7 immune, 8 deflects
     int32_t overkill = -1;
     uint32_t blocked = 0;
 
@@ -2164,6 +2218,9 @@ public:
     static network::Packet buildGameObjectTarget(uint32_t spellId, uint64_t targetGuid, uint8_t castCount);
     /// Cast at an item - Disenchant, Prospecting, Milling, enchant formulas.
     static network::Packet buildItemTarget(uint32_t spellId, uint64_t itemGuid, uint8_t castCount);
+    /// 4.1945 at the trade partner's "will not be traded" item: TARGET_FLAG_TRADE_ITEM (0x1000) with the slot,
+    /// TRADE_SLOT_NONTRADED (6), as the packed "guid" (AzerothCore SpellCastTargets::Read / Update, Spell.cpp:136/490).
+    static network::Packet buildTradeItemTarget(uint32_t spellId, uint8_t castCount);
 };
 
 /** CMSG_CANCEL_AURA packet builder */
@@ -2183,6 +2240,23 @@ class PetActionPacket {
 public:
     /** CMSG_PET_ACTION: petGuid + action + targetGuid (0 = no target) */
     static network::Packet build(uint64_t petGuid, uint32_t action, uint64_t targetGuid = 0);
+};
+
+/** CMSG_PET_CAST_SPELL - AzerothCore PetHandler.cpp HandlePetCastSpellOpcode: guid >> castCount >> spellId >>
+ *  castFlags, then SpellCastTargets::Read. Built here for a destination cast: TARGET_FLAG_DEST_LOCATION (0x40),
+ *  a packed transport guid (zero) and the x, y, z of the ground point. */
+class PetCastSpellPacket {
+public:
+    static network::Packet buildAtLocation(uint64_t casterGuid, uint32_t spellId, float x, float y, float z,
+                                           uint8_t castCount = 0);
+};
+
+/** CMSG_PET_SET_ACTION - AzerothCore PetHandler.cpp HandlePetSetAction: petguid, then one (position, data) uint32
+ *  pair, or two when the packet is 24 bytes - a swap of two pet bar buttons. */
+class PetSetActionPacket {
+public:
+    static network::Packet buildSwap(uint64_t petGuid, uint32_t positionA, uint32_t dataA,
+                                     uint32_t positionB, uint32_t dataB);
 };
 
 /** SMSG_CAST_FAILED data */
@@ -2239,6 +2313,10 @@ struct SpellStartData {
     uint32_t castFlags = 0;
     uint32_t castTime = 0;
     uint64_t targetGuid = 0;
+    // the tail Spell::SendSpellStart writes after SpellCastTargets (AC-layout: SMSG_SPELL_START)
+    uint32_t powerLeft = 0;          ///< CAST_FLAG_POWER_LEFT_SELF 0x800
+    uint32_t ammoDisplayId = 0;      ///< CAST_FLAG_PROJECTILE 0x20
+    uint32_t ammoInventoryType = 0;
 
     [[nodiscard]] bool isValid() const { return spellId != 0; }
 };
@@ -2265,6 +2343,15 @@ struct SpellGoData {
     uint8_t missCount = 0;
     std::vector<SpellGoMissEntry> missTargets;
     uint64_t targetGuid = 0;  ///< Primary target GUID from SpellCastTargets (0 = none/AoE)
+    // the tail Spell::SendSpellGo writes after SpellCastTargets (AC-layout: SMSG_SPELL_GO)
+    uint32_t powerLeft = 0;              ///< CAST_FLAG_POWER_LEFT_SELF 0x800
+    uint8_t runesBefore = 0;             ///< CAST_FLAG_RUNE_LIST 0x200000
+    uint8_t runesAfter = 0;
+    std::vector<uint8_t> runeCooldowns;  ///< one per rune usable before and spent after, 255 = ready
+    float elevation = 0.0f;              ///< CAST_FLAG_ADJUST_MISSILE 0x20000
+    uint32_t missileDelay = 0;
+    uint32_t ammoDisplayId = 0;          ///< CAST_FLAG_PROJECTILE 0x20
+    uint32_t ammoInventoryType = 0;
 
     [[nodiscard]] bool isValid() const { return spellId != 0; }
 };
@@ -2352,6 +2439,7 @@ struct PartyCommandResultData {
     PartyCommand command;
     std::string name;
     PartyResult result;
+    uint32_t value = 0;   // 4.1883 AC WorldSession::SendPartyResult's trailing uint32 (LFD boot cooldown seconds)
 
     [[nodiscard]] bool isValid() const { return true; }
 };
@@ -2638,6 +2726,7 @@ struct QuestRequestItemsData {
 class QuestRequestItemsParser {
 public:
     static bool parse(network::Packet& packet, QuestRequestItemsData& data);
+    static bool parse(network::Packet& packet, QuestRequestItemsData& data, bool wotlk);
 };
 
 /** SMSG_QUESTGIVER_OFFER_REWARD data (choose reward) */
@@ -2821,6 +2910,20 @@ public:
     static bool parse(network::Packet& packet, TrainerListData& data, bool isClassic = false);
 };
 
+/** CMSG_TRAINER_LIST - AzerothCore NPCHandler.cpp HandleTrainerListOpcode (NPCPackets.cpp Hello::Read: Unit);
+ *  answered with SMSG_TRAINER_LIST. */
+class TrainerListPacket {
+public:
+    static network::Packet build(uint64_t npcGuid);
+};
+
+/** MSG_TABARDVENDOR_ACTIVATE (client to server) - AzerothCore NPCHandler.cpp HandleTabardVendorActivateOpcode: guid;
+ *  answered with the same opcode carrying the designer's guid. */
+class TabardVendorActivatePacket {
+public:
+    static network::Packet build(uint64_t npcGuid);
+};
+
 class TrainerBuySpellPacket {
 public:
     static network::Packet build(uint64_t trainerGuid, uint32_t spellId);
@@ -2855,6 +2958,10 @@ struct BattlefieldStatusData {
     uint32_t timeInQueueMs = 0;    ///< status 1
     uint32_t mapId = 0;            ///< status 2 and 3
     uint32_t inviteTimeoutMs = 0;  ///< status 2 - how long the invitation lasts
+    // status 3 (AC BuildBattlegroundStatusPacket STATUS_IN_PROGRESS): Time1, Time2, arena faction.
+    uint32_t autoLeaveMs = 0;      ///< status 3 - time to the automatic leave (0 while running, 120000 at the end)
+    uint32_t elapsedMs = 0;        ///< status 3 - time since the battleground started
+    uint8_t  arenaFaction = 0;     ///< status 3 - 1 alliance, 0 horde
 };
 
 /**
@@ -2942,6 +3049,20 @@ public:
 class ActivateTaxiPacket {
 public:
     static network::Packet build(uint64_t npcGuid, uint32_t srcNode, uint32_t destNode);
+};
+
+/** CMSG_TAXINODE_STATUS_QUERY - AzerothCore TaxiHandler.cpp HandleTaxiNodeStatusQueryOpcode: guid; answered with
+ *  SMSG_TAXINODE_STATUS (guid, uint8 known) for a friendly flight master. */
+class TaxiNodeStatusQueryPacket {
+public:
+    static network::Packet build(uint64_t npcGuid);
+};
+
+/** CMSG_TAXIQUERYAVAILABLENODES - AzerothCore TaxiHandler.cpp HandleTaxiQueryAvailableNodes: guid; answered with
+ *  SMSG_NEW_TAXI_PATH + SMSG_TAXINODE_STATUS for an unknown node, else SMSG_SHOWTAXINODES. */
+class TaxiQueryAvailableNodesPacket {
+public:
+    static network::Packet build(uint64_t npcGuid);
 };
 
 /** CMSG_GAMEOBJ_USE packet builder */
@@ -3078,7 +3199,9 @@ public:
 /** CMSG_MAIL_RETURN_TO_SENDER packet builder */
 class MailReturnToSenderPacket {
 public:
-    static network::Packet build(uint64_t mailboxGuid, uint32_t mailId);
+    // 4.1878: AzerothCore MailHandler.cpp HandleMailReturnToSender reads mailbox, mailId and then skips a uint64
+    // (the original sender); without it the read ran off the packet and the return was dropped.
+    static network::Packet build(uint64_t mailboxGuid, uint32_t mailId, uint64_t senderGuid = 0);
 };
 
 /** CMSG_MAIL_MARK_AS_READ packet builder */
@@ -3189,7 +3312,7 @@ public:
 /** SMSG_GUILD_BANK_LIST parser */
 class GuildBankListParser {
 public:
-    static bool parse(network::Packet& packet, GuildBankData& data);
+    static bool parse(network::Packet& packet, GuildBankData& data, bool tabListOnTabZeroOnly = false);
 };
 
 // ============================================================
@@ -3353,7 +3476,8 @@ public:
 
 class StablePetPacket {
 public:
-    /** CMSG_STABLE_PET: store active pet in the given stable slot (1-based) */
+    /** CMSG_STABLE_PET: GUID only; server chooses the first free stable slot.
+     *  The legacy presentation-slot argument is ignored, not transmitted. */
     static network::Packet build(uint64_t stableMasterGuid, uint8_t slot);
 };
 

@@ -29,6 +29,13 @@ DBCFile::DBCFile() = default;
 DBCFile::~DBCFile() = default;
 
 bool DBCFile::load(const std::vector<uint8_t>& dbcData) {
+    // A failed reload must not expose the previous records through a new
+    // header, or reuse their ID index. Copies keep their own immutable view.
+    loaded = false;
+    recordCount = fieldCount = recordSize = stringBlockSize = 0;
+    recordData.clear();
+    stringBlock.clear();
+    idCache_.reset();
     if (dbcData.empty()) {
         LOG_ERROR("DBC data is empty");
         return false;
@@ -63,38 +70,38 @@ bool DBCFile::load(const std::vector<uint8_t>& dbcData) {
         return false;
     }
 
-    recordCount = header.recordCount;
-    fieldCount = header.fieldCount;
-    recordSize = header.recordSize;
-    stringBlockSize = header.stringBlockSize;
-
     // Reject absurd header values up front. Real DBCs cap at ~1M records
-    // and 1024 fields; large stringBlockSize is up to ~64MB. Multiplying
-    // these without bounds risks uint32 overflow on the totalRecordSize
+    // and 1024 fields. Multiplying the sizes in a 32-bit word
+    // can overflow the totalRecordSize
     // computation below - the resize would be tiny but the memcpy would
     // read TB of memory.
-    if (recordCount > 10'000'000 || fieldCount > 1024 ||
-        recordSize > 1024 * 4 ||
-        stringBlockSize > 256u * 1024 * 1024) {
-        LOG_ERROR("DBC header rejected: recordCount=", recordCount,
-                  " fieldCount=", fieldCount, " recordSize=", recordSize,
-                  " stringBlockSize=", stringBlockSize);
+    if (!header.fieldCount || !header.recordSize || header.recordCount > 10'000'000 || header.fieldCount > 1024 ||
+        header.recordSize > 1024 * 4 ||
+        header.stringBlockSize > 256u * 1024 * 1024) {
+        LOG_ERROR("DBC header rejected: recordCount=", header.recordCount,
+                  " fieldCount=", header.fieldCount, " recordSize=", header.recordSize,
+                  " stringBlockSize=", header.stringBlockSize);
         return false;
     }
 
     // Validate sizes - use uint64 for the product so the overflow check
-    // above is the only path that allows a large recordCount * recordSize.
+    // above is independent of the size of the product.
     uint64_t expectedSize = sizeof(DBCHeader) +
-                            static_cast<uint64_t>(recordCount) * recordSize +
-                            stringBlockSize;
+                            static_cast<uint64_t>(header.recordCount) * header.recordSize +
+                            header.stringBlockSize;
     if (dbcData.size() < expectedSize) {
         LOG_ERROR("DBC file truncated: expected ", expectedSize, " bytes, got ", dbcData.size());
         return false;
     }
 
-    // DBC fields are fixed-width uint32 (4 bytes each); record size must match.
-    // Mismatches indicate a corrupted header or unsupported DBC variant.
-    if (recordSize != fieldCount * 4) {
+    recordCount = header.recordCount;
+    fieldCount = header.fieldCount;
+    recordSize = header.recordSize;
+    stringBlockSize = header.stringBlockSize;
+
+    // CharStartOutfit packs four byte-sized fields into one word.
+    const bool packedOutfit = fieldCount == 77 && recordSize == 296;
+    if (recordSize != fieldCount * 4 && !packedOutfit) {
         LOG_WARNING("DBC record size mismatch: recordSize=", recordSize,
                     " but fieldCount*4=", fieldCount * 4);
     }
@@ -119,8 +126,8 @@ bool DBCFile::load(const std::vector<uint8_t>& dbcData) {
         std::memcpy(stringBlock.data(), stringStart, stringBlockSize);
     }
 
-    loaded = true;
     idCache_ = std::make_shared<IdCache>();
+    loaded = true;
 
     return true;
 }
@@ -130,7 +137,7 @@ const uint8_t* DBCFile::getRecord(uint32_t index) const {
         return nullptr;
     }
 
-    return recordData.data() + (index * recordSize);
+    return recordData.data() + static_cast<size_t>(index) * recordSize;
 }
 
 uint32_t DBCFile::getUInt32(uint32_t recordIndex, uint32_t fieldIndex) const {
@@ -251,7 +258,7 @@ bool DBCFile::loadCSV(const std::vector<uint8_t>& csvData) {
             fieldCount = 0;
         }
     }
-    if (fieldCount == 0) {
+    if (fieldCount == 0 || fieldCount > 1024) {
         LOG_ERROR("CSV DBC: invalid field count");
         return false;
     }
@@ -388,8 +395,8 @@ bool DBCFile::loadCSV(const std::vector<uint8_t>& csvData) {
         }
     }
 
-    loaded = true;
     idCache_ = std::make_shared<IdCache>();
+    loaded = true;
 
     LOG_DEBUG("Loaded CSV DBC: ", recordCount, " records, ",
               fieldCount, " fields, ", stringCols.size(), " string cols, ",
@@ -483,8 +490,8 @@ bool DBCFile::loadJSON(const std::vector<uint8_t>& jsonData) {
         }
 
         stringBlockSize = static_cast<uint32_t>(stringBlock.size());
-        loaded = true;
         idCache_ = std::make_shared<IdCache>();
+        loaded = true;
 
         LOG_INFO("Loaded JSON DBC: ", recordCount, " records, ",
                  fieldCount, " fields, ", stringBlockSize, " string bytes");

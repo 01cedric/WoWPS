@@ -1,4 +1,4 @@
-// Generated source metadata; see docs/implementation_inventory/regeneration_source.json and assets/local_realm/NOTICE.txt.
+// Generated source metadata; see tools/local_realm/provenance/regeneration_source.json and assets/local_realm/NOTICE.txt.
 {1,1,3.947370052338e-01f,1.500000000000e+00f,0.000000000000e+00f},
 {1,2,4.622640013695e-01f,1.386790990829e+00f,0.000000000000e+00f},
 {1,3,4.748620092869e-01f,1.282127022743e+00f,0.000000000000e+00f},

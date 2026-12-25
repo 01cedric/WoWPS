@@ -22,6 +22,9 @@ int main(int argc,char** argv) {
     detail::importClientTalents(imported,get("Talent"),get("TalentTab"),get("Spell"),get("SpellRange"),
         get("SpellCastTimes"),get("SpellDuration"),get("SpellIcon"),get("SpellRuneCost"),get("SpellRadius"));
     LocalWorldContent c;c.spells=std::move(imported.spells);
+    // 4.38 the trainer's Dual Wield (SPELL_EFFECT_DUAL_WIELD): Player::CanDualWield.
+    LocalSpellDefinition dualWield;dualWield.id=674;dualWield.clientSpell=true;dualWield.passive=true;
+    dualWield.passiveCanDualWield=true;dualWield.allowableClasses=1;dualWield.name="Dual Wield";c.spells.push_back(dualWield);
     std::sort(c.spells.begin(),c.spells.end(),[](const auto& a,const auto& b){return a.id<b.id;});
     for(uint32_t id:{25u,35u,2092u,2210u,2504u}) {
         const auto* source=localMeleeItem(id);assert(source);
@@ -48,7 +51,8 @@ int main(int argc,char** argv) {
     assert(std::abs(localMeleeStats(p,c).crit-baseline.crit-5)<.0001f);
     assert(p.knownSpells.empty()); // Passive ranks never enter the active spellbook.
     // Hand ownership and inventory compatibility are checked by production stats.
-    p.equipment[16]=2092;auto dual=localMeleeStats(p,c);assert(dual.offHand);
+    p.equipment[16]=2092;assert(!localMeleeStats(p,c).offHand); // 4.38 not before Dual Wield is learned
+    p.knownSpells={674};auto dual=localMeleeStats(p,c);assert(dual.offHand);
     assert(std::abs(dual.crit-baseline.crit-5)<.0001f&&std::abs(dual.offHandCrit-baseline.offHandCrit-5)<.0001f);
     p.equipment[15]=0;auto offOnly=localMeleeStats(p,c);
     assert(std::abs(offOnly.crit-baseline.crit)<.0001f&&std::abs(offOnly.offHandCrit-baseline.offHandCrit-5)<.0001f);

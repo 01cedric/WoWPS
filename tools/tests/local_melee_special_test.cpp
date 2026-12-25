@@ -121,5 +121,30 @@ int main(int argc,char** argv) {
     uint32_t noBlock=0;
     for(uint32_t entry=1;entry<=40000&&!noBlock;++entry)if(localNpcMeleeFlags(entry)&16)noBlock=entry;
     assert(noBlock);n.entry=noBlock;assert(!localRollMeleeSpecialBlock(p,n,0));
+    // 3.13 Creature::getLevelForTarget: a world boss (CREATURE_TYPE_FLAG_BOSS_MOB,
+    // Magmadar 11982 at level 63) rolls against a level-80 character as level 83
+    // - exactly as a plain level-83 creature does - while a plain level-63
+    // creature keeps its own level: no glancing blows against it, a wider miss.
+    {
+        assert(localNpcWorldBoss(11982)&&localNpcWorldBoss(11983)&&!localNpcWorldBoss(1)&&!localNpcWorldBoss(0));
+        LocalRealmNpc boss;boss.entry=11982;boss.level=63;boss.x=0;boss.y=0;boss.orientation=0;
+        LocalRealmNpc mob83=boss;mob83.entry=1;mob83.level=83;
+        LocalRealmNpc mob63=boss;mob63.entry=1;mob63.level=63;
+        LocalRealmPlayer c;c.level=80;c.x=3;c.y=0;c.orientation=3.14159265358979323846f;
+        assert(localNpcLevelForTarget(boss,80)==83&&localNpcLevelForTarget(boss,1)==4&&localNpcLevelForTarget(mob83,80)==83&&localNpcLevelForTarget(mob63,80)==63);
+        LocalMeleeStats zero{};
+        const auto count=[&](const LocalRealmNpc& n,LocalMeleeOutcome wanted,bool npcSwing){unsigned k=0;for(uint32_t roll=0;roll<10000;++roll){const auto o=npcSwing?localRollNpcMelee(n,c,zero,roll):localRollPlayerMelee(c,n,zero,false,roll,9999);if(o==wanted)++k;}return k;};
+        // The character's swings: the boss and the level-83 creature glance alike (a skill lead of 15), the level-63 one never.
+        const unsigned glanceBoss=count(boss,LocalMeleeOutcome::Glancing,false);
+        assert(glanceBoss>0&&glanceBoss==count(mob83,LocalMeleeOutcome::Glancing,false)&&count(mob63,LocalMeleeOutcome::Glancing,false)==0);
+        assert(count(boss,LocalMeleeOutcome::Miss,false)==count(mob83,LocalMeleeOutcome::Miss,false)&&count(boss,LocalMeleeOutcome::Miss,false)>count(mob63,LocalMeleeOutcome::Miss,false));
+        // The creature's swings: the boss misses the character as a level-83 creature does (5 % - 0.3), the level-63 one more often (5 % + 3.4).
+        const unsigned missBoss=count(boss,LocalMeleeOutcome::Miss,true);
+        assert(missBoss==count(mob83,LocalMeleeOutcome::Miss,true)&&missBoss<count(mob63,LocalMeleeOutcome::Miss,true));
+        // Three levels above never crush (Unit.cpp:3109 asks for four): no crushing blow from any of them.
+        assert(count(boss,LocalMeleeOutcome::Crushing,true)==0&&count(mob83,LocalMeleeOutcome::Crushing,true)==0);
+        LocalRealmNpc mob84=mob83;mob84.level=84;assert(count(mob84,LocalMeleeOutcome::Crushing,true)>0);
+        std::cout<<"PASS: 3.13 world-boss level rule - Magmadar (63) rolls as 83 against a level-80 character: glancing blows on him, a level-83 creature's miss, no crushing blow\n";
+    }
     std::cout<<"PASS: Bloodthirst real DBC 50% AP and physical melee metadata; percentage/truncation/finite bounds; special miss/dodge/parry, rear-facing, independent crit and block, source block level difference, no-block NPC flag, dual-wield exclusion and no glancing/crushing\n";
 }

@@ -42,7 +42,7 @@ struct Logger {
 }
 struct VkTexture { unsigned id; };
 static VkTexture textures[4]{{0},{1},{2},{3}};
-struct Material { uint32_t texture1,texture2,texture3,blendMode,flags,shader=0; };
+struct Material { uint32_t texture1,texture2,texture3,blendMode,flags,shader; };
 struct Model {
     std::vector<std::string> textures;
     std::vector<Material> materials;
@@ -72,6 +72,8 @@ struct Renderer {
     }
     ModelLoadResult run(const Model& model, float budgetMs) {
         const auto loadStepStart=std::chrono::steady_clock::now();
+        // 4.1504 the production setup ends a budget yield through finishUploads()
+        // (loadModelIncremental's lambda around endUploadBatch, with stage timing).
         const auto finishUploads=[&]{vkCtx_->endUploadBatch();};
 '''
 suffix = r'''
@@ -90,8 +92,9 @@ static void verify(Renderer& renderer,const Model& model) {
     assert(data.materialTextureIndices.size()==model.materials.size());
     assert(data.materialBlendModes.size()==model.materials.size());
     assert(data.materialFlags.size()==model.materials.size());
+    assert(data.materialShaders.size()==model.materials.size());
     assert((data.materialTextureIndices==std::vector<uint32_t>{3,2,1,0}));
-    for(size_t i=0;i<4;++i){assert(data.materialBlendModes[i]==model.materials[i].blendMode);assert(data.materialFlags[i]==model.materials[i].flags);}
+    for(size_t i=0;i<4;++i){assert(data.materialBlendModes[i]==model.materials[i].blendMode);assert(data.materialFlags[i]==model.materials[i].flags);assert(data.materialShaders[i]==model.materials[i].shader);}
 }
 int main(){
     Model model;
@@ -99,7 +102,7 @@ int main(){
         model.textures.push_back("WORLD\\WMO\\TEST_TEXTURES\\VERY_LONG_TEXTURE_"+std::to_string(i)+".BLP");
         model.textureOffsetToIndex.emplace(100+i*100,i);
     }
-    model.materials={{400,0,0,1,11},{900,300,0,2,12},{900,800,200,3,13},{0,0,0,4,14}};
+    model.materials={{400,0,0,1,11,5},{900,300,0,2,12,6},{900,800,200,3,13,7},{0,0,0,4,14,8}};
     unsigned failures=0,partialTextureFailures=0,postTextureFailures=0;
     for(long fail=0;fail<40;++fail){
         Renderer renderer;
@@ -116,6 +119,8 @@ int main(){
         // Already-complete setup never loads or appends again.
         assert(renderer.run(model,0)==ModelLoadResult::Complete);verify(renderer,model);
     }
+    // 4.1504 four material arrays now (texture indices, blend modes, flags, shaders): four
+    // allocation points after the textures.
     assert(failures>=10&&partialTextureFailures>0&&postTextureFailures==4);
     Renderer budgeted;
     for(unsigned completed=1;completed<4;++completed){

@@ -1,3 +1,4 @@
+#include "rendering/sun_visibility.hpp"
 #include "rendering/lens_flare.hpp"
 #include "rendering/camera.hpp"
 #include "rendering/vk_context.hpp"
@@ -217,10 +218,10 @@ float LensFlare::calculateSunVisibility(const Camera& camera, const glm::vec3& s
     // Fade at screen edges
     float edgeFade = 1.0f;
     if (std::abs(sunScreen.x) > 0.8f) {
-        edgeFade *= glm::smoothstep(1.2f, 0.8f, std::abs(sunScreen.x));
+        edgeFade *= 1.f-glm::smoothstep(0.8f, 1.2f, std::abs(sunScreen.x));
     }
     if (std::abs(sunScreen.y) > 0.8f) {
-        edgeFade *= glm::smoothstep(1.2f, 0.8f, std::abs(sunScreen.y));
+        edgeFade *= 1.f-glm::smoothstep(0.8f, 1.2f, std::abs(sunScreen.y));
     }
 
     return angleFactor * edgeFade;
@@ -250,6 +251,9 @@ void LensFlare::render(VkCommandBuffer cmd, const Camera& camera, const glm::vec
 
     // Calculate sun visibility
     float visibility = calculateSunVisibility(camera, anchoredSunPos);
+#ifdef WOWEE_PS4
+    if (worldSun.valid) visibility *= worldSun.gain;
+#endif
     if (visibility < 0.01f) {
         return;
     }
@@ -278,7 +282,7 @@ void LensFlare::render(VkCommandBuffer cmd, const Camera& camera, const glm::vec
     float aspectRatio = camera.getAspectRatio();
 
     // Bind pipeline
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    countedCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
 
     // Bind vertex buffer
     VkDeviceSize offset = 0;
@@ -314,7 +318,7 @@ void LensFlare::render(VkCommandBuffer cmd, const Camera& camera, const glm::vec
             0, sizeof(push), &push);
 
         // Draw quad
-        vkCmdDraw(cmd, VERTICES_PER_QUAD, 1, 0, 0);
+        countedCmdDraw(cmd, VERTICES_PER_QUAD, 1, 0, 0);
     }
 }
 

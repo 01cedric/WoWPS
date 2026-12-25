@@ -6,6 +6,7 @@
 #include "ui/window_manager.hpp"
 #include "ui/ui_texture_load.hpp"
 #include "game/item_text.hpp"
+#include "game/local_instance_content.hpp"
 #include "ui/framexml_takeover.hpp"
 #include "ui/ui_upload_budget.hpp"
 #include "game/inventory_slots.hpp"
@@ -399,14 +400,10 @@ void WindowManager::renderInstanceLockouts(game::GameHandler& gameHandler) {
     if (lockouts.empty()) {
         ImGui::TextColored(kColorGray, "No active instance lockouts.");
     } else {
-        auto difficultyLabel = [](uint32_t diff) -> const char* {
-            switch (diff) {
-                case 0: return "Normal";
-                case 1: return "Heroic";
-                case 2: return "25-Man";
-                case 3: return "25-Man Heroic";
-                default: return "Unknown";
-            }
+        // named per map kind: a raid's 1 is 25 normal, not heroic.
+        auto difficultyLabel = [](uint32_t mapId, uint32_t diff) -> const char* {
+            const char* name = game::lockoutDifficultyName(mapId, diff);
+            return name ? name : "Unknown";
         };
 
         // Current UTC time for reset countdown
@@ -435,7 +432,7 @@ void WindowManager::renderInstanceLockouts(game::GameHandler& gameHandler) {
 
                 // Difficulty
                 ImGui::TableSetColumnIndex(1);
-                ImGui::TextUnformatted(difficultyLabel(lo.difficulty));
+                ImGui::TextUnformatted(difficultyLabel(lo.mapId, lo.difficulty));
 
                 // Reset countdown
                 ImGui::TableSetColumnIndex(2);

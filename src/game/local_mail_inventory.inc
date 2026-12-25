@@ -30,7 +30,8 @@ void InventoryHandler::pumpLocalMail() {
     for(const auto& m:realm->inbox()){
         MailMessage row;row.messageId=m.id;row.senderGuid=m.sender;row.senderName=m.senderName;
         row.subject=m.subject;row.body=m.body;row.money=m.money;row.cod=m.cod;row.read=m.read;
-        row.flags=(m.read?1:0)|(m.returned?2:0)|(m.system?4:0);row.stationeryId=41;row.expirationTime=365; // Display grace value; local letters do not auto-expire.
+        row.flags=(m.read?1:0)|(m.returned?2:0)|(m.system?4:0);row.stationeryId=41; // 4.980 the days left until ReturnOrDeleteOldMails
+        row.expirationTime=m.expiresAt?std::max(0.f,float(int64_t(m.expiresAt)-int64_t(std::time(nullptr)))/86400.f):30.f;
         for(size_t i=0;i<m.items.size();++i)if(m.items[i].itemId){
             MailAttachment a;a.slot=uint8_t(i);a.itemGuidLow=uint32_t(i+1);a.itemId=m.items[i].itemId;a.stackCount=m.items[i].count;
             a.enchantId=m.items[i].instance.permanentEnchantId;a.randomPropertyId=uint32_t(m.items[i].instance.randomPropertyId);

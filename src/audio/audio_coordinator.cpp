@@ -1,4 +1,5 @@
 #include "audio/audio_coordinator.hpp"
+#include <random>
 #include "pipeline/client_transport_presentation.hpp"
 #include "audio/audio_engine.hpp"
 #include "audio/music_manager.hpp"
@@ -12,6 +13,7 @@
 #include "audio/combat_sound_manager.hpp"
 #include "audio/spell_sound_manager.hpp"
 #include "audio/movement_sound_manager.hpp"
+#include "audio/sound_processing.hpp"
 #include "pipeline/asset_manager.hpp"
 #include "pipeline/dbc_loader.hpp"
 #include <algorithm>
@@ -94,6 +96,7 @@ void AudioCoordinator::stopWorldAudio() {
     AudioEngine::instance().stopAllSounds();
     currentZoneId_ = 0;
     playingMusicArea_ = 0; playingMusicPeriod_ = -1; musicTimeHours_ = 12;
+    musicSilenceRemaining_ = -1.0f; lastMusicAreaId_ = 0;
     currentZoneName_.clear();
     inTavern_ = inBlacksmith_ = false;
     musicSwitchCooldown_ = 0.0f;
@@ -154,8 +157,38 @@ void AudioCoordinator::playZoneMusic(const std::string& music) {
     }
 }
 
+bool AudioCoordinator::playScriptMusic(const std::string& path) {
+    if (!musicManager_ || path.empty()) return false;
+    // PlayMusic: the file replaces whatever the zone was playing and
+    // loops. Deviation: the playlist's own fade is not used; it starts at once.
+    musicManager_->playMusic(path, /*loop=*/true, 0.0f);
+    scriptMusicActive_ = true;
+    return true;
+}
+
+void AudioCoordinator::stopScriptMusic() {
+    if (!scriptMusicActive_ || !musicManager_) return;
+    scriptMusicActive_ = false;
+    musicManager_->stopMusic(500.0f);
+    // The zone playlist picks a track again once the stop has faded.
+    playingMusicArea_ = 0; playingMusicPeriod_ = -1;
+    musicSwitchCooldown_ = 1.0f; musicSilenceRemaining_ = -1.0f;
+}
+
 void AudioCoordinator::setZoneMusicLooping(bool loop) {
     if (musicManager_) musicManager_->setLooping(loop);
+}
+
+std::string AudioCoordinator::randomZoneMusic(game::ZoneManager* zm, uint32_t areaId, float gameTimeHours) {
+    if (!zm) return "";
+    if (const auto* row = zm->getWorldStateSound(areaId, worldStates_)) {
+        const auto& list = row->music[game::ZoneManager::isMusicNight(gameTimeHours) ? 1 : 0];
+        if (!list.empty()) {
+            static std::mt19937 rng(std::random_device{}());
+            return list[std::uniform_int_distribution<size_t>(0, list.size() - 1)(rng)];
+        }
+    }
+    return zm->getRandomMusic(areaId, gameTimeHours);
 }
 
 void AudioCoordinator::onOriginalSoundtrackDisabled(game::ZoneManager* zm) {
@@ -167,7 +200,7 @@ void AudioCoordinator::onOriginalSoundtrackDisabled(game::ZoneManager* zm) {
     // controls.
     if (currentZoneId_ == 0) return;
 
-    std::string music = zm->getRandomMusic(currentZoneId_, musicTimeHours_);
+    std::string music = randomZoneMusic(zm, currentZoneId_, musicTimeHours_);
     if (!music.empty() && music.rfind("file:", 0) != 0) {
         playZoneMusic(music);
         musicSwitchCooldown_ = 6.0f;
@@ -176,10 +209,53 @@ void AudioCoordinator::onOriginalSoundtrackDisabled(game::ZoneManager* zm) {
     }
 }
 
+void AudioCoordinator::loadSoundProcessing(pipeline::AssetManager* assets) {
+    if (!assets) return;
+    auto tables = std::make_shared<SoundProcessingTables>();
+    {
+        auto soundEntries = assets->loadDBCOptional("SoundEntries.dbc");
+        auto advanced = assets->loadDBCOptional("SoundEntriesAdvanced.dbc");
+        auto filter = assets->loadDBCOptional("SoundFilter.dbc");
+        auto filterElem = assets->loadDBCOptional("SoundFilterElem.dbc");
+        auto provider = assets->loadDBCOptional("SoundProviderPreferences.dbc");
+        auto sample = assets->loadDBCOptional("SoundSamplePreferences.dbc");
+        auto areas = assets->loadDBCOptional("AreaTable.dbc");
+        auto wmoAreas = assets->loadDBCOptional("WMOAreaTable.dbc");
+        auto races = assets->loadDBCOptional("ChrRaces.dbc");
+        tables->loadSoundEntries(soundEntries.get());
+        tables->loadAdvanced(advanced.get());
+        tables->loadFilters(filter.get(), filterElem.get());
+        tables->loadProviderPreferences(provider.get());
+        tables->loadSamplePreferences(sample.get());
+        tables->loadAreas(areas.get(), wmoAreas.get());
+        tables->loadRaces(races.get());
+    }
+    LOG_INFO("Sound processing: ", tables->advancedCount(), " advanced rows, ", tables->filterCount(),
+             " voice filters, ", tables->providerCount(), " environments, ", tables->samplePrefCount(), " sample rows");
+    soundProcessing_ = tables;
+    AudioEngine::instance().setSoundProcessing(std::move(tables));
+}
+
+uint32_t AudioCoordinator::environmentFor(const ZoneAudioContext& ctx, uint32_t areaId) const {
+    if (!soundProcessing_) return 0;
+    // inside a WMO group its WMOAreaTable environment, else the area's (AreaTable fields 5/6,
+    // walking up to the zone); under water the underwater column of the same rows.
+    if (ctx.insideWmo) {
+        if (const uint32_t id = soundProcessing_->providerForWmo(ctx.wmoAreaWmoId, ctx.wmoAreaGroupId, ctx.isSwimming))
+            return id;
+    }
+    return soundProcessing_->providerForArea(areaId, ctx.isSwimming);
+}
+
+uint32_t AudioCoordinator::deathKnightVoiceFilter(uint8_t race, bool female) const {
+    return soundProcessing_ ? soundProcessing_->deathKnightVoiceFilter(race, female) : 0;
+}
+
 void AudioCoordinator::updateZoneAudio(const ZoneAudioContext& ctx) {
     if (!worldAudioActive_) return;
     float deltaTime = ctx.deltaTime;
     musicTimeHours_ = ctx.gameTimeHours;
+    if (ctx.worldStates) worldStates_ = *ctx.worldStates; else worldStates_.clear();
     if (musicSwitchCooldown_ > 0.0f) {
         musicSwitchCooldown_ = std::max(0.0f, musicSwitchCooldown_ - deltaTime);
     }
@@ -194,6 +270,7 @@ void AudioCoordinator::updateZoneAudio(const ZoneAudioContext& ctx) {
         ? zm->resolveAreaZoneId(ctx.serverZoneId)
         : ctx.serverZoneId;
     uint32_t zoneId = serverZoneId != 0 ? serverZoneId : tileZoneId;
+    AudioEngine::instance().setEnvironment(environmentFor(ctx, ctx.serverZoneId ? ctx.serverZoneId : zoneId));
 
     // ── Ambient weather audio sync ──
     if (ambientSoundManager_) {
@@ -203,6 +280,27 @@ void AudioCoordinator::updateZoneAudio(const ZoneAudioContext& ctx) {
             ambientSoundManager_->setZoneId(zoneId);
         }
         ambientSoundManager_->setGameTime(ctx.gameTimeHours);
+        ambientSoundManager_->setMap(ctx.mapId);   // 4.1868 the map's SoundEmitters.dbc emitters
+        // the area's original ambience bed (AreaTable.AmbienceID, the subarea before its zone).
+        if (zm) {
+            // inside a WMO group that WMOAreaTable gives an AmbienceID, that group's bed plays indoors
+            // (the Stormwind cathedral, the Ironforge halls); otherwise the area's outdoor bed as before.
+            const auto* wmoDay = ctx.insideWmo ? zm->getWmoAmbiencePaths(ctx.wmoAreaWmoId, ctx.wmoAreaGroupId, false) : nullptr;
+            if (wmoDay) {
+                ambientSoundManager_->setAreaAmbience(wmoDay,
+                    zm->getWmoAmbiencePaths(ctx.wmoAreaWmoId, ctx.wmoAreaGroupId, true), /*indoor=*/true);
+            } else {
+                const uint32_t ambienceArea = ctx.serverZoneId ? ctx.serverZoneId : zoneId;
+                // a WorldStateZoneSounds row's bed while its world state holds.
+                const auto* wsRow = zm->getWorldStateSound(ambienceArea, worldStates_);
+                if (wsRow && !(wsRow->ambience[0].empty() && wsRow->ambience[1].empty())) {
+                    ambientSoundManager_->setAreaAmbience(&wsRow->ambience[0], &wsRow->ambience[1]);
+                } else {
+                    ambientSoundManager_->setAreaAmbience(zm->getAmbiencePaths(ambienceArea, false),
+                                                          zm->getAmbiencePaths(ambienceArea, true));
+                }
+            }
+        }
 
         // Map visual weather type to ambient sound weather type
         AmbientSoundManager::WeatherType audioWeatherType = AmbientSoundManager::WeatherType::NONE;
@@ -216,10 +314,16 @@ void AudioCoordinator::updateZoneAudio(const ZoneAudioContext& ctx) {
             else                                     audioWeatherType = AmbientSoundManager::WeatherType::SNOW_HEAVY;
         }
         ambientSoundManager_->setWeather(audioWeatherType);
+        ambientSoundManager_->setWeatherState(ctx.weatherState);
         ambientSoundManager_->update(deltaTime, ctx.cameraPosition, ctx.insideWmo, ctx.isSwimming, isBlacksmith);
     }
 
     if(musicTransport_ && !transportMusicPath_.empty() && musicManager_) {
+        musicManager_->update(deltaTime);
+        return;
+    }
+    // a PlayMusic track holds the voice; zone, intro and tavern music wait for StopMusic.
+    if (scriptMusicActive_ && musicManager_) {
         musicManager_->update(deltaTime);
         return;
     }
@@ -269,7 +373,7 @@ void AudioCoordinator::updateZoneAudio(const ZoneAudioContext& ctx) {
                 // known human-inn model uses its original Alliance tavern tracks.
                 const auto* area=zm->getZoneInfo(musicAreaId);
                 tavernMusic = area && area->hasDbcMusic && musicAreaId != zoneId
-                    ? zm->getRandomMusic(musicAreaId,ctx.gameTimeHours)
+                    ? randomZoneMusic(zm, musicAreaId,ctx.gameTimeHours)
                     : tavernTracks[tavernTrackIndex++ % tavernTracks.size()];
                 LOG_INFO("Entered tavern WMO ",wmoModelId,", track=",tavernMusic);
             }
@@ -290,7 +394,7 @@ void AudioCoordinator::updateZoneAudio(const ZoneAudioContext& ctx) {
         playingMusicArea_=0; playingMusicPeriod_=-1;
         auto* info = zm->getZoneInfo(currentZoneId_);
         if (info) {
-            std::string music = zm->getRandomMusic(currentZoneId_, musicTimeHours_);
+            std::string music = randomZoneMusic(zm, currentZoneId_, musicTimeHours_);
             if (!music.empty()) {
                 playZoneMusic(music);
                 musicSwitchCooldown_ = 6.0f;
@@ -310,7 +414,7 @@ void AudioCoordinator::updateZoneAudio(const ZoneAudioContext& ctx) {
         LOG_INFO("Exited blacksmith - restoring music");
         auto* info = zm->getZoneInfo(currentZoneId_);
         if (info) {
-            std::string music = zm->getRandomMusic(currentZoneId_, musicTimeHours_);
+            std::string music = randomZoneMusic(zm, currentZoneId_, musicTimeHours_);
             if (!music.empty()) {
                 playZoneMusic(music);
                 musicSwitchCooldown_ = 6.0f;
@@ -328,25 +432,56 @@ void AudioCoordinator::updateZoneAudio(const ZoneAudioContext& ctx) {
     }
     const auto musicZone=zm->resolveMusicZoneId(musicAreaId,ctx.gameTimeHours);
     const int period=game::ZoneManager::isMusicNight(ctx.gameTimeHours)?1:0;
+    // the area's intro sting (AreaTable.IntroSound -> ZoneIntroMusicTable) on entering it, at most once
+    // per MinDelayMinutes for the same intro; the zone playlist follows when it ends. Deviation: the client's
+    // intro priority against a running intro is not kept - a later area's intro waits for the next entry.
+    if(musicAreaId && musicAreaId!=lastMusicAreaId_) {
+        lastMusicAreaId_=musicAreaId;
+        if(!insideTavern && !insideBlacksmith) if(const auto* intro=zm->getZoneIntro(musicAreaId)) {
+            const auto now=std::chrono::steady_clock::now();
+            const auto last=introPlayedAt_.find(intro->id);
+            const bool ready=last==introPlayedAt_.end() ||
+                now-last->second>=std::chrono::minutes(std::max<uint32_t>(intro->minDelayMinutes,1));
+            if(ready && !intro->paths.empty()) {
+                introPlayedAt_[intro->id]=now;
+                const auto& path=intro->paths[size_t(std::rand())%intro->paths.size()];
+                musicManager_->playMusic(path,false);
+                playingMusicArea_=musicZone; playingMusicPeriod_=period;
+                musicSwitchCooldown_=6.f; musicSilenceRemaining_=-1.f;
+                LOG_INFO("[ZONE_MUSIC] intro area=",musicAreaId," intro=",intro->id," track=",path);
+            }
+        }
+    }
     if(!insideTavern && !insideBlacksmith && musicSwitchCooldown_<=0 &&
        (musicZone!=playingMusicArea_ || period!=playingMusicPeriod_)) {
-        const auto music=zm->getRandomMusic(musicAreaId,ctx.gameTimeHours);
+        const auto music=randomZoneMusic(zm, musicAreaId,ctx.gameTimeHours);
         if(!music.empty()) playZoneMusic(music); else musicManager_->stopMusic();
         playingMusicArea_=musicZone; playingMusicPeriod_=period;
-        musicSwitchCooldown_=6.f;
+        musicSwitchCooldown_=6.f; musicSilenceRemaining_=-1.f;
         LOG_INFO("[ZONE_MUSIC] area=",musicAreaId," playlist=",musicZone,
                  " period=",period?"night":"day"," track=",music.empty()?"<silence>":music);
     }
 
     musicManager_->update(deltaTime);
 
-    // When a track finishes, pick a new random track from the current zone
-    if (!musicManager_->isPlaying() && !inTavern_ && !inBlacksmith_ &&
+    // When a track finishes, pick a new random track from the current zone - 4.1503 after the playlist's silence
+    // (ZoneMusic SilenceIntervalMin..Max for the period, 3 to 5 minutes for most zones), as the client does; a
+    // playlist without DBC music (the fallback tracks) keeps the short gap.
+    if (!musicManager_->isPlaying() && !musicManager_->isLoading() && !inTavern_ && !inBlacksmith_ &&
         currentZoneId_ != 0 && musicSwitchCooldown_ <= 0.0f) {
-        std::string music = zm->getRandomMusic(musicAreaId, musicTimeHours_);
-        if (!music.empty()) {
-            playZoneMusic(music);
-            musicSwitchCooldown_ = 2.0f;
+        if (musicSilenceRemaining_ < 0.0f) {
+            const auto [lo, hi] = zm->getMusicSilenceMs(musicAreaId, musicTimeHours_);
+            const float span = float(hi - lo) / 1000.0f;
+            musicSilenceRemaining_ = float(lo) / 1000.0f + (span > 0.0f ? span * float(std::rand() % 1000) / 1000.0f : 0.0f);
+        }
+        musicSilenceRemaining_ -= deltaTime;
+        if (musicSilenceRemaining_ <= 0.0f) {
+            std::string music = randomZoneMusic(zm, musicAreaId, musicTimeHours_);
+            if (!music.empty()) {
+                playZoneMusic(music);
+                musicSwitchCooldown_ = 2.0f;
+            }
+            musicSilenceRemaining_ = -1.0f;
         }
     }
 }

@@ -127,10 +127,14 @@ bool parseCalendarSendCalendar(network::Packet& packet, CalendarData& out) {
 
     if (!packet.hasRemaining(4)) return false;
     const uint32_t numHolidays = packet.readUInt32();
-    if (!countFits(packet, numHolidays, kMinHolidayBytes)) return false;
-    out.holidays.reserve(numHolidays);
+    // AzerothCore 4e80596 HandleCalendarGetCalendar writes ModifiedHolidays.size() as the count and then
+    // `continue`s past a holiday whose game event is disabled, so the count can promise more rows than follow.
+    // The holidays are the packet's last list: read the rows that are there and keep the calendar, instead of
+    // discarding the whole packet as unreadable.
+    const uint32_t holidayCap = static_cast<uint32_t>(packet.getRemainingSize() / kMinHolidayBytes);
+    out.holidays.reserve(std::min(numHolidays, holidayCap));
     for (uint32_t i = 0; i < numHolidays; ++i) {
-        if (!packet.hasRemaining(kMinHolidayBytes - 1)) return false;
+        if (!packet.hasRemaining(kMinHolidayBytes - 1)) break;
         CalendarHoliday holiday;
         holiday.id = packet.readUInt32();
         holiday.region = packet.readUInt32();
@@ -291,6 +295,171 @@ bool parseCalendarSendEvent(network::Packet& packet, CalendarEventDetail& out) {
         inv.statusTime = unpackWowPackedTime(packet.readUInt32());
         if (!readTerminatedString(packet, inv.note)) return false;
         out.invitees.push_back(std::move(inv));
+    }
+    return true;
+}
+
+// the smaller calendar packets, in AzerothCore 4e80596 CalendarMgr's write order (see the header).
+
+bool parseCalendarEventInviteAlert(network::Packet& packet, CalendarInviteAlert& out) {
+    out = CalendarInviteAlert{};
+    if (!packet.hasRemaining(8)) return false;
+    out.event.eventId = packet.readUInt64();
+    if (!readTerminatedString(packet, out.event.title)) return false;
+    if (!packet.hasRemaining(4 + 4 + 4 + 4 + 8 + 1 + 1)) return false;
+    out.event.eventTimePacked = packet.readUInt32();
+    out.event.eventTime = unpackWowPackedTime(out.event.eventTimePacked);
+    out.event.flags = packet.readUInt32();
+    out.event.type = packet.readUInt32();
+    out.event.dungeonId = static_cast<int32_t>(packet.readUInt32());
+    out.invite.inviteId = packet.readUInt64();
+    out.invite.status = packet.readUInt8();
+    out.invite.rank = packet.readUInt8();
+    if (!packet.hasFullPackedGuid()) return false;
+    out.event.creatorGuid = packet.readPackedGuid();
+    if (!packet.hasFullPackedGuid()) return false;
+    out.senderGuid = packet.readPackedGuid();
+    out.invite.eventId = out.event.eventId;
+    out.invite.isGuildEvent = (out.event.flags & 0x400) != 0;   // CALENDAR_FLAG_GUILD_EVENT
+    out.invite.creatorGuid = out.event.creatorGuid;
+    return true;
+}
+
+bool parseCalendarEventStatus(network::Packet& packet, CalendarStatusUpdate& out) {
+    out = CalendarStatusUpdate{};
+    if (!packet.hasFullPackedGuid()) return false;
+    out.invitee = packet.readPackedGuid();
+    if (!packet.hasRemaining(8 + 4 + 4 + 1 + 1 + 4)) return false;
+    out.eventId = packet.readUInt64();
+    out.eventTimePacked = packet.readUInt32();
+    out.flags = packet.readUInt32();
+    out.status = packet.readUInt8();
+    out.rank = packet.readUInt8();
+    out.statusTime = unpackWowPackedTime(packet.readUInt32());
+    return true;
+}
+
+bool parseCalendarEventInvite(network::Packet& packet, CalendarInviteUpdate& out) {
+    out = CalendarInviteUpdate{};
+    if (!packet.hasFullPackedGuid()) return false;
+    out.row.guid = packet.readPackedGuid();
+    if (!packet.hasRemaining(8 + 8 + 1 + 1 + 1)) return false;
+    out.eventId = packet.readUInt64();
+    out.row.inviteId = packet.readUInt64();
+    out.row.level = packet.readUInt8();
+    out.row.status = packet.readUInt8();
+    if (packet.readUInt8()) {
+        if (!packet.hasRemaining(4)) return false;
+        out.row.statusTime = unpackWowPackedTime(packet.readUInt32());
+    }
+    if (!packet.hasRemaining(1)) return false;
+    out.isSignUp = packet.readUInt8() == 0;   // "false only if the invite is sign-up"
+    return true;
+}
+
+bool parseCalendarEventInviteRemoved(network::Packet& packet, CalendarInviteRemoved& out) {
+    out = CalendarInviteRemoved{};
+    if (!packet.hasFullPackedGuid()) return false;
+    out.invitee = packet.readPackedGuid();
+    if (!packet.hasRemaining(8 + 4 + 1)) return false;
+    out.eventId = packet.readUInt64();
+    out.flags = packet.readUInt32();
+    packet.readUInt8();
+    return true;
+}
+
+bool parseCalendarEventInviteRemovedAlert(network::Packet& packet, CalendarInviteRemovedAlert& out) {
+    out = CalendarInviteRemovedAlert{};
+    if (!packet.hasRemaining(8 + 4 + 4 + 1)) return false;
+    out.eventId = packet.readUInt64();
+    out.eventTimePacked = packet.readUInt32();
+    out.flags = packet.readUInt32();
+    out.status = packet.readUInt8();
+    return true;
+}
+
+bool parseCalendarEventUpdatedAlert(network::Packet& packet, CalendarEventUpdate& out) {
+    out = CalendarEventUpdate{};
+    if (!packet.hasRemaining(1 + 8 + 4 + 4 + 4 + 1 + 4)) return false;
+    packet.readUInt8();
+    out.eventId = packet.readUInt64();
+    out.oldTimePacked = packet.readUInt32();
+    out.flags = packet.readUInt32();
+    out.eventTimePacked = packet.readUInt32();
+    out.type = packet.readUInt8();
+    out.dungeonId = static_cast<int32_t>(packet.readUInt32());
+    if (!readTerminatedString(packet, out.title)) return false;
+    if (!readTerminatedString(packet, out.description)) return false;
+    if (!packet.hasRemaining(1 + 4 + 4)) return false;
+    out.repeatOption = packet.readUInt8();
+    out.maxInvites = packet.readUInt32();
+    packet.readUInt32();
+    return true;
+}
+
+bool parseCalendarEventRemovedAlert(network::Packet& packet, CalendarEventRemoved& out) {
+    out = CalendarEventRemoved{};
+    if (!packet.hasRemaining(1 + 8 + 4)) return false;
+    packet.readUInt8();
+    out.eventId = packet.readUInt64();
+    out.eventTimePacked = packet.readUInt32();
+    return true;
+}
+
+bool parseCalendarEventModeratorStatus(network::Packet& packet, CalendarModeratorStatus& out) {
+    out = CalendarModeratorStatus{};
+    if (!packet.hasFullPackedGuid()) return false;
+    out.invitee = packet.readPackedGuid();
+    if (!packet.hasRemaining(8 + 1 + 1)) return false;
+    out.eventId = packet.readUInt64();
+    out.rank = packet.readUInt8();
+    packet.readUInt8();
+    return true;
+}
+
+bool parseCalendarCommandResult(network::Packet& packet, CalendarCommandResult& out) {
+    out = CalendarCommandResult{};
+    if (!packet.hasRemaining(4 + 1)) return false;
+    packet.readUInt32();
+    packet.readUInt8();
+    if (!readTerminatedString(packet, out.param)) return false;
+    if (!packet.hasRemaining(4)) return false;
+    out.error = packet.readUInt32();
+    return true;
+}
+
+bool parseCalendarRaidLockout(network::Packet& packet, bool added, CalendarLockoutChange& out) {
+    out = CalendarLockoutChange{};
+    if (!packet.hasRemaining((added ? 4u : 0u) + kLockoutBytes)) return false;
+    if (added) out.nowPacked = packet.readUInt32();
+    out.lockout.mapId = packet.readUInt32();
+    out.lockout.difficulty = packet.readUInt32();
+    out.lockout.secondsRemaining = packet.readUInt32();
+    out.lockout.instanceGuid = packet.readUInt64();
+    return true;
+}
+
+bool parseCalendarRaidLockoutUpdated(network::Packet& packet, CalendarLockoutUpdate& out) {
+    out = CalendarLockoutUpdate{};
+    if (!packet.hasRemaining(4 * 5)) return false;
+    out.nowPacked = packet.readUInt32();
+    out.mapId = packet.readUInt32();
+    out.difficulty = packet.readUInt32();
+    out.oldSeconds = packet.readUInt32();
+    out.newSeconds = packet.readUInt32();
+    return true;
+}
+
+bool parseCalendarMassInvite(network::Packet& packet, std::vector<uint64_t>& out, size_t limit) {
+    out.clear();
+    if (!packet.hasRemaining(4)) return false;
+    const uint32_t count = packet.readUInt32();
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!packet.hasFullPackedGuid()) return false;
+        const uint64_t guid = packet.readPackedGuid();
+        if (!packet.hasRemaining(1)) return false;
+        packet.readUInt8();
+        if (out.size() < limit) out.push_back(guid);
     }
     return true;
 }

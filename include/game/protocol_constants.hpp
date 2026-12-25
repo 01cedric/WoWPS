@@ -142,6 +142,8 @@ constexpr uint32_t SPELL_SHADOWFORM      = 15473;
 // 16 and SpellShapeshiftForm.dbc's flags1 for that record is 0xd8, which has no
 // SHAPESHIFT_FLAG_STANCE bit (UnitDefines.h:107).
 constexpr uint32_t SPELL_GHOST_WOLF      = 2645;
+// Warlock Metamorphosis (FORM_METAMORPHOSIS 22): local_forms.hpp has modelled it since 4.335.
+constexpr uint32_t SPELL_METAMORPHOSIS   = 47241;
 
 // ---------------------------------------------------------------------------
 // Session / network timing

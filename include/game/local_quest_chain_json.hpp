@@ -134,6 +134,51 @@ inline std::map<uint32_t,LocalQuestChainGate> parseLocalQuestChainCatalog(const 
                     condition.id=integer(predicate.at("spellId"),UINT32_MAX);
                     condition.negated=predicate.at("negated").get<bool>();
                     if(!condition.id)throw std::runtime_error("Invalid spell quest condition");
+                } else if(predicate.contains("timedQuestDone")) { // P15
+                    if(predicate.size()!=3 || !predicate.contains("resetKind") || !predicate.contains("negated") ||
+                        !predicate.at("negated").is_boolean())throw std::runtime_error("Invalid timed quest condition");
+                    condition.kind=LocalQuestChainPlayerConditionKind::TimedQuestDone;
+                    condition.id=integer(predicate.at("timedQuestDone"),UINT32_MAX);
+                    condition.value=integer(predicate.at("resetKind"),3);
+                    condition.negated=predicate.at("negated").get<bool>();
+                    if(!condition.id || !condition.value)throw std::runtime_error("Invalid timed quest condition");
+                } else if(predicate.contains("auraSpell")) { // P15 CONDITION_AURA
+                    if(predicate.size()!=3 || !predicate.contains("effectIndex") || !predicate.contains("negated") ||
+                        !predicate.at("negated").is_boolean())throw std::runtime_error("Invalid aura quest condition");
+                    condition.kind=LocalQuestChainPlayerConditionKind::AuraEffect;
+                    condition.id=integer(predicate.at("auraSpell"),UINT32_MAX);
+                    condition.value=integer(predicate.at("effectIndex"),2);
+                    condition.negated=predicate.at("negated").get<bool>();
+                    if(!condition.id)throw std::runtime_error("Invalid aura quest condition");
+                } else if(predicate.contains("worldState")) { // P15 CONDITION_WORLD_STATE
+                    if(predicate.size()!=3 || !predicate.contains("value") || !predicate.contains("negated") ||
+                        !predicate.at("negated").is_boolean())throw std::runtime_error("Invalid world state quest condition");
+                    condition.kind=LocalQuestChainPlayerConditionKind::WorldState;
+                    condition.id=integer(predicate.at("worldState"),UINT32_MAX);
+                    condition.value=integer(predicate.at("value"),UINT32_MAX);
+                    condition.negated=predicate.at("negated").get<bool>();
+                    if(!condition.id)throw std::runtime_error("Invalid world state quest condition");
+                } else if(predicate.contains("zoneId")||predicate.contains("classMask")||predicate.contains("achievementId")||
+                          predicate.contains("spawnMask")||predicate.contains("areaId")||predicate.contains("dailyQuestDone")||
+                          predicate.contains("rewardedRepeatable")) { // 4.1337; P15
+                    const char* key=predicate.contains("zoneId")?"zoneId":predicate.contains("classMask")?"classMask":
+                                    predicate.contains("spawnMask")?"spawnMask":predicate.contains("areaId")?"areaId":
+                                    predicate.contains("dailyQuestDone")?"dailyQuestDone":
+                                    predicate.contains("rewardedRepeatable")?"rewardedRepeatable":"achievementId";
+                    if(predicate.size()!=2 || !predicate.contains("negated") || !predicate.at("negated").is_boolean())
+                        throw std::runtime_error("Invalid player quest condition");
+                    condition.kind=predicate.contains("zoneId")?LocalQuestChainPlayerConditionKind::ZoneId:
+                        predicate.contains("classMask")?LocalQuestChainPlayerConditionKind::ClassMask:
+                        predicate.contains("spawnMask")?LocalQuestChainPlayerConditionKind::SpawnMask:
+                        predicate.contains("areaId")?LocalQuestChainPlayerConditionKind::AreaId:
+                        predicate.contains("dailyQuestDone")?LocalQuestChainPlayerConditionKind::DailyQuestDone:
+                        predicate.contains("rewardedRepeatable")?LocalQuestChainPlayerConditionKind::RewardedRepeatable:
+                        LocalQuestChainPlayerConditionKind::Achievement;
+                    condition.id=integer(predicate.at(key),UINT32_MAX);
+                    if(condition.kind==LocalQuestChainPlayerConditionKind::SpawnMask&&condition.id>15) // SPAWNMASK_RAID_ALL
+                        throw std::runtime_error("Invalid spawn mask quest condition");
+                    condition.negated=predicate.at("negated").get<bool>();
+                    if(!condition.id)throw std::runtime_error("Invalid player quest condition");
                 } else throw std::runtime_error("Unknown quest chain predicate");
                 const auto key=std::make_tuple(unsigned(condition.kind),condition.id,condition.value,
                                                condition.includeBank,condition.negated);

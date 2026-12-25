@@ -1,5 +1,6 @@
 #include "game/zone_manager.hpp"
 #include <cmath>
+#include <algorithm>
 #include "pipeline/asset_manager.hpp"
 #include "core/logger.hpp"
 #include "core/config_paths.hpp"
@@ -568,6 +569,177 @@ void ZoneManager::enrichFromDBC(pipeline::AssetManager* assets) {
     auto zoneMusicDbc = assets->loadDBC("ZoneMusic.dbc");
     auto soundDbc = assets->loadDBC("SoundEntries.dbc");
     enrichFromTables(areaDbc.get(),zoneMusicDbc.get(),soundDbc.get());
+    // the area ambience and intro stings of the same AreaTable rows.
+    auto ambienceDbc = assets->loadDBCOptional("SoundAmbience.dbc");
+    auto introDbc = assets->loadDBCOptional("ZoneIntroMusicTable.dbc");
+    enrichAmbienceFromTables(areaDbc.get(),ambienceDbc.get(),soundDbc.get());
+    enrichIntroFromTables(areaDbc.get(),introDbc.get(),soundDbc.get());
+    // the indoor beds of WMO groups.
+    auto wmoAreaDbc = assets->loadDBCOptional("WMOAreaTable.dbc");
+    enrichWmoAmbienceFromTables(wmoAreaDbc.get(),ambienceDbc.get(),soundDbc.get());
+    // music and ambience that a world state switches in (Wintergrasp, the Isle of Quel'Danas phases).
+    auto worldStateSoundsDbc = assets->loadDBCOptional("WorldStateZoneSounds.dbc");
+    enrichWorldStateSoundsFromTables(worldStateSoundsDbc.get(),zoneMusicDbc.get(),ambienceDbc.get(),soundDbc.get());
+}
+namespace {
+// SoundEntries: fields 3-12 File[0..9], field 23 DirectoryBase (the layout enrichFromTables reads).
+std::vector<std::string> soundEntryPaths(const pipeline::DBCFile* soundDbc, uint32_t soundId) {
+    if (!soundId || !soundDbc || !soundDbc->isLoaded() || soundDbc->getFieldCount() < 24) return {};
+    const int32_t idx = soundDbc->findRecordById(soundId);
+    if (idx < 0) return {};
+    const auto row = static_cast<uint32_t>(idx);
+    const std::string dir = soundDbc->getString(row, 23);
+    std::vector<std::string> paths;
+    for (uint32_t f = 3; f <= 12; ++f) {
+        std::string name = soundDbc->getString(row, f);
+        if (!name.empty()) paths.push_back(dir.empty() ? name : dir + "\\" + name);
+    }
+    return paths;
+}
+}
+void ZoneManager::enrichAmbienceFromTables(const pipeline::DBCFile* areaDbc,const pipeline::DBCFile* ambienceDbc,const pipeline::DBCFile* soundDbc) {
+    areaAmbience_.clear();
+    if (!areaDbc || !areaDbc->isLoaded() || areaDbc->getFieldCount() < 8 ||
+        !ambienceDbc || !ambienceDbc->isLoaded() || ambienceDbc->getFieldCount() < 3) return;
+    // AreaTable field 7 AmbienceID (Northshire 35, Stormwind City 31); SoundAmbience: ID, DaySound, NightSound.
+    for (uint32_t i = 0; i < areaDbc->getRecordCount(); ++i) {
+        const uint32_t areaId = areaDbc->getUInt32(i, 0), ambienceId = areaDbc->getUInt32(i, 7);
+        if (!areaId || !ambienceId) continue;
+        const int32_t a = ambienceDbc->findRecordById(ambienceId);
+        if (a < 0) continue;
+        auto day = soundEntryPaths(soundDbc, ambienceDbc->getUInt32(uint32_t(a), 1));
+        auto night = soundEntryPaths(soundDbc, ambienceDbc->getUInt32(uint32_t(a), 2));
+        if (day.empty() && night.empty()) continue;
+        areaAmbience_[areaId] = {std::move(day), std::move(night)};
+    }
+    LOG_INFO("Area ambience from DBC: ", areaAmbience_.size(), " areas");
+}
+void ZoneManager::enrichIntroFromTables(const pipeline::DBCFile* areaDbc,const pipeline::DBCFile* introDbc,const pipeline::DBCFile* soundDbc) {
+    areaIntro_.clear();
+    if (!areaDbc || !areaDbc->isLoaded() || areaDbc->getFieldCount() < 10 ||
+        !introDbc || !introDbc->isLoaded() || introDbc->getFieldCount() < 5) return;
+    // AreaTable field 9 IntroSound; ZoneIntroMusicTable: ID, Name, SoundID, Priority, MinDelayMinutes.
+    for (uint32_t i = 0; i < areaDbc->getRecordCount(); ++i) {
+        const uint32_t areaId = areaDbc->getUInt32(i, 0), introId = areaDbc->getUInt32(i, 9);
+        if (!areaId || !introId) continue;
+        const int32_t r = introDbc->findRecordById(introId);
+        if (r < 0) continue;
+        ZoneIntroMusic intro;
+        intro.id = introId;
+        intro.paths = soundEntryPaths(soundDbc, introDbc->getUInt32(uint32_t(r), 2));
+        intro.minDelayMinutes = introDbc->getUInt32(uint32_t(r), 4);
+        if (!intro.paths.empty()) areaIntro_[areaId] = std::move(intro);
+    }
+    LOG_INFO("Zone intro music from DBC: ", areaIntro_.size(), " areas");
+}
+void ZoneManager::enrichWmoAmbienceFromTables(const pipeline::DBCFile* wmoAreaDbc,const pipeline::DBCFile* ambienceDbc,const pipeline::DBCFile* soundDbc) {
+    wmoAmbience_.clear();
+    if (!wmoAreaDbc || !wmoAreaDbc->isLoaded() || wmoAreaDbc->getFieldCount() < 7 ||
+        !ambienceDbc || !ambienceDbc->isLoaded() || ambienceDbc->getFieldCount() < 3) return;
+    // WMOAreaTable (3.3.5a): 0 ID, 1 WMOID, 2 NameSetID, 3 WMOGroupID (-1 = the whole WMO), 4 SoundProviderPref,
+    // 5 SoundProviderPrefUnderwater, 6 AmbienceID, 7 ZoneMusic, 8 IntroSound, 9 Flags, 10 AreaTableID.
+    // Deviation: the name set is not part of the key (rows of name set 0 win; other name sets are rare variants).
+    for (uint32_t i = 0; i < wmoAreaDbc->getRecordCount(); ++i) {
+        const uint32_t wmoId = wmoAreaDbc->getUInt32(i, 1), nameSet = wmoAreaDbc->getUInt32(i, 2);
+        const int32_t groupId = static_cast<int32_t>(wmoAreaDbc->getUInt32(i, 3));
+        const uint32_t ambienceId = wmoAreaDbc->getUInt32(i, 6);
+        if (!wmoId || !ambienceId) continue;
+        const uint64_t key = (uint64_t(wmoId) << 32) | uint32_t(groupId);
+        if (nameSet != 0 && wmoAmbience_.count(key)) continue;
+        const int32_t a = ambienceDbc->findRecordById(ambienceId);
+        if (a < 0) continue;
+        auto day = soundEntryPaths(soundDbc, ambienceDbc->getUInt32(uint32_t(a), 1));
+        auto night = soundEntryPaths(soundDbc, ambienceDbc->getUInt32(uint32_t(a), 2));
+        if (day.empty() && night.empty()) continue;
+        wmoAmbience_[key] = {std::move(day), std::move(night)};
+    }
+    LOG_INFO("WMO ambience from DBC: ", wmoAmbience_.size(), " groups");
+}
+void ZoneManager::enrichWorldStateSoundsFromTables(const pipeline::DBCFile* wsDbc,const pipeline::DBCFile* zoneMusicDbc,
+                                                   const pipeline::DBCFile* ambienceDbc,const pipeline::DBCFile* soundDbc) {
+    worldStateSounds_.clear();
+    if (!wsDbc || !wsDbc->isLoaded() || wsDbc->getFieldCount() < 7) return;
+    for (uint32_t i = 0; i < wsDbc->getRecordCount(); ++i) {
+        WorldStateSound row;
+        row.worldState = wsDbc->getUInt32(i, 0);
+        row.value = wsDbc->getUInt32(i, 1);
+        row.areaId = wsDbc->getUInt32(i, 2);
+        // Deviation: rows keyed by a WMOAreaTable id (field 3, area 0) are not matched; the camera's WMO group is
+        // known by its WMO and group ids, not by the WMOAreaTable row id this column names.
+        if (!row.worldState || !row.areaId) continue;
+        const uint32_t musicId = wsDbc->getUInt32(i, 5), ambienceId = wsDbc->getUInt32(i, 6);
+        if (musicId && zoneMusicDbc && zoneMusicDbc->isLoaded() && zoneMusicDbc->getFieldCount() >= 8) {
+            const int32_t m = zoneMusicDbc->findRecordById(musicId);
+            if (m >= 0) {
+                row.music[0] = soundEntryPaths(soundDbc, zoneMusicDbc->getUInt32(uint32_t(m), 6));
+                row.music[1] = soundEntryPaths(soundDbc, zoneMusicDbc->getUInt32(uint32_t(m), 7));
+            }
+        }
+        if (ambienceId && ambienceDbc && ambienceDbc->isLoaded() && ambienceDbc->getFieldCount() >= 3) {
+            const int32_t a = ambienceDbc->findRecordById(ambienceId);
+            if (a >= 0) {
+                row.ambience[0] = soundEntryPaths(soundDbc, ambienceDbc->getUInt32(uint32_t(a), 1));
+                row.ambience[1] = soundEntryPaths(soundDbc, ambienceDbc->getUInt32(uint32_t(a), 2));
+            }
+        }
+        if (row.music[0].empty() && row.music[1].empty() && row.ambience[0].empty() && row.ambience[1].empty()) continue;
+        worldStateSounds_.push_back(std::move(row));
+    }
+    LOG_INFO("World state zone sounds from DBC: ", worldStateSounds_.size(), " rows");
+}
+const ZoneManager::WorldStateSound* ZoneManager::getWorldStateSound(uint32_t areaId,
+        const std::unordered_map<uint32_t, uint32_t>& worldStates) const {
+    if (worldStateSounds_.empty() || worldStates.empty()) return nullptr;
+    // The area itself first, then each parent: a row for the zone applies in its subareas.
+    for (uint32_t area = areaId, depth = 0; area && depth < 8; ++depth) {
+        for (const auto& row : worldStateSounds_) {
+            if (row.areaId != area) continue;
+            const auto it = worldStates.find(row.worldState);
+            if (it != worldStates.end() && it->second == row.value) return &row;
+        }
+        const auto parent = areaParents_.find(area);
+        area = parent == areaParents_.end() ? 0 : parent->second;
+    }
+    return nullptr;
+}
+const std::vector<std::string>* ZoneManager::getWmoAmbiencePaths(uint32_t wmoId, int32_t groupId, bool night) const {
+    if (!wmoId) return nullptr;
+    for (const int32_t g : {groupId, int32_t(-1)}) {
+        const auto it = wmoAmbience_.find((uint64_t(wmoId) << 32) | uint32_t(g));
+        if (it == wmoAmbience_.end()) continue;
+        const auto& list = it->second[night ? 1 : 0];
+        if (!list.empty()) return &list;
+        if (!it->second[0].empty()) return &it->second[0];
+    }
+    return nullptr;
+}
+const std::vector<std::string>* ZoneManager::getAmbiencePaths(uint32_t areaId, bool night) const {
+    for (unsigned depth = 0; areaId && depth < 32; ++depth) {
+        if (const auto it = areaAmbience_.find(areaId); it != areaAmbience_.end()) {
+            const auto& paths = it->second[night ? 1 : 0];
+            return paths.empty() ? &it->second[night ? 0 : 1] : &paths;
+        }
+        const auto parent = areaParents_.find(areaId);
+        if (parent == areaParents_.end() || parent->second == areaId) break;
+        areaId = parent->second;
+    }
+    return nullptr;
+}
+const ZoneIntroMusic* ZoneManager::getZoneIntro(uint32_t areaId) const {
+    for (unsigned depth = 0; areaId && depth < 32; ++depth) {
+        if (const auto it = areaIntro_.find(areaId); it != areaIntro_.end()) return &it->second;
+        const auto parent = areaParents_.find(areaId);
+        if (parent == areaParents_.end() || parent->second == areaId) break;
+        areaId = parent->second;
+    }
+    return nullptr;
+}
+std::pair<uint32_t,uint32_t> ZoneManager::getMusicSilenceMs(uint32_t areaId, float gameTimeHours) const {
+    const auto it = zones.find(resolveMusicZoneId(areaId, gameTimeHours));
+    if (it == zones.end() || !it->second.hasDbcMusic) return {0, 0};
+    const unsigned period = isMusicNight(gameTimeHours) ? 1 : 0;
+    const uint32_t lo = it->second.silenceMinMs[period], hi = it->second.silenceMaxMs[period];
+    return {std::min(lo, hi), std::max(lo, hi)};
 }
 void ZoneManager::enrichFromTables(const pipeline::DBCFile* areaDbc,const pipeline::DBCFile* zoneMusicDbc,const pipeline::DBCFile* soundDbc) {
     // Reload without preserving stale day/night rows from an earlier expansion.
@@ -652,6 +824,9 @@ void ZoneManager::enrichFromTables(const pipeline::DBCFile* areaDbc,const pipeli
         zone.hasDbcMusic = true;
         zone.dbcMusicPaths[0] = getSoundPaths(daySoundId);
         zone.dbcMusicPaths[1] = getSoundPaths(nightSoundId);
+        // ZoneMusic fields 2-3 SilenceIntervalMin (day, night), 4-5 SilenceIntervalMax, in ms.
+        zone.silenceMinMs = {zoneMusicDbc->getUInt32(zmRow, 2), zoneMusicDbc->getUInt32(zmRow, 3)};
+        zone.silenceMaxMs = {zoneMusicDbc->getUInt32(zmRow, 4), zoneMusicDbc->getUInt32(zmRow, 5)};
         zonesEnriched += zone.dbcMusicPaths[0].size() + zone.dbcMusicPaths[1].size();
         if(zone.name.empty() && areaFields>11) zone.name=areaDbc->getString(i,11);
 

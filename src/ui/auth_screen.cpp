@@ -210,8 +210,8 @@ constexpr float kPlayerbotNote = 11.0f;
 constexpr const char* kPlayerbotLabel =
     "Playerbots - adventurers in the world";
 constexpr const char* playerbotNote(bool on) {
-    return on ? "Simulated adventurers enabled. Auction traders are always available."
-              : "No simulated adventurers. Auction traders are always available.";
+    return on ? "World bots enabled. Dungeon groups and auction traders are available."
+              : "World bots disabled. Solo Dungeon Finder can still add companions.";
 }
 
 /// A code that looks like one someone finished typing.
@@ -311,8 +311,9 @@ void AuthScreen::render(auth::AuthHandler& authHandler) {
             setStatus("Authentication successful!", false);
             authenticating = false;
 
-            // Compute and save password hash if user typed a fresh password
-            if (!usingStoredHash) {
+            // Compute and save password hash if user typed a fresh password (not on a logon reconnect: nothing
+            // was typed, the session key did the authenticating)
+            if (!usingStoredHash && !reconnectAttempt_) {
                 std::string upperUser = username_.text();
                 std::string upperPass = password_.text();
                 auto toUp = [](unsigned char c) { return static_cast<char>(std::toupper(c)); };
@@ -322,7 +323,8 @@ void AuthScreen::render(auth::AuthHandler& authHandler) {
                 auto hash = auth::Crypto::sha1(combined);
                 savedPasswordHash = hexEncode(hash);
             }
-            saveLoginInfo(true);
+            if (!reconnectAttempt_) saveLoginInfo(true);
+            reconnectAttempt_ = false;
 
             if (onSuccess) {
                 onSuccess();
@@ -345,6 +347,7 @@ void AuthScreen::render(auth::AuthHandler& authHandler) {
             } else {
                 setStatus(failureReason.empty() ? "Authentication failed" : failureReason, true);
                 authenticating = false;
+                reconnectAttempt_ = false;
             }
         } else if (!waitingForSecurityCode && authTimer >= AUTH_TIMEOUT) {
             setStatus("Connection timed out - server did not respond", true);
@@ -413,9 +416,9 @@ void AuthScreen::render(auth::AuthHandler& authHandler) {
         ui_.setLayer(PaperLayer::Overlay);
         const float size = ui_.px(kSmallSize);
         const ImVec2 at(ui_.px(14), screen.y - ui_.lineHeight(size) - ui_.px(8));
-        ui_.text(ImVec2(at.x + 1.0f, at.y + 1.0f), core::kVersionString, size,
+        ui_.text(ImVec2(at.x + 1.0f, at.y + 1.0f), core::kMenuVersion, size,
                  IM_COL32(0, 0, 0, 150));
-        ui_.text(at, core::kVersionString, size, IM_COL32(0xEC, 0xE2, 0xCC, 0xC8));
+        ui_.text(at, core::kMenuVersion, size, IM_COL32(0xEC, 0xE2, 0xCC, 0xC8));
         ui_.setLayer(PaperLayer::Page);
     }
 
@@ -1069,7 +1072,7 @@ void AuthScreen::startGlueScene() {
     if (expansion == "tbc") scene = "Interface\\Glues\\Models\\UI_MainMenu_BurningCrusade\\UI_MainMenu_BurningCrusade.m2";
     else if (expansion == "classic" || expansion == "turtle") scene = "Interface\\Glues\\Models\\UI_MainMenu\\UI_MainMenu.m2";
     if (!assets->fileExists(scene)) {
-        glueSceneError_ = "3D-Menueszene fehlt in den Clientdaten.";
+        glueSceneError_ = "The 3D menu scene is missing from the client data.";
         LOG_ERROR("Login glue: missing model ", scene);
         return;
     }
@@ -1463,6 +1466,22 @@ void AuthScreen::attemptAuth(auth::AuthHandler& authHandler) {
     }
 
     beginAuthAttempt(authHandler);
+}
+
+void AuthScreen::beginReconnect(auth::AuthHandler& authHandler, const std::string& account,
+                                const std::vector<uint8_t>& sessionKey) {
+    if (authenticating || hostname_.empty() || account.empty() || sessionKey.size() != 40) return;
+    authProtocols_.assign(1, uint8_t{8});
+    authProtocolAttempt_ = 0;
+    failureReason.clear();
+    authHandler.setOnFailure([this](const std::string& reason) { failureReason = reason; });
+    if (authHandler.isConnected()) authHandler.disconnect();
+    if (!authHandler.connect(hostname_.text(), static_cast<uint16_t>(port))) return;
+    reconnectAttempt_ = true;
+    authenticating = true;
+    authTimer = 0.0f;
+    setStatus("Reconnecting...", false);
+    authHandler.reconnect(account, sessionKey);
 }
 
 void AuthScreen::beginAuthAttempt(auth::AuthHandler& authHandler) {

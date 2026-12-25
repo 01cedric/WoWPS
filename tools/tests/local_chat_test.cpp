@@ -1,4 +1,6 @@
 #include "game/local_bots.hpp"
+#include <chrono>
+#include <random>
 #define private public
 #include "game/local_realm.hpp"
 #undef private
@@ -41,12 +43,20 @@ static void rules(){
  a[0].party=0;assert(!route(LocalChatChannel::Party).error.empty());assert(!route(LocalChatChannel::WhisperInform).error.empty());
  assert(!routeLocalChat(a,999,LocalChatChannel::Say,"Hello","").error.empty());
  a.push_back(a[3]);assert(!routeLocalChat(a,1,LocalChatChannel::Whisper,"Hello","Far").error.empty());
- std::cout<<"PASS chat routing: range boundaries, map/instance/faction/life/loading, party across maps, ambiguous/missing names, unsupported channels\n";
+ // 2.41 text emotes: everyone else within say range of either faction, dead
+ // or alive; nobody near is no error; a target name is refused.
+ a[1].x=0;a[4].x=10;assert(route(LocalChatChannel::TextEmote).recipients==std::vector<uint64_t>({2,5}));
+ a[1].dead=true;assert(route(LocalChatChannel::TextEmote).recipients==std::vector<uint64_t>({2,5}));a[1].dead=false;
+ a[1].x=25.01f;a[4].x=26;assert(route(LocalChatChannel::TextEmote).recipients.empty()&&route(LocalChatChannel::TextEmote).error.empty());
+ assert(!routeLocalChat(a,1,LocalChatChannel::TextEmote,"waves","Guest").error.empty());
+ a[1].x=0;a[4].x=0;
+ std::cout<<"PASS chat routing: range boundaries, map/instance/faction/life/loading, party across maps, ambiguous/missing names, unsupported channels, emote relay\n";
  for(const auto& s:std::vector<std::string>{"hello",std::string(160,'a'),"Grüße 😀"})assert(validLocalChatText(s));
  for(const auto& s:std::vector<std::string>{"","   ",std::string(161,'a'),"a\nb",std::string("a\0b",3),"\xc0\x80","\xed\xa0\x80","\xf4\x90\x80\x80","\xc3"})assert(!validLocalChatText(s));
  LocalChatRate rate;for(int i=0;i<4;++i)assert(rate.consume(10));assert(!rate.consume(10));assert(!rate.consume(10.99));assert(rate.consume(11));assert(!rate.consume(9));
  const LocalChatLine line{LocalChatChannel::WhisperInform,1,"Host","Guest","|Hitem:1|hHi|h"};const auto message=localChatClientMessage(line);
  assert(message.type==ChatType::WHISPER_INFORM && message.senderGuid==1 && message.receiverName=="Guest" && message.message=="||Hitem:1||hHi||h");
+ const LocalChatLine emote{LocalChatChannel::TextEmote,1,"Host","","Host waves at Guest."};assert(localChatClientMessage(emote).type==ChatType::TEXT_EMOTE);
  std::cout<<"PASS UTF-8/length/control validation, bounded token bucket and plain-text chat presentation\n";
 }
 static void reliability(){
@@ -89,4 +99,118 @@ static void bounds(){
  f.host.stop();assert(h.chatInbox.empty() && h.chatPending.empty() && h.peers.empty());
  std::cout<<"PASS all-recipient queue backpressure, eight-request limit, ordered input and session cleanup\n";
 }
-int main(){rules();reliability();privacy();bounds();}
+// 4.1887 Channel.cpp's rights: the first member owns a custom channel, moderators set the password, mute, kick, ban and
+// unban, the owner hands ownership on and it passes to a remaining member when the owner leaves; built-in channels have
+// no owner. Every refusal leaves the channel as it was.
+static size_t notices(const std::vector<LocalChatLine>& lines,LocalChannelNotice type){
+ return size_t(std::count_if(lines.begin(),lines.end(),[&](const auto& l){return l.channel==LocalChatChannel::ChannelNotice&&l.text.rfind(std::to_string(unsigned(type)),0)==0&&
+  (l.text.size()==std::to_string(unsigned(type)).size()||l.text[std::to_string(unsigned(type)).size()]==' ');}));
+}
+static void channels(){
+ {
+  LocalChannelRoom room;room.join(1);room.join(2);assert(room.owner==1&&room.isModerator(1)&&!room.isModerator(2));
+  uint8_t before=0xFF;assert(room.leave(1,&before)==2&&before==0&&room.owner==2&&(room.member(2)->flags&kLocalChannelMemberOwner));
+  assert(room.leave(2)==0&&room.owner==0&&room.members.empty());room.join(3);assert(room.owner==3);
+  room.ban(4,10);assert(room.isBanned(4,10)&&!room.isBanned(4,10+kLocalChannelBanSeconds));
+  LocalChannelRoom general;general.constant=true;general.join(1);assert(general.owner==0&&!general.isModerator(1));
+  assert(validLocalChannelPassword("")&&validLocalChannelPassword("pw")&&!validLocalChannelPassword("a b")&&!validLocalChannelPassword(std::string(32,'a')));
+ }
+ Fixture f;auto& h=*f.host.impl_;auto& g=*f.guest.impl_;auto& o=*f.other.impl_;(void)g;(void)o;
+ auto drain=[&]{f.host.takeChatMessages();f.guest.takeChatMessages();f.other.takeChatMessages();};
+ auto calm=[&]{h.localChatRate=LocalChatRate{};for(auto& p:h.peers)p.chatRate=LocalChatRate{};};
+ assert(f.host.sendChat(LocalChatChannel::ChannelJoin,"","Club"));drain();
+ auto R=[&]{return h.channelRoom(1,"Club",0,false);};assert(R()&&R()->owner==1&&R()->isModerator(1));
+ assert(f.guest.sendChat(LocalChatChannel::ChannelJoin,"","club"));f.pump();
+ auto host=f.host.takeChatMessages();assert(notices(host,LocalChannelNotice::PlayerJoined)==1);f.guest.takeChatMessages();
+ calm();
+ // Channel::Password: a moderator's; a wrong password refuses the join, the right one admits.
+ assert(f.guest.sendChat(LocalChatChannel::ChannelPassword,"psecret","Club"));f.pump();assert(!h.peers[0].lastChatSuccess&&R()->password.empty());
+ assert(f.host.sendChat(LocalChatChannel::ChannelPassword,"psecret","Club"));
+ assert(notices(f.host.takeChatMessages(),LocalChannelNotice::PasswordChanged)==1);f.pump();assert(notices(f.guest.takeChatMessages(),LocalChannelNotice::PasswordChanged)==1);
+ assert(f.other.sendChat(LocalChatChannel::ChannelJoin,"","Club"));f.pump();assert(!h.peers[1].lastChatSuccess&&!R()->isOn(3));
+ assert(f.other.sendChat(LocalChatChannel::ChannelJoin,"wrong","Club"));f.pump();assert(!h.peers[1].lastChatSuccess&&!R()->isOn(3));
+ assert(f.other.sendChat(LocalChatChannel::ChannelJoin,"secret","Club"));f.pump();assert(h.peers[1].lastChatSuccess&&R()->isOn(3));f.pump();drain();
+ calm();
+ // Channel::SetMode: a muted member's lines are refused; a non-moderator cannot kick.
+ assert(f.host.sendChat(LocalChatChannel::ChannelMute,"guest","Club"));assert(R()->isMuted(2));f.pump();
+ assert(notices(f.guest.takeChatMessages(),LocalChannelNotice::ModeChange)==1);
+ assert(f.guest.sendChat(LocalChatChannel::Channel,"Muted line","Club"));f.pump();assert(!h.peers[0].lastChatSuccess);
+ assert(f.host.sendChat(LocalChatChannel::ChannelUnmute,"Guest","Club"));assert(!R()->isMuted(2));
+ assert(f.guest.sendChat(LocalChatChannel::ChannelKick,"Other","Club"));f.pump();assert(!h.peers[0].lastChatSuccess&&R()->isOn(3));
+ assert(f.host.sendChat(LocalChatChannel::ChannelModerator,"Guest","Club"));assert(R()->isModerator(2));
+ calm();
+ // A moderator cannot moderate the owner (MakeNotOwner).
+ assert(f.guest.sendChat(LocalChatChannel::ChannelKick,"Host","Club"));f.pump();assert(!h.peers[0].lastChatSuccess&&R()->isOn(1));
+ f.pump();drain();
+ calm();
+ // Channel::KickOrBan: the victim hears it and leaves; a banned player cannot join again until unbanned.
+ assert(f.guest.sendChat(LocalChatChannel::ChannelBan,"Other","Club"));f.pump();assert(h.peers[0].lastChatSuccess&&!R()->isOn(3)&&R()->isBanned(3,h.now));f.pump();f.pump();f.pump();
+ auto other=f.other.takeChatMessages();assert(notices(other,LocalChannelNotice::PlayerBanned)==1);
+ assert(std::any_of(other.begin(),other.end(),[](const auto& l){return l.channel==LocalChatChannel::ChannelLeave&&l.receiverName=="Club";}));
+ assert(o.ownChannels.empty());
+ assert(f.other.sendChat(LocalChatChannel::ChannelJoin,"secret","Club"));f.pump();assert(!h.peers[1].lastChatSuccess);
+ assert(f.host.sendChat(LocalChatChannel::ChannelUnban,"Other","Club"));assert(!R()->isBanned(3,h.now));
+ assert(f.other.sendChat(LocalChatChannel::ChannelJoin,"secret","Club"));f.pump();assert(h.peers[1].lastChatSuccess&&R()->isOn(3));f.pump();drain();
+ // Channel::SetOwner: only the owner's; the owner's leave passes ownership on.
+ calm();assert(f.guest.sendChat(LocalChatChannel::ChannelSetOwner,"Guest","Club"));f.pump();assert(!h.peers[0].lastChatSuccess&&R()->owner==1);
+ assert(f.host.sendChat(LocalChatChannel::ChannelLeave,"","Club"));assert(R()->owner==2&&!R()->isOn(1));for(int i=0;i<4;++i)f.pump();
+ assert(notices(f.guest.takeChatMessages(),LocalChannelNotice::OwnerChanged)==1);f.other.takeChatMessages();f.host.takeChatMessages();
+ calm();
+ // Channel::Invite and Channel::Announce.
+ assert(f.guest.sendChat(LocalChatChannel::ChannelInvite,"Host","Club"));f.pump();assert(h.peers[0].lastChatSuccess);
+ assert(notices(f.host.takeChatMessages(),LocalChannelNotice::Invite)==1);
+ assert(f.guest.sendChat(LocalChatChannel::ChannelAnnounce,"announce","Club"));f.pump();assert(h.peers[0].lastChatSuccess&&!R()->announce);
+ calm();
+ // A built-in channel: no owner, nobody moderates it.
+ assert(f.host.sendChat(LocalChatChannel::ChannelJoin,"","Trade"));drain();
+ auto* trade=h.channelRoom(1,"Trade",0,false);assert(trade&&trade->constant&&trade->owner==0);
+ assert(!f.host.sendChat(LocalChatChannel::ChannelPassword,"px","Trade"));trade=h.channelRoom(1,"Trade",0,false);assert(trade&&trade->password.empty());
+ assert(f.host.sendChat(LocalChatChannel::ChannelOwnerQuery,"owner","Trade"));
+ const auto owner=f.host.takeChatMessages();assert(owner.size()==1&&owner[0].text==std::to_string(unsigned(LocalChannelNotice::ChannelOwner))+" Nobody");
+ std::cout<<"PASS channel rights: owner succession, password, mute, moderator, kick/ban/unban, owner protection, invite, announcements, built-in channels\n";
+}
+// 4.1898 LFGMgr's raid browser: a CMSG_LFG_JOIN of raids lists the character (JOIN_RAIDBROWSER), a locked raid names its
+// lock, CMSG_SEARCH_LFG_JOIN answers with the cached list and UpdateRaidBrowser sends a changed list to the searchers
+// of that raid; LeaveLfg in that state leaves the browser (LEAVE_RAIDBROWSER).
+static const LocalLfgPacketRecordView* lfgRecord(const std::vector<LocalLfgPacketRecordView>& records,LocalLfgPacket kind){
+ for(const auto& r:records)if(r.kind==uint8_t(kind))return &r;return nullptr;
+}
+static void raidBrowser(){
+ Fixture f;auto& h=*f.host.impl_;
+ h.self.level=80;
+ uint32_t raid=0;
+ for(const auto& d:kLocalLfgDungeons)if(d.type==kLocalLfgTypeRaid&&!h.lfgLock(h.self,d.id,true)){raid=d.id;break;}
+ assert(raid);
+ // A level-1 character is locked out: the join result names the lock and nothing is listed.
+ auto low=h.self;low.level=1;assert(h.lfgLock(low,raid,true));
+ std::string result;
+ assert(!h.raidBrowserJoin(low,nullptr,0,kLocalLfgRoleHealer,{raid},"",result)&&!h.inRaidBrowser(low.guid));
+ h.lfgOutbox.clear();
+ assert(f.host.lfgAction(LocalAction::LfgJoin,0,kLocalLfgRoleHealer,std::to_string(raid)));
+ assert(h.inRaidBrowser(1)&&h.raidBrowserStore[0][raid].at(1).roles==kLocalLfgRoleHealer&&h.raidBrowserStore[1].empty());
+ auto records=f.host.lfgPackets();
+ const auto* joined=lfgRecord(records,LocalLfgPacket::JoinResult);assert(joined&&joined->bytes[0]==kLocalLfgJoinOk);
+ const auto* update=lfgRecord(records,LocalLfgPacket::UpdatePlayer);assert(update&&update->bytes[0]==kLocalLfgUpdateJoinRaidBrowser);
+ // A raid mixed with a dungeon stays the finder's MIXED_RAID_DUNGEON.
+ uint32_t dungeon=0;for(const auto& d:kLocalLfgDungeons)if(d.type==kLocalLfgTypeDungeon){dungeon=d.id;break;}
+ h.lfgOutbox.clear();f.host.lfgAction(LocalAction::LfgJoin,0,kLocalLfgRoleHealer,std::to_string(raid)+","+std::to_string(dungeon));
+ records=f.host.lfgPackets();joined=lfgRecord(records,LocalLfgPacket::JoinResult);assert(joined&&joined->bytes[0]==kLocalLfgJoinMixedRaidDungeon);
+ // A guest searches: the empty cached list, then the rebuilt one with the host in it.
+ LocalRealmCommand search{LocalAction::LfrSearchJoin,0,raid};
+ auto* gp=h.lfgPlayer(2);assert(gp);
+ assert(h.executeLfg(*gp,search,result));
+ auto box=h.lfgOutbox[2];assert(box.size()==1&&box[0].kind==uint8_t(LocalLfgPacket::UpdateLfgList));
+ auto u32=[](const std::vector<uint8_t>& b,size_t at){return uint32_t(b[at])|uint32_t(b[at+1])<<8|uint32_t(b[at+2])<<16|uint32_t(b[at+3])<<24;};
+ assert(u32(box[0].bytes,4)==raid&&u32(box[0].bytes,17)==0);
+ h.raidBrowserUpdateAtMs=0;h.updateRaidBrowser();
+ box=h.lfgOutbox[2];assert(box.size()==1&&u32(box[0].bytes,17)==1&&box[0].bytes[25]==1&&box[0].bytes[26]==0);
+ // An unchanged list is not sent again.
+ const auto serial=box[0].serial;h.raidBrowserUpdateAtMs=0;h.updateRaidBrowser();assert(h.lfgOutbox[2][0].serial==serial);
+ // LeaveLfg in the raid browser: LEAVE_RAIDBROWSER, and the searcher's list empties at the next update.
+ h.lfgOutbox[1].clear();assert(f.host.lfgAction(LocalAction::LfgLeave,0,0));assert(!h.inRaidBrowser(1));
+ records=f.host.lfgPackets();update=lfgRecord(records,LocalLfgPacket::UpdatePlayer);assert(update&&update->bytes[0]==kLocalLfgUpdateLeaveRaidBrowser);
+ h.raidBrowserUpdateAtMs=0;h.updateRaidBrowser();assert(u32(h.lfgOutbox[2][0].bytes,17)==0);
+ assert(h.executeLfg(*gp,LocalRealmCommand{LocalAction::LfrSearchLeave,0,0},result)&&h.raidBrowserSearchers[0].empty());
+ std::cout<<"PASS raid browser: raid-only joins listed per team, locks and mixed joins refused, cached and rebuilt lists to searchers, leave"<<std::endl;
+}
+int main(){rules();reliability();privacy();bounds();channels();raidBrowser();}

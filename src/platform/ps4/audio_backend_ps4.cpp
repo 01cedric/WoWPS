@@ -11,11 +11,25 @@
 
 #include <orbis/AudioOut.h>
 #include <orbis/UserService.h>
+#include <orbis/_types/errors.h>
 
 #include <cstring>
 #include <cstdio>
+#include <mutex>
 
 #include "miniaudio.h"   // declarations only (MINIAUDIO_IMPLEMENTATION lives in audio_engine.cpp)
+
+int wowee::platform::ps4::ensureAudioOutInitialized() {
+    static std::mutex lock;
+    static bool initialized = false;
+    std::lock_guard<std::mutex> guard(lock);
+    if (initialized) return 0;
+    const int rc = sceAudioOutInit();
+    if (rc < 0 && static_cast<uint32_t>(rc) != ORBIS_AUDIO_OUT_ERROR_ALREADY_INIT)
+        return rc;
+    initialized = true;
+    return 0;
+}
 
 namespace {
 
@@ -37,9 +51,8 @@ std::string resultCode(int32_t result) {
 
 ma_result ctxInit(ma_context* pContext, const ma_context_config*, ma_backend_callbacks* pCallbacks) {
     (void)pContext;
-    int rc = sceAudioOutInit();
-    // Already-initialised is not an error (the platform layer may have called it).
-    if (rc < 0 && rc != (int)0x8026000C /* SCE_AUDIO_OUT_ERROR_ALREADY_INIT */) {
+    const int rc = wowee::platform::ps4::ensureAudioOutInitialized();
+    if (rc < 0) {
         LOG_ERROR("sceAudioOutInit failed: ", resultCode(rc), " (", rc, ")");
         return MA_FAILED_TO_INIT_BACKEND;
     }

@@ -34,7 +34,7 @@ struct Context {
  template<class F>void deferAfterAllFrameFences(F f){if(reject)throw std::bad_alloc();deferred.emplace_back(f);}
  void retireFrame(unsigned slot){fences|=1u<<slot;if(fences==3){for(auto& f:deferred)f();deferred.clear();fences=0;}}
 };
-struct Chunk{VkTexture* baseTexture=nullptr;VkTexture* layerTextures[3]={};VkTexture* alphaTextures[3]={};};
+struct Chunk{VkTexture* baseTexture=nullptr;VkTexture* layerTextures[3]={};VkTexture* alphaTextures[3]={};VkTexture* shadowTexture=nullptr;};
 struct TerrainRenderer {
  struct TextureCacheEntry{std::unique_ptr<VkTexture> texture;size_t approxBytes=4096;};
  Context* vkCtx;
@@ -60,18 +60,20 @@ int main(){
  renderer.alphaReuseCache_.remember(liveMask,shared);renderer.alphaReuseCache_.remember(deadMask,failedPartial);
  renderer.chunks.resize(2);renderer.chunks[0].alphaTextures[0]=shared;renderer.chunks[1].alphaTextures[1]=shared;
  renderer.chunks.erase(renderer.chunks.begin()); // one tile leaves, neighbor still uses mask
+ auto* baked=renderer.add("__alpha_6",6);renderer.chunks[0].shadowTexture=baked; // an MCSH mask, referenced only as a shadow
  // A fresh upload is not protected by older frame fences. No ownership
  // or lookup entry may retire until the independent upload gate completes.
  context.pendingUpload=true;
  renderer.cleanupUnusedAlphaTextures();
- assert(renderer.textureCache.size()==4 && context.deferred.empty());
+ assert(renderer.textureCache.size()==5 && context.deferred.empty());
  assert(renderer.alphaReuseCache_.find(deadMask)==failedPartial);
  context.retireFrame(0);context.retireFrame(1);assert(destroyed.empty());
  context.pendingUpload=false;context.openBatch=true;
  renderer.cleanupUnusedAlphaTextures();assert(context.deferred.empty());
  context.openBatch=false;
  renderer.cleanupUnusedAlphaTextures();
- assert(renderer.textureCache.size()==2 && renderer.textureCacheBytes_==8192);
+ assert(renderer.textureCache.size()==3 && renderer.textureCacheBytes_==12288);
+ assert(renderer.textureCache.at("__alpha_6").texture.get()==baked);
  assert(renderer.textureCache.at("world/pending.blp").texture.get()==preparedDiffuse);
  assert(renderer.alphaReuseCache_.find(liveMask)==shared);
  assert(renderer.alphaReuseCache_.find(deadMask)==nullptr);
@@ -82,7 +84,7 @@ int main(){
  auto* retry=renderer.add("__alpha_5",5);renderer.alphaReuseCache_.remember(deadMask,retry);
  context.reject=true;bool rejected=false;
  try{renderer.cleanupUnusedAlphaTextures();}catch(const std::bad_alloc&){rejected=true;}
- assert(rejected && renderer.textureCache.size()==3 && renderer.textureCacheBytes_==12288);
+ assert(rejected && renderer.textureCache.size()==4 && renderer.textureCacheBytes_==16384);
  assert(renderer.alphaReuseCache_.find(deadMask)==retry);
  context.reject=false;
  renderer.chunks.clear();renderer.cleanupUnusedAlphaTextures();
@@ -90,7 +92,7 @@ int main(){
  assert(renderer.alphaReuseCache_.find(liveMask)==nullptr);
  assert(renderer.alphaReuseCache_.find(deadMask)==nullptr);
  context.retireFrame(1);assert(destroyed.size()==2);
- context.retireFrame(0);assert(destroyed==std::set<unsigned>({1,2,3,5}));
+ context.retireFrame(0);assert(destroyed==std::set<unsigned>({1,2,3,5,6}));
  // No bound chunks is legal for cancelled partial finalization. Diffuse
  // preload ownership is deliberately independent and must survive cleanup.
  renderer.cleanupUnusedAlphaTextures();assert(renderer.textureCache.size()==1);

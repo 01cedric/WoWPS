@@ -99,6 +99,11 @@ namespace SplineFlagWotlk {
     constexpr uint32_t FROZEN          = 0x00400000;
 
     constexpr uint32_t UNCOMPRESSED_MASK = CATMULLROM | CYCLIC | ENTER_CYCLE;
+    // SMSG_MONSTER_MOVE(_TRANSPORT): AzerothCore 4e80596 PacketBuilder::WriteMonsterMove writes full points
+    // for Mask_CatmullRom (Flying | Catmullrom) and the packed linear path otherwise - a cyclic walk without either
+    // flag is still linear, and a Flying spline without Catmullrom is not. UNCOMPRESSED_MASK above stays for the
+    // create-block heuristics, where every path is written whole anyway.
+    constexpr uint32_t MONSTER_MOVE_UNCOMPRESSED_MASK = FLYING | CATMULLROM;
 } // namespace SplineFlagWotlk
 
 [[nodiscard]] constexpr bool isPreWotlkSplineWalking(uint32_t splineFlags) {

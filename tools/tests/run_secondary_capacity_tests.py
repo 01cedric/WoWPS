@@ -12,7 +12,7 @@ cpp='''#include <cassert>
 using VkCommandBuffer=int;
 '''+constants+'''
 int secondaryCmds_[NUM_SECONDARIES][1];
-void vkCmdExecuteCommands(int,uint32_t n,const int* p){assert(n<=7);assert(p[0]==SEC_SKY);assert(p[n-1]==SEC_POST);for(uint32_t i=1;i<n;++i)assert(p[i]>p[i-1]);}
+void vkCmdExecuteCommands(int,uint32_t n,const int* p){assert(n<=10);assert(p[0]==SEC_SKY);assert(p[n-1]==SEC_POST);for(uint32_t i=1;i<n;++i)assert(p[i]>p[i-1]);}
 void run(int mask){
  bool terrainRenderer=mask&1,camera=mask&2,terrainEnabled=mask&4,skipTerrain=mask&8,wmoRenderer=mask&16,skipWMO=mask&32,m2Renderer=mask&64,skipM2=mask&128;
  int frameIdx=0,currentCmd=0;
@@ -29,4 +29,4 @@ with tempfile.TemporaryDirectory() as td:
  subprocess.run(['c++','-std=c++17','-fsanitize=address,undefined','-fno-omit-frame-pointer',str(p/'old.cpp'),'-o',str(p/'old')],check=True)
  old=subprocess.run([str(p/'old')],capture_output=True,text=True,env={**os.environ,'ASAN_OPTIONS':'detect_leaks=0'})
  assert old.returncode != 0 and ('stack-buffer-overflow' in old.stderr or 'index 6 out of bounds' in old.stderr), old.stderr
-print('PASS: actual secondary submission list, 256 branch combinations incl all 7 entries, old six-entry negative control fails, ASan/UBSan (LSan disabled for ptrace).')
+print('PASS: actual secondary submission list, 256 branch combinations incl all 10 entries (4.1500 the WMO/M2 blended secondaries, 4.1504 the character one), old six-entry negative control fails, ASan/UBSan (LSan disabled for ptrace).')

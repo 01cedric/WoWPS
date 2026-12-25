@@ -9,11 +9,15 @@
 #include <glm/glm.hpp>
 // Exercise production update/sample/volume code with controlled DBC-format
 // profile values. This is not a substitute for original-client data evidence.
+#include <chrono>
+#include <random>
 #define private public
 #include "rendering/lighting_manager.hpp"
 #undef private
 #include "rendering/zone_ambience.hpp"
 #include "rendering/light_blend.hpp"
+#include "rendering/celestial_lighting.hpp"
+#include "rendering/sun_direction.hpp"
 using namespace wowee::rendering;
 float luminance(glm::vec3 c) { return glm::dot(c,glm::vec3(.2126f,.7152f,.0722f)); }
 float distance(const LightingParams& a,const LightingParams& b) {
@@ -21,6 +25,13 @@ float distance(const LightingParams& a,const LightingParams& b) {
 }
 LightingParams policy(unsigned zone,float hour,LightingParams p=LightingParams{}) {
  applyOutdoorLightingPolicy(zone,hour,false,false,false,true,p);return p;
+}
+// 3.77 applyOutdoorLightingPolicy ends with celestialKeyColor on the diffuse and sun key (warm by day,
+// cool by night, permanently cool in Tirisfal/Plaguelands/Duskwood), indoors and underwater as well:
+// the policy's "unchanged" result is the authored palette with that key applied.
+LightingParams keyed(LightingParams p,unsigned zone,float hour) {
+ const bool cool=zone==85||zone==130||zone==10;const glm::vec3 ray=sunTravelDirection(hour/24.f);
+ p.diffuseColor=celestialKeyColor(p.diffuseColor,ray,cool);p.sunColor=celestialKeyColor(p.sunColor,ray,cool);return p;
 }
 LightingManager manager(bool volumes) {
  LightingManager m;m.initialized_=true;m.setFogSkyBlend(0.f);m.setFogStrength(1.f);
@@ -37,9 +48,9 @@ LightingManager manager(bool volumes) {
 }
 int main() {
  LightingParams original;
- assert(distance(original,policy(12,12))==0.f);
- assert(distance(original,policy(14,12))==0.f);
- const auto warm=policy(14,17.25f);assert(warm.diffuseColor.r/warm.diffuseColor.b>original.diffuseColor.r/original.diffuseColor.b);
+ assert(distance(keyed(original,12,12),policy(12,12))<1e-6f);
+ assert(distance(keyed(original,14,12),policy(14,12))<1e-6f);
+ const auto warm=policy(14,17.25f);const auto noon=policy(14,12);assert(warm.diffuseColor.r/warm.diffuseColor.b>noon.diffuseColor.r/noon.diffuseColor.b);
  const auto tir=policy(85,12);assert(luminance(tir.diffuseColor)<=.29001f);assert(luminance(tir.ambientColor)<=.25001f);
  assert(tir.diffuseColor.b/tir.diffuseColor.r>original.diffuseColor.b/original.diffuseColor.r);
  for(unsigned zone:{12u,14u,85u,130u,10u,1637u,1519u,3483u}) {
@@ -51,7 +62,7 @@ int main() {
  LightingParams purple=original;purple.skyTopColor={.3f,.07f,.8f};auto pn=policy(3483,0,purple);assert(pn.skyTopColor.b>pn.skyTopColor.r*2.f);assert(pn.skyTopColor.r>pn.skyTopColor.g*2.f);
  LightingParams black=original;black.ambientColor=black.diffuseColor=glm::vec3(0.f);auto bn=policy(85,0,black);assert(glm::length(bn.ambientColor)+glm::length(bn.diffuseColor)==0);
  for(bool indoors:{false,true}) {
-  auto unchanged=original;applyOutdoorLightingPolicy(85,0,indoors,!indoors,true,true,unchanged);assert(distance(original,unchanged)==0);
+  auto unchanged=original;applyOutdoorLightingPolicy(85,0,indoors,!indoors,true,true,unchanged);assert(distance(keyed(original,85,0),unchanged)<1e-6f);
  }
  assert(resolveZoneVisualTimeHours(10,false,12.f)==12.f);
  auto a=original,b=tir;auto whole=blendLighting(a,b,lightingBlendFactor(.5f));auto split=a;

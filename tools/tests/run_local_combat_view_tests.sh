@@ -16,7 +16,7 @@ python3 - "$ROOT" <<'PY'
 from pathlib import Path
 import re, sys
 s=(Path(sys.argv[1])/'src/game/local_realm.cpp').read_text()
-start=s.index('if (wireVersion != Version) {')
+start=s.index('if (wireVersion != WireByte) {')  # the header's wire byte (was Version)
 end=s.index('if (state == LocalRealmState::Hosting) handleHost(',start)
 guard=s[start:end]
 assert 'state == LocalRealmState::Hosting && type == Message::Hello && token' in guard

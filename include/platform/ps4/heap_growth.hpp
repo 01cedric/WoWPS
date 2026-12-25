@@ -16,4 +16,14 @@ struct HeapGrowthStats {
     std::size_t mappingFailures;
 };
 HeapGrowthStats heapGrowthStats() noexcept;
+class SpellStorageScope {
+public:
+    explicit SpellStorageScope(size_t stride) noexcept;
+    ~SpellStorageScope();
+    SpellStorageScope(const SpellStorageScope&)=delete;
+    SpellStorageScope& operator=(const SpellStorageScope&)=delete;
+private:
+    size_t previous_;
+};
+size_t spellStorageBytes() noexcept;
 } // namespace wowee::platform::ps4

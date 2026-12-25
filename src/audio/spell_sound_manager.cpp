@@ -21,6 +21,8 @@ bool SpellSoundManager::initialize(pipeline::AssetManager* assets) {
     }
 
     LOG_INFO("SpellSoundManager: Initializing...");
+    assets_ = assets;
+    visualKitsLoaded_ = false; visualKitSounds_.clear(); soundEntryPaths_.clear();
 
     // Load Fire precast sounds
     precastFireLowSounds_.resize(1);
@@ -160,6 +162,83 @@ void SpellSoundManager::playRandomSound(const std::vector<SpellSample>& library,
 
 void SpellSoundManager::setVolumeScale(float scale) {
     volumeScale_ = std::clamp(scale, .0f, 1.f);
+}
+
+void SpellSoundManager::loadVisualKitSounds() {
+    visualKitsLoaded_ = true;
+    if (!assets_) return;
+    auto visuals = assets_->loadDBCOptional("SpellVisual.dbc");
+    auto kits = assets_->loadDBCOptional("SpellVisualKit.dbc");
+    auto sounds = assets_->loadDBCOptional("SoundEntries.dbc");
+    // 3.3.5a SpellVisual: ID, PrecastKit 1, CastKit 2, ImpactKit 3; SpellVisualKit field 15 SoundID (Fireball's
+    // precast kit 30 -> 702 "Precast Fire Low", cast kit 38 -> 1484 "Fire Cast", impact kit 286 -> 1507).
+    if (!visuals || !visuals->isLoaded() || visuals->getFieldCount() < 4 ||
+        !kits || !kits->isLoaded() || kits->getFieldCount() < 16 ||
+        !sounds || !sounds->isLoaded() || sounds->getFieldCount() < 24) return;
+    std::unordered_map<uint32_t, uint32_t> kitSound;
+    for (uint32_t r = 0; r < kits->getRecordCount(); ++r)
+        if (const uint32_t snd = kits->getUInt32(r, 15)) kitSound[kits->getUInt32(r, 0)] = snd;
+    const auto soundOf = [&](uint32_t kit) { const auto it = kitSound.find(kit); return it == kitSound.end() ? 0u : it->second; };
+    std::unordered_map<uint32_t, bool> wanted;
+    for (uint32_t r = 0; r < visuals->getRecordCount(); ++r) {
+        const std::array<uint32_t,3> ids{soundOf(visuals->getUInt32(r, 1)), soundOf(visuals->getUInt32(r, 2)), soundOf(visuals->getUInt32(r, 3))};
+        visualKitSounds_[visuals->getUInt32(r, 0)] = ids;
+        for (auto id : ids) if (id) wanted[id] = true;
+    }
+    // SoundEntries fields 3-12 File[0..9], 23 DirectoryBase (the layout ZoneManager reads).
+    for (uint32_t r = 0; r < sounds->getRecordCount(); ++r) {
+        const uint32_t id = sounds->getUInt32(r, 0);
+        if (!wanted.count(id)) continue;
+        const std::string dir = sounds->getString(r, 23);
+        auto& paths = soundEntryPaths_[id];
+        for (uint32_t f = 3; f <= 12; ++f) {
+            std::string name = sounds->getString(r, f);
+            if (!name.empty()) paths.push_back(dir.empty() ? name : dir + "\\" + name);
+        }
+    }
+    LOG_INFO("SpellSoundManager: ", visualKitSounds_.size(), " spell visuals, ", soundEntryPaths_.size(), " kit sounds");
+}
+
+const std::vector<std::string>* SpellSoundManager::visualKitSoundPaths(uint32_t visualId, KitSlot slot) {
+    if (!visualId) return nullptr;
+    if (!visualKitsLoaded_) loadVisualKitSounds();
+    const auto v = visualKitSounds_.find(visualId);
+    if (v == visualKitSounds_.end()) return nullptr;
+    const uint32_t sound = v->second[size_t(slot)];
+    const auto p = sound ? soundEntryPaths_.find(sound) : soundEntryPaths_.end();
+    return p == soundEntryPaths_.end() || p->second.empty() ? nullptr : &p->second;
+}
+
+void SpellSoundManager::playPrecast(MagicSchool school, SpellPower power, uint32_t visualId) {
+    if (const auto* paths = visualKitSoundPaths(visualId, KitSlot::Precast)) {
+        stopPrecast();
+        std::uniform_int_distribution<size_t> pick(0, paths->size() - 1);
+        activePrecastId_ = AudioEngine::instance().playSound2DStoppable((*paths)[pick(gen)], 0.75f * volumeScale_);
+        if (activePrecastId_) return;
+    }
+    // A known visual whose precast kit is silent stays silent; an unknown one keeps the school library.
+    if (visualId && visualKitSounds_.count(visualId)) { stopPrecast(); return; }
+    playPrecast(school, power);
+}
+
+void SpellSoundManager::playCast(MagicSchool school, uint32_t visualId) {
+    stopPrecast();
+    if (const auto* paths = visualKitSoundPaths(visualId, KitSlot::Cast)) {
+        std::uniform_int_distribution<size_t> pick(0, paths->size() - 1);
+        if (AudioEngine::instance().playSound2D((*paths)[pick(gen)], 0.8f * volumeScale_)) return;
+    }
+    // A known visual whose cast kit is silent (Flash Heal) stays silent at the cast, as the client is.
+    if (visualId && visualKitSounds_.count(visualId)) return;
+    playCast(school);
+}
+
+void SpellSoundManager::playImpact(MagicSchool school, SpellPower power, uint32_t visualId) {
+    if (const auto* paths = visualKitSoundPaths(visualId, KitSlot::Impact)) {
+        std::uniform_int_distribution<size_t> pick(0, paths->size() - 1);
+        if (AudioEngine::instance().playSound2D((*paths)[pick(gen)], 0.8f * volumeScale_)) return;
+    }
+    if (visualId && visualKitSounds_.count(visualId)) return; // the original visual has no impact sound
+    playImpact(school, power);
 }
 
 void SpellSoundManager::playPrecast(MagicSchool school, SpellPower power) {

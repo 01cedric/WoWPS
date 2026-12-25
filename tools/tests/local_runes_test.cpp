@@ -32,7 +32,9 @@ static void testCosts() {
     auto bad=dbc({77,3,0,1,100});
     imported=importClientStarterSpells(spells.get(),ranges.get(),casts.get(),durations.get(),nullptr,nullptr,nullptr,nullptr,bad.get());
     assert(!get().unsupportedReason.empty());
-    spell[71]=6;spell[95]=22;spells=dbc(spell);
+    // 3.56: aura 22 at a hostile unit is Curse of the Elements' MOD_RESISTANCE;
+    // SPELL_AURA_PROC_TRIGGER_SPELL_WITH_VALUE (231) at it stays unsupported.
+    spell[71]=6;spell[95]=231;spells=dbc(spell);
     imported=importClientStarterSpells(spells.get(),ranges.get(),casts.get(),durations.get(),nullptr,nullptr,nullptr,nullptr,costs.get());
     assert(get().unsupportedReason.find("Unsupported effect")!=std::string::npos);
     std::cout<<"PASS rune DBC import: authored costs/power gain, missing/malformed rejection, unsupported effects remain blocked\n";
@@ -76,10 +78,17 @@ static void testCodec() {
     Writer cast;writeCast(cast,player);assert(cast.bytes.size()==CastWireBytes);
     LocalRealmPlayer mounted;Reader castRead(cast.bytes.data(),cast.bytes.size());
     assert(readCast(castRead,mounted) && castRead.done() && mounted.mountSpellId==6648);
-    Writer welcome;welcome.u64(1);welcome.u64(2);welcome.u64(player.guid);welcome.u8(100);welcome.u8(1);
+    player.petTalentSpells.assign(kLocalMaxPetTalentSpells,1234);
+    player.petBookSpells.assign(kLocalMaxPetBookSpells,1234);
+    player.petCooldowns.assign(kLocalMaxPetCooldowns,{1234,1000});
+    Writer welcome;welcome.u16(Version);welcome.u64(1);welcome.u64(2);welcome.u64(player.guid);welcome.u8(100);welcome.u8(1);
     writePlayer(welcome,player);writeNetworkVitals(welcome,player);writeAppearance(welcome,player);
     writeCast(welcome,player);welcome.u8(1);
     assert(HeaderSize+welcome.bytes.size()==WelcomeWireBytes && WelcomeWireBytes<=MaxPacket);
+    Writer publicRow;writePlayer(publicRow,player);writeNetworkVitals(publicRow,player);writeAppearance(publicRow,player);
+    assert(publicRow.bytes.size()==PublicPlayerBytes);
+    assert(HeaderSize+SnapshotPrefixBytes+publicRow.bytes.size()<=MaxPacket);
+    assert(HeaderSize+SnapshotPrefixBytes+2*publicRow.bytes.size()>MaxPacket);
     std::cout<<"PASS rune codec: actual save9/owner progress roundtrip, save8 migration, malformed/truncated rejection and MTU bound\n";
 }
 int main(){testCosts();testLifecycle();testCodec();}

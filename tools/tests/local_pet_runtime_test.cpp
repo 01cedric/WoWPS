@@ -12,8 +12,8 @@ using namespace wowee::game;
 
 std::shared_ptr<LocalWorldContent> petContent() {
     auto c=rewardContent();
-    // Creature 30 is a beast in the compiled creature-type table, so the summon
-    // takes the source focus bar; the enemy stays the fixture's own template.
+    // Creature 30 is a beast, but this Effect56 factory creates SUMMON_PET,
+    // not a Hunter pet. The enemy stays the fixture's own template.
     LocalNpcDefinition beast;beast.id=30;beast.name="Owned beast";beast.health=400;beast.damage=20;
     beast.armor=0;beast.xp=0;beast.respawnSeconds=30;c->npcs.push_back(beast);
     LocalSpellDefinition summon;summon.id=2;summon.name="Summon beast";summon.clientSpell=true;
@@ -49,6 +49,41 @@ void keepNpc(LocalGameplay& game,const LocalRealmNpc& seed) {
 }
 
 int main() {
+    // Persisted actor IDs must not collide with another owner's first summon
+    // after loading into a fresh authority. Epochs do not make duplicate GUIDs
+    // legal: targeting, snapshots and retirement are all keyed by GUID.
+    {
+        LocalGameplay initial;initial.useContent(petContent());
+        auto first=petOwner();std::string result,error;
+        assert(initial.execute(first,{LocalAction::CastSpell,0,2},{&first},result));
+        auto saved=initial.pets();saved.front().summonEpoch=0;
+        LocalGameplay loaded;loaded.useContent(petContent());
+        assert(loaded.restorePets(saved,error));
+        auto second=petOwner();second.guid=2;
+        assert(loaded.execute(second,{LocalAction::CastSpell,0,2},{&first,&second},result));
+        assert(loaded.pets().size()==2&&validLocalPets(loaded.pets()));
+        assert(loaded.pets()[0].guid!=loaded.pets()[1].guid);
+        assert(loaded.pets()[0].summonEpoch!=loaded.pets()[1].summonEpoch);
+        std::cout<<"PASS actual restored pet plus second-owner summon has unique GUID and epoch\n";
+    }
+    // Multiple occupied serials must also be skipped after replication, not
+    // only after restorePets. Neither ingestion path renames existing actors.
+    for(bool remote:{false,true}) {
+        LocalGameplay initial;initial.useContent(petContent());
+        auto first=petOwner(),second=petOwner();second.guid=2;
+        std::string result,error;
+        assert(initial.execute(first,{LocalAction::CastSpell,0,2},{&first,&second},result));
+        assert(initial.execute(second,{LocalAction::CastSpell,0,2},{&first,&second},result));
+        const auto saved=initial.pets();
+        LocalGameplay loaded;loaded.useContent(petContent());
+        if(remote)loaded.setRemotePets(saved);
+        else assert(loaded.restorePets(saved,error));
+        auto third=petOwner();third.guid=3;
+        assert(loaded.execute(third,{LocalAction::CastSpell,0,2},{&first,&second,&third},result));
+        assert(loaded.pets().size()==3&&validLocalPets(loaded.pets()));
+        assert(loaded.pets()[0].guid==saved[0].guid&&loaded.pets()[1].guid==saved[1].guid);
+    }
+    std::cout<<"PASS restored and replicated two-pet rosters retain IDs and avoid repeated GUID collisions\n";
     // --- Acquisition through the real cast path -----------------------------
     {
         LocalGameplay game;game.useContent(petContent());
@@ -60,8 +95,8 @@ int main() {
         assert(pet.ownerGuid==p.guid&&pet.entry==30&&pet.summonSpellId==2);
         assert(pet.kind==LocalPetKind::Controlled&&pet.level==p.level);
         assert(pet.maxHealth==400&&pet.health==400);
-        // Source focus pool and system, not the owner's resource.
-        assert(pet.resourceType==2&&pet.maxPower==kLocalPetMaxFocus&&pet.power==kLocalPetMaxFocus);
+        // No pet_levelstats mana row here: preserve the empty mana pool.
+        assert(pet.resourceType==0&&!pet.maxPower&&!pet.power);
         assert(pet.mapId==p.mapId&&pet.instanceId==p.instanceId&&pet.summonEpoch);
         assert(game.controlledPet(p.guid)==&game.pets()[0]);
         assert(game.controlledPet(999)==nullptr);
@@ -90,7 +125,10 @@ int main() {
         LocalGameplay game;game.useContent(petContent());
         auto p=petOwner();std::string result;
         assert(game.execute(p,{LocalAction::CastSpell,0,2},{&p},result));
-        auto drained=game.pets();drained[0].power=0;game.setRemotePets(drained);
+        // Exercise an explicitly replicated focus actor; do not infer a
+        // Hunter identity from the Effect56-created beast template.
+        auto drained=game.pets();drained[0].resourceType=2;
+        drained[0].maxPower=kLocalPetMaxFocus;drained[0].power=0;game.setRemotePets(drained);
         assert(game.pets()[0].power==0);
         // The authority advances at most a quarter second per tick.
         for(int i=0;i<15;++i)game.tick(1.0f,{&p});

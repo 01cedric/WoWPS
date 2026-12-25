@@ -91,6 +91,24 @@ std::vector<std::string> TocFile::getSavedVariablesPerCharacter() const {
     return (it != directives.end()) ? parseVarList(it->second) : std::vector<std::string>{};
 }
 
+std::vector<std::string> TocFile::getRequiredDeps() const {
+    std::vector<std::string> deps;
+    for (const auto& [key, value] : directives) {
+        if (key.compare(0, 3, "Dep") != 0 && key != "RequiredDeps") continue;
+        for (auto& name : parseVarList(value))
+            if (std::find(deps.begin(), deps.end(), name) == deps.end()) deps.push_back(name);
+    }
+    return deps;
+}
+
+bool TocFile::isDefaultDisabled() const {
+    auto it = directives.find("DefaultState");
+    if (it == directives.end()) return false;
+    std::string v = it->second;
+    std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) { return std::tolower(c); });
+    return v.find("disabled") != std::string::npos;
+}
+
 std::optional<TocFile> parseTocFile(const std::string& tocPath) {
     std::ifstream f(tocPath);
     if (!f.is_open()) return std::nullopt;

@@ -188,11 +188,11 @@ bool PostProcessPipeline::initVolumetricResources() {
                                  {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 6}};
     VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     pool.maxSets = 6; pool.poolSizeCount = 2; pool.pPoolSizes = sizes;
-    if (vkCreateDescriptorPool(device, &pool, nullptr, &v.pool) != VK_SUCCESS) return false;
+    if (trackedVkCreateDescriptorPool(device, &pool, nullptr, &v.pool) != VK_SUCCESS) return false;
     VkDescriptorSetLayout layouts[6]{v.setLayout, v.setLayout, v.setLayout, v.setLayout, v.setLayout, v.setLayout};
     VkDescriptorSetAllocateInfo alloc{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     alloc.descriptorPool = v.pool; alloc.descriptorSetCount = 6; alloc.pSetLayouts = layouts;
-    if (vkAllocateDescriptorSets(device, &alloc, v.sets) != VK_SUCCESS) return false;
+    if (trackedVkAllocateDescriptorSets(device, &alloc, v.sets) != VK_SUCCESS) return false;
     for (uint32_t i = 0; i < v.frames; ++i) {
         v.scattering[i] = createImage(device, allocator, v.extent.width, v.extent.height,
             attachment.format, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
@@ -419,10 +419,10 @@ void PostProcessPipeline::renderVolumetricScattering() {
     VkViewport viewport{}; viewport.width = float(v.extent.width); viewport.height = float(v.extent.height); viewport.maxDepth = 1.0f;
     VkRect2D scissor{}; scissor.extent = v.extent;
     vkCmdSetViewport(currentCmd_, 0, 1, &viewport); vkCmdSetScissor(currentCmd_, 0, 1, &scissor);
-    vkCmdBindPipeline(currentCmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, v.pipeline);
-    vkCmdBindDescriptorSets(currentCmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, v.pipelineLayout,
+    countedCmdBindPipeline(currentCmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, v.pipeline);
+    countedCmdBindDescriptorSets(currentCmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, v.pipelineLayout,
         0, 1, &v.sets[fi * 3], 0, nullptr);
-    vkCmdDraw(currentCmd_, 3, 1, 0, 0);
+    countedCmdDraw(currentCmd_, 3, 1, 0, 0);
     vkCmdEndRenderPass(currentCmd_);
     // The outgoing render-pass dependency makes low-resolution writes visible
     // to reconstruction; the same dependency exposes resolve writes to denoise.
@@ -434,10 +434,10 @@ void PostProcessPipeline::renderVolumetricScattering() {
     scissor.extent = fxaa_.sceneExtent;
     vkCmdSetViewport(currentCmd_, 0, 1, &viewport);
     vkCmdSetScissor(currentCmd_, 0, 1, &scissor);
-    vkCmdBindPipeline(currentCmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, v.resolvePipeline);
-    vkCmdBindDescriptorSets(currentCmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, v.pipelineLayout,
+    countedCmdBindPipeline(currentCmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, v.resolvePipeline);
+    countedCmdBindDescriptorSets(currentCmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, v.pipelineLayout,
         0, 1, &v.sets[fi * 3 + 1], 0, nullptr);
-    vkCmdDraw(currentCmd_, 3, 1, 0, 0);
+    countedCmdDraw(currentCmd_, 3, 1, 0, 0);
     vkCmdEndRenderPass(currentCmd_);
     v.rendered = true;
 }
@@ -470,10 +470,10 @@ void PostProcessPipeline::compositeVolumetricScattering() {
     VkRect2D scissor{}; scissor.extent = fxaa_.sceneExtent;
     vkCmdSetViewport(currentCmd_,0,1,&viewport);
     vkCmdSetScissor(currentCmd_,0,1,&scissor);
-    vkCmdBindPipeline(currentCmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, v.debug ? v.debugPipeline : v.fogEnabled && v.fogIntensity > 0.0f ? v.fogCompositePipeline : v.compositePipeline);
-    vkCmdBindDescriptorSets(currentCmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, v.pipelineLayout,
+    countedCmdBindPipeline(currentCmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, v.debug ? v.debugPipeline : v.fogEnabled && v.fogIntensity > 0.0f ? v.fogCompositePipeline : v.compositePipeline);
+    countedCmdBindDescriptorSets(currentCmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, v.pipelineLayout,
         0, 1, &v.sets[fi * 3 + 2], 0, nullptr);
-    vkCmdDraw(currentCmd_, 3, 1, 0, 0);
+    countedCmdDraw(currentCmd_, 3, 1, 0, 0);
     vkCmdEndRenderPass(currentCmd_);
     // The outgoing dependency exposes the updated color to FXAA sampling.
 }

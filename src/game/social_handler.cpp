@@ -1,3 +1,10 @@
+#include "game/client_request_packets.hpp"
+#include "game/notice_packets.hpp"
+#include "game/movement_packets.hpp"
+#include "game/session_packets.hpp"
+#include "game/local_instance_content.hpp"
+#include "game/wotlk_misc_packets.hpp"
+#include "game/local_realm.hpp"
 #include "game/group_defines.hpp"
 #include "core/local_time.hpp"
 #include "game/item_text.hpp"
@@ -10,6 +17,7 @@
 #include "game/packet_parsers.hpp"
 #include "game/update_field_table.hpp"
 #include "game/opcode_table.hpp"
+#include "game/framexml_notice_events.hpp"
 #include "audio/audio_coordinator.hpp"
 #include "audio/ui_sound_manager.hpp"
 #include "network/world_socket.hpp"
@@ -479,8 +487,8 @@ void SocialHandler::registerOpcodes(DispatchTable& table) {
         if (owner_.getState() == WorldState::IN_WORLD) handleWho(packet);
     };
     table[Opcode::SMSG_WHOIS] = [this](network::Packet& packet) {
-        if (packet.getReadPos() < packet.getSize()) {
-            std::string whoisText = packet.readString();
+        // AC WorldSession::HandleWhoisOpcode: data << msg (parseStringNotice).
+        if (std::string whoisText; parseStringNotice(packet, whoisText)) {
             if (!whoisText.empty()) {
                 std::string line;
                 for (char c : whoisText) {
@@ -520,6 +528,8 @@ void SocialHandler::registerOpcodes(DispatchTable& table) {
 
     // ---- Logout ----
     table[Opcode::SMSG_LOGOUT_RESPONSE] = [this](network::Packet& packet) { handleLogoutResponse(packet); };
+    // AC-layout: SMSG_LOGOUT_COMPLETE - AzerothCore 4e80596 WorldPackets::Character::LogoutComplete::Write
+    // returns the empty packet; handleLogoutComplete reads nothing.
     table[Opcode::SMSG_LOGOUT_COMPLETE] = [this](network::Packet& packet) { handleLogoutComplete(packet); };
 
     // ---- Inspect ----
@@ -553,6 +563,8 @@ void SocialHandler::registerOpcodes(DispatchTable& table) {
     table[Opcode::SMSG_GROUP_INVITE] = [this](network::Packet& packet) { handleGroupInvite(packet); };
     table[Opcode::SMSG_GROUP_DECLINE] = [this](network::Packet& packet) { handleGroupDecline(packet); };
     table[Opcode::SMSG_GROUP_LIST] = [this](network::Packet& packet) { handleGroupList(packet); };
+    // AC-layout: SMSG_GROUP_DESTROYED - AzerothCore 4e80596 Group::ForcedDisband sends
+    // `data.Initialize(SMSG_GROUP_DESTROYED, 0)`, no body; nothing is read.
     table[Opcode::SMSG_GROUP_DESTROYED] = [this](network::Packet& /*packet*/) {
         partyData.members.clear();
         partyData.memberCount = 0;
@@ -567,6 +579,8 @@ void SocialHandler::registerOpcodes(DispatchTable& table) {
     table[Opcode::SMSG_GROUP_CANCEL] = [this](network::Packet& /*packet*/) {
         owner_.addSystemChatMessage("Group invite cancelled.");
     };
+    // AC-layout: SMSG_GROUP_UNINVITE - AzerothCore 4e80596 Group::RemoveMember sends
+    // `data.Initialize(SMSG_GROUP_UNINVITE, 0)`, no body; handleGroupUninvite reads nothing.
     table[Opcode::SMSG_GROUP_UNINVITE] = [this](network::Packet& packet) { handleGroupUninvite(packet); };
     table[Opcode::SMSG_PARTY_COMMAND_RESULT] = [this](network::Packet& packet) { handlePartyCommandResult(packet); };
     table[Opcode::SMSG_PARTY_MEMBER_STATS] = [this](network::Packet& packet) { handlePartyMemberStats(packet, false); };
@@ -597,9 +611,9 @@ void SocialHandler::registerOpcodes(DispatchTable& table) {
             owner_.addonEventCallbackRef()("READY_CHECK", {readyCheckInitiator_});
     };
     table[Opcode::MSG_RAID_READY_CHECK_CONFIRM] = [this](network::Packet& packet) {
-        if (!packet.hasRemaining(9)) { packet.skipAll(); return; }
-        uint64_t respGuid = packet.readUInt64();
-        uint8_t  isReady  = packet.readUInt8();
+        // AC HandleRaidReadyCheckOpcode / Group::OfflineReadyCheck: GetGUID, uint8 state.
+        uint64_t respGuid = 0; uint8_t isReady = 0;
+        if (!parseGuidByteNotice(packet, respGuid, isReady)) { packet.skipAll(); return; }
         if (isReady) ++readyCheckReadyCount_; else ++readyCheckNotReadyCount_;
         auto nit = owner_.getPlayerNameCache().find(respGuid);
         std::string rname;
@@ -642,8 +656,11 @@ void SocialHandler::registerOpcodes(DispatchTable& table) {
 
     // ---- Duels ----
     table[Opcode::SMSG_DUEL_REQUESTED] = [this](network::Packet& packet) { handleDuelRequested(packet); };
+    // reviewed: AC Player::DuelComplete writes uint8 (1 unless interrupted), read by handleDuelComplete.
     table[Opcode::SMSG_DUEL_COMPLETE] = [this](network::Packet& packet) { handleDuelComplete(packet); };
+    // reviewed: AC Player::DuelComplete writes uint8 (0 won, 1 fled), opponent name, own name - handleDuelWinner's order.
     table[Opcode::SMSG_DUEL_WINNER] = [this](network::Packet& packet) { handleDuelWinner(packet); };
+    // reviewed: AC Player::CheckDuelDistance sends SMSG_DUEL_OUTOFBOUNDS with no body.
     table[Opcode::SMSG_DUEL_OUTOFBOUNDS] = [this](network::Packet& /*packet*/) {
         owner_.addUIError("You are out of the duel area!");
         owner_.raiseUiError("You are out of the duel area!");
@@ -651,11 +668,13 @@ void SocialHandler::registerOpcodes(DispatchTable& table) {
         // pair; the message alone says it once and never counts.
         if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("DUEL_OUTOFBOUNDS", {});
     };
+    // reviewed: AC Player::CheckDuelDistance sends SMSG_DUEL_INBOUNDS with no body.
     table[Opcode::SMSG_DUEL_INBOUNDS] = [this](network::Packet& /*packet*/) {
         // Stops that countdown. Handled as a no-op before, so a duellist who
         // stepped back inside kept a timer that was no longer true.
         if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("DUEL_INBOUNDS", {});
     };
+    // reviewed: AC Player::SendDuelCountdown writes uint32 counter (3000, milliseconds).
     table[Opcode::SMSG_DUEL_COUNTDOWN] = [this](network::Packet& packet) {
         if (packet.hasRemaining(4)) {
             uint32_t ms = packet.readUInt32();
@@ -663,6 +682,7 @@ void SocialHandler::registerOpcodes(DispatchTable& table) {
             duelCountdownStartedAt_ = std::chrono::steady_clock::now();
         }
     };
+    // reviewed: AC Unit::Kill writes ObjectGuid killer, ObjectGuid victim (two uint64s).
     table[Opcode::SMSG_PARTYKILLLOG] = [this](network::Packet& packet) {
         if (!packet.hasRemaining(16)) return;
         uint64_t killerGuid = packet.readUInt64();
@@ -733,23 +753,58 @@ void SocialHandler::registerOpcodes(DispatchTable& table) {
     table[Opcode::SMSG_REMOVED_FROM_PVP_QUEUE] = [this](network::Packet& /*packet*/) {
         owner_.addSystemChatMessage("You have been removed from the PvP queue.");
     };
-    table[Opcode::SMSG_GROUP_JOINED_BATTLEGROUND] = [this](network::Packet& /*packet*/) {
-        owner_.addSystemChatMessage("Your group has joined the battleground.");
+    table[Opcode::SMSG_GROUP_JOINED_BATTLEGROUND] = [this](network::Packet& packet) {
+        // 4.1644: AC BuildGroupJoinedBattlegroundPacket writes an int32
+        // GroupJoinBattlegroundResult - a positive BattlemasterList id on
+        // success, 0/negative for the refusals (SharedDefines.h), plus a
+        // uint64 guid for -11/-12. Every refusal used to read as "joined".
+        if (isPreWotlk() || !packet.hasRemaining(4)) {
+            owner_.addSystemChatMessage("Your group has joined the battleground.");
+            packet.skipAll();
+            return;
+        }
+        const int32_t result = static_cast<int32_t>(packet.readUInt32());
+        if (result > 0) {
+            owner_.addSystemChatMessage("Your group has joined the battleground queue.");
+            return;
+        }
+        const char* msg = nullptr;
+        switch (result) {
+            case 0:   msg = "Your group has joined a battleground queue, but you are not eligible."; break;
+            case -1:  break;  // ERR_BATTLEGROUND_NONE: nothing shown
+            case -2:  msg = "You cannot join the battleground yet because you or one of your party members is flagged as a Deserter."; break;
+            case -3:  msg = "Incorrect party size for this arena."; break;
+            case -4:  msg = "You can only be queued for 2 battles at once."; break;
+            case -5:  msg = "You cannot queue for a rated match while queued for other battles."; break;
+            case -6:  msg = "You cannot queue for another battle while queued for a rated arena match."; break;
+            case -7:  msg = "Your team has left the arena queue."; break;
+            case -8:  msg = "You can't do that in a battleground."; break;
+            case -10: msg = "Cannot join the queue unless all members of your party are in the same battleground level range."; break;
+            case -11: msg = "A party member was unavailable to join the queue."; break;
+            case -12: msg = "Join as a group failed."; break;
+            case -13: msg = "You cannot queue for a battleground or arena while using the dungeon system."; break;
+            case -14: msg = "Can't do that while in a Random Battleground queue."; break;
+            case -15: msg = "Can't queue for Random Battleground while in another Battleground queue."; break;
+            default:  msg = "Your group could not join the battleground queue."; break;
+        }
+        if ((result == -11 || result == -12) && packet.hasRemaining(8)) packet.readUInt64();
+        if (msg) {
+            owner_.addUIError(msg);
+            owner_.addSystemChatMessage(msg);
+        }
     };
     table[Opcode::SMSG_JOINED_BATTLEGROUND_QUEUE] = [this](network::Packet& /*packet*/) {
         owner_.addSystemChatMessage("You have joined the battleground queue.");
     };
     table[Opcode::SMSG_BATTLEGROUND_PLAYER_JOINED] = [this](network::Packet& packet) {
-        if (packet.hasRemaining(8)) {
-            uint64_t guid = packet.readUInt64();
+        if (uint64_t guid = 0; parseGuidNotice(packet, guid)) {   // 4.1892 session_packets.cpp
             auto it = owner_.getPlayerNameCache().find(guid);
             if (it != owner_.getPlayerNameCache().end() && !it->second.empty())
                 owner_.addSystemChatMessage(it->second + " has entered the battleground.");
         }
     };
     table[Opcode::SMSG_BATTLEGROUND_PLAYER_LEFT] = [this](network::Packet& packet) {
-        if (packet.hasRemaining(8)) {
-            uint64_t guid = packet.readUInt64();
+        if (uint64_t guid = 0; parseGuidNotice(packet, guid)) {   // 4.1892 session_packets.cpp
             auto it = owner_.getPlayerNameCache().find(guid);
             if (it != owner_.getPlayerNameCache().end() && !it->second.empty())
                 owner_.addSystemChatMessage(it->second + " has left the battleground.");
@@ -757,9 +812,29 @@ void SocialHandler::registerOpcodes(DispatchTable& table) {
     };
 
     // ---- Instance ----
+    // AC-layout: SMSG_INSTANCE_DIFFICULTY - AzerothCore 4e80596 Player::SendInitialPacketsBeforeAddToMap
+    // writes uint32 difficulty, uint32 dynamic-heroic flag; handleInstanceDifficulty reads those two words
+    // and, with nothing after them, stops (MSG_SET_DUNGEON_DIFFICULTY's third word is the other path).
     for (auto op : { Opcode::SMSG_INSTANCE_DIFFICULTY, Opcode::MSG_SET_DUNGEON_DIFFICULTY }) {
         table[op] = [this](network::Packet& packet) { handleInstanceDifficulty(packet); };
     }
+    // AzerothCore answers a raid difficulty change (and sends it on login and
+    // on joining a group) with WorldPackets::Instance::SetRaidDifficulty:
+    // difficulty, an unused uint32, isInGroup. Nothing was registered for it, so
+    // GetRaidDifficulty answered with the dungeon setting.
+    table[Opcode::MSG_SET_RAID_DIFFICULTY] = [this](network::Packet& packet) {
+        if (packet.hasRemaining(4)) {
+            const uint32_t difficulty = packet.readUInt32();
+            const bool changed = !serverRaidDifficultyKnown_ || serverRaidDifficulty_ != difficulty;
+            serverRaidDifficulty_ = difficulty;
+            serverRaidDifficultyKnown_ = true;
+            if (changed && owner_.addonEventCallbackRef()) {
+                owner_.addonEventCallbackRef()("PLAYER_DIFFICULTY_CHANGED", {});
+                owner_.addonEventCallbackRef()("UPDATE_INSTANCE_INFO", {});
+            }
+        }
+        packet.skipAll();
+    };
 
     // ---- Guild / RAF / PvP AFK (moved from GameHandler) ----
     table[Opcode::SMSG_GUILD_DECLINE] = [this](network::Packet& packet) {
@@ -773,6 +848,35 @@ void SocialHandler::registerOpcodes(DispatchTable& table) {
         packet.skipAll();
     };
     table[Opcode::SMSG_REFER_A_FRIEND_FAILURE] = [this](network::Packet& packet) {
+        // 4.1644: AC ReferAFriendHandler writes uint32 ReferAFriendError
+        // (Player.h) and, for NOT_IN_GROUP (9), the target's name. The old
+        // table did not follow that enum.
+        if (!isPreWotlk() && packet.hasRemaining(4)) {
+            const uint32_t reason = packet.readUInt32();
+            std::string name = (reason == 9 && packet.hasData()) ? packet.readString() : std::string();
+            const char* msg = "Recruit-A-Friend failed.";
+            switch (reason) {
+                case 0x01: msg = "You were not referred by that player."; break;
+                case 0x02: msg = "Target's level is too high."; break;
+                case 0x03: msg = "You have not earned enough levels to grant."; break;
+                case 0x04: msg = "That player is too far away."; break;
+                case 0x05: msg = "That player is of the other faction."; break;
+                case 0x06: msg = "You cannot do that right now."; break;
+                case 0x07: msg = "That player has reached the maximum grantable level."; break;
+                case 0x08: msg = "You have no target."; break;
+                case 0x09: msg = nullptr; break;
+                case 0x0A: msg = "That player is too high to summon."; break;
+                case 0x0B: msg = "Summon is on cooldown."; break;
+                case 0x0C: msg = "That player's account does not have the expansion."; break;
+                case 0x0D: msg = "That player is offline."; break;
+                default: break;
+            }
+            owner_.addSystemChatMessage(msg ? std::string("Recruit-A-Friend: ") + msg
+                : "Recruit-A-Friend: " + (name.empty() ? std::string("That player") : name) +
+                  " is not in your party.");
+            packet.skipAll();
+            return;
+        }
         if (packet.hasRemaining(4)) {
             uint32_t reason = packet.readUInt32();
             static const char* kRafErrors[] = {
@@ -801,16 +905,59 @@ void SocialHandler::registerOpcodes(DispatchTable& table) {
         }
         packet.skipAll();
     };
-    table[Opcode::SMSG_INSTANCE_SAVE_CREATED] = [this](network::Packet& /*packet*/) {
+    table[Opcode::SMSG_INSTANCE_SAVE_CREATED] = [this](network::Packet& packet) {
+        // AC InstanceMap::PermBindAllPlayers writes uint32 0, which was left unread.
+        uint32_t unused = 0;
+        (void)parseU32Notice(packet, unused);
         owner_.addSystemChatMessage("You are now saved to this instance.");
     };
     table[Opcode::SMSG_RAID_INSTANCE_MESSAGE] = [this](network::Packet& packet) {
+        const size_t start = packet.getReadPos();
         if (!packet.hasRemaining(12)) return;
         uint32_t msgType = packet.readUInt32();
         uint32_t mapId   = packet.readUInt32();
         packet.readUInt32(); // diff
         std::string mapLabel = owner_.getMapName(mapId);
         if (mapLabel.empty()) mapLabel = "instance #" + std::to_string(mapId);
+        if (isActiveExpansion("wotlk")) {
+            // read whole by parseRaidInstanceMessage (the welcome's locked / extended bytes included).
+            packet.setReadPos(start);
+            RaidInstanceMessageData m;
+            if (!parseRaidInstanceMessage(packet, m)) return;
+            // AzerothCore's Player::SendRaidReset: type, map, difficulty and
+            // the seconds to the reset always, then for RAID_INSTANCE_WELCOME the
+            // locked and extended bytes. The types are 1 hours, 2 minutes, 3
+            // minutes with the "leave the zone" warning, 4 welcome (5 expired is
+            // never sent). The branch below read 1 as minutes, 2 as "saved" and 3
+            // as the welcome, so the hour warning came out in minutes and the
+            // welcome, sent on every raid entry, was never shown.
+            const uint32_t secs = m.seconds;
+            const std::string mins = std::to_string(std::max<uint32_t>(1u, secs / 60));
+            switch (msgType) {
+                case 1: owner_.addSystemChatMessage("WARNING! " + mapLabel + " is scheduled to reset in " +
+                                                    std::to_string(std::max<uint32_t>(1u, secs / 3600)) + " hour(s)."); break;
+                case 2: owner_.addSystemChatMessage("WARNING! " + mapLabel + " is scheduled to reset in " + mins + " minute(s)!"); break;
+                case 3: owner_.addSystemChatMessage("WARNING! " + mapLabel + " is scheduled to reset in " + mins +
+                                                    " minute(s). Please exit the zone or you will be returned to your bind location!"); break;
+                case 4: {
+                    // AC writes the locked and extended bytes after the seconds for the welcome; the original
+                    // client raises RAID_INSTANCE_WELCOME with them and UIParent prints the matching text.
+                    if (owner_.addonEventCallbackRef()) {
+                        const auto e = raidInstanceWelcomeEvent(mapLabel, secs, m.locked != 0, m.extended != 0);
+                        owner_.fireAddonEvent(e.name, e.args);
+                        break;
+                    }
+                    const uint32_t days = secs / 86400, hours = (secs % 86400) / 3600;
+                    std::string when = days ? std::to_string(days) + " day(s)" : std::to_string(std::max<uint32_t>(1u, hours)) + " hour(s)";
+                    if (days && hours) when += " " + std::to_string(hours) + " hour(s)";
+                    owner_.addSystemChatMessage("Welcome to " + mapLabel + ". This raid instance is scheduled to reset in " + when + ".");
+                    break;
+                }
+                default: break;
+            }
+            packet.skipAll();
+            return;
+        }
         if (msgType == 1 && packet.hasRemaining(4)) {
             uint32_t timeLeft = packet.readUInt32();
             owner_.addSystemChatMessage(mapLabel + " will reset in " + std::to_string(timeLeft / 60) + " minute(s).");
@@ -821,8 +968,8 @@ void SocialHandler::registerOpcodes(DispatchTable& table) {
         }
     };
     table[Opcode::SMSG_INSTANCE_RESET] = [this](network::Packet& packet) {
-        if (!packet.hasRemaining(4)) return;
-        uint32_t mapId = packet.readUInt32();
+        uint32_t mapId = 0;   // 4.1894 AC WorldPackets::Instance::InstanceReset::Write: MapId
+        if (!parseU32Notice(packet, mapId)) return;
         auto it = std::remove_if(instanceLockouts_.begin(), instanceLockouts_.end(),
             [mapId](const InstanceLockout& lo){ return lo.mapId == mapId; });
         instanceLockouts_.erase(it, instanceLockouts_.end());
@@ -832,13 +979,32 @@ void SocialHandler::registerOpcodes(DispatchTable& table) {
     };
     table[Opcode::SMSG_INSTANCE_RESET_FAILED] = [this](network::Packet& packet) {
         if (!packet.hasRemaining(8)) return;
-        uint32_t mapId  = packet.readUInt32();
-        uint32_t reason = packet.readUInt32();
-        static const char* resetFailReasons[] = {
-            "Not max level.", "Offline party members.", "Party members inside.",
-            "Party members changing zone.", "Heroic difficulty only."
-        };
-        const char* reasonMsg = (reason < 5) ? resetFailReasons[reason] : "Unknown reason.";
+        uint32_t mapId  = 0;
+        uint32_t reason = 0;
+        const char* reasonMsg = "Unknown reason.";
+        if (isActiveExpansion("wotlk")) {
+            // AzerothCore's InstanceResetFailed writes the reason first and
+            // the map second, and its reasons are 0 players still inside, 1 players
+            // offline, 2 players zoning. Read map first, the map id came out as 0-2
+            // and the reason as the map, so every refusal named no instance and
+            // said "Unknown reason".
+            reason = packet.readUInt32();
+            mapId  = packet.readUInt32();
+            static const char* kAcReasons[] = {
+                "There are players still inside the instance.",
+                "There are players offline in your party.",
+                "There are players in your party attempting to zone into an instance.",
+            };
+            if (reason < 3) reasonMsg = kAcReasons[reason];
+        } else {
+            mapId  = packet.readUInt32();
+            reason = packet.readUInt32();
+            static const char* resetFailReasons[] = {
+                "Not max level.", "Offline party members.", "Party members inside.",
+                "Party members changing zone.", "Heroic difficulty only."
+            };
+            reasonMsg = (reason < 5) ? resetFailReasons[reason] : "Unknown reason.";
+        }
         std::string mapLabel = owner_.getMapName(mapId);
         if (mapLabel.empty()) mapLabel = "instance #" + std::to_string(mapId);
         owner_.addUIError("Cannot reset " + mapLabel + ": " + reasonMsg);
@@ -854,10 +1020,11 @@ void SocialHandler::registerOpcodes(DispatchTable& table) {
         // running against the nine the server sends. It also answered on the
         // player's behalf - always accept - which is the one thing this packet
         // is asking them.
-        if (!packet.hasRemaining(9)) { packet.skipAll(); return; }
-        const uint32_t timerMs = packet.readUInt32();
-        const uint32_t completedMask = packet.readUInt32();
-        const uint8_t previouslySaved = packet.readUInt8();
+        InstanceLockWarningData lw;   // 4.1894 AC InstanceMap::AddPlayerToMap (notice_packets.cpp)
+        if (!parseInstanceLockWarning(packet, lw)) { packet.skipAll(); return; }
+        const uint32_t timerMs = lw.timerMs;
+        const uint32_t completedMask = lw.completedMask;
+        const uint8_t previouslySaved = lw.extending;
 
         instanceLock_.active = true;
         instanceLock_.secondsLeft = static_cast<float>(timerMs) / 1000.0f;
@@ -884,6 +1051,8 @@ void SocialHandler::registerOpcodes(DispatchTable& table) {
     table[Opcode::SMSG_LFG_PLAYER_REWARD] = [this](network::Packet& packet) { handleLfgPlayerReward(packet); };
     table[Opcode::SMSG_LFG_BOOT_PROPOSAL_UPDATE] = [this](network::Packet& packet) { handleLfgBootProposalUpdate(packet); };
     table[Opcode::SMSG_LFG_TELEPORT_DENIED] = [this](network::Packet& packet) { handleLfgTeleportDenied(packet); };
+    // AC-layout: SMSG_LFG_DISABLED - AzerothCore 4e80596 WorldSession::SendLfgDisabled writes
+    // `WorldPacket data(SMSG_LFG_DISABLED, 0)`, no body; nothing is read.
     table[Opcode::SMSG_LFG_DISABLED] = [this](network::Packet& /*packet*/) {
         owner_.addSystemChatMessage("The Dungeon Finder is currently disabled.");
     };
@@ -896,8 +1065,8 @@ void SocialHandler::registerOpcodes(DispatchTable& table) {
         // The entry packs both halves the way LFGDungeonData::Entry builds it:
         // id in the low twenty-four bits, type in the top eight.
         uint32_t dungeonId = 0, typeId = 0;
-        if (packet.hasRemaining(4)) {
-            const uint32_t entry = packet.readUInt32();
+        // AC WorldSession::SendLfgOfferContinue: uint32 dungeonEntry (parseU32Notice).
+        if (uint32_t entry = 0; parseU32Notice(packet, entry)) {
             dungeonId = entry & 0x00FFFFFFu;
             typeId    = (entry >> 24) & 0xFFu;
         }
@@ -911,10 +1080,11 @@ void SocialHandler::registerOpcodes(DispatchTable& table) {
         }
     };
     table[Opcode::SMSG_LFG_ROLE_CHOSEN] = [this](network::Packet& packet) {
-        if (!packet.hasRemaining(13)) { packet.skipAll(); return; }
-        uint64_t roleGuid = packet.readUInt64();
-        uint8_t  ready    = packet.readUInt8();
-        uint32_t roles    = packet.readUInt32();
+        LfgRoleChosenData rc;   // 4.1894 AC WorldSession::SendLfgRoleChosen (notice_packets.cpp)
+        if (!parseLfgRoleChosen(packet, rc)) { packet.skipAll(); return; }
+        const uint64_t roleGuid = rc.guid;
+        const uint8_t  ready    = rc.ready ? 1 : 0;
+        const uint32_t roles    = rc.roles;
         std::string roleName;
         if (roles & 0x02) roleName += "Tank ";
         if (roles & 0x04) roleName += "Healer ";
@@ -949,22 +1119,33 @@ void SocialHandler::registerOpcodes(DispatchTable& table) {
     table[Opcode::SMSG_LFG_PLAYER_INFO] = [this](network::Packet& packet) {
         handleLfgPlayerInfo(packet);
     };
-    for (auto op : { Opcode::SMSG_LFG_UPDATE_SEARCH, Opcode::SMSG_UPDATE_LFG_LIST,
-                     Opcode::SMSG_LFG_PARTY_INFO }) {
-        table[op] = [](network::Packet& packet) { packet.skipAll(); };
-    }
+    // the three that were skipped: the party's locks and the raid browser.
+    table[Opcode::SMSG_LFG_PARTY_INFO] = [this](network::Packet& packet) { handleLfgPartyInfo(packet); };
+    table[Opcode::SMSG_UPDATE_LFG_LIST] = [this](network::Packet& packet) { handleUpdateLfgList(packet); };
+    // WorldSession::SendLfgLfrList: uint8 "in the raid browser's search list". The browse frame re-reads its state on
+    // LFG_UPDATE, as the dungeon finder does.
+    table[Opcode::SMSG_LFG_UPDATE_SEARCH] = [this](network::Packet& packet) {
+        uint8_t update = 0;   // 4.1894 AC WorldSession::SendLfgUpdateSearch: uint8 update (parseU8Notice)
+        if (!parseU8Notice(packet, update)) { packet.skipAll(); return; }
+        lfrSearching_ = update != 0;
+        if (!lfrSearching_) { lfrPlayers_.clear(); lfrGroups_.clear(); }
+        packet.skipAll();
+        if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("LFG_UPDATE", {});
+    };
     table[Opcode::SMSG_OPEN_LFG_DUNGEON_FINDER] = [this](network::Packet& packet) {
         packet.skipAll();
         if (owner_.openLfgCallbackRef()) owner_.openLfgCallbackRef()();
     };
 
     // ---- Arena ----
+    // reviewed: AC WorldSession::SendArenaTeamCommandResult writes uint32 action, team, player, uint32 error.
     table[Opcode::SMSG_ARENA_TEAM_COMMAND_RESULT] = [this](network::Packet& packet) { handleArenaTeamCommandResult(packet); };
     table[Opcode::SMSG_ARENA_TEAM_QUERY_RESPONSE] = [this](network::Packet& packet) { handleArenaTeamQueryResponse(packet); };
     table[Opcode::SMSG_ARENA_TEAM_ROSTER] = [this](network::Packet& packet) { handleArenaTeamRoster(packet); };
     table[Opcode::SMSG_ARENA_TEAM_INVITE] = [this](network::Packet& packet) { handleArenaTeamInvite(packet); };
     table[Opcode::SMSG_ARENA_TEAM_EVENT] = [this](network::Packet& packet) { handleArenaTeamEvent(packet); };
     table[Opcode::SMSG_ARENA_TEAM_STATS] = [this](network::Packet& packet) { handleArenaTeamStats(packet); };
+    // reviewed: AC WorldSession::SendNotInArenaTeamPacket writes uint32 0, uint8 team type - handleArenaError's order.
     table[Opcode::SMSG_ARENA_ERROR] = [this](network::Packet& packet) { handleArenaError(packet); };
     table[Opcode::MSG_PVP_LOG_DATA] = [this](network::Packet& packet) { handlePvpLogData(packet); };
 
@@ -1035,6 +1216,11 @@ void SocialHandler::requestInspectHonorData(uint64_t guid) {
     network::Packet pkt(static_cast<uint16_t>(wire));
     pkt.writeUInt64(guid);
     owner_.getSocket()->send(pkt);
+    // the inspected player's arena teams: the MSG_INSPECT_ARENA_TEAMS reader below this handler only ever
+    // fires as AzerothCore's answer to this request (ArenaTeamHandler.cpp HandleInspectArenaTeamsOpcode reads the
+    // guid and calls ArenaTeam::Inspect for each team the player is in).
+    const uint32_t arenaWire = wireOpcode(Opcode::MSG_INSPECT_ARENA_TEAMS);
+    if (arenaWire != 0xFFFF) owner_.getSocket()->send(wotlk_misc::buildGuid(static_cast<uint16_t>(arenaWire), guid));
 }
 
 void SocialHandler::inspectUnit(uint64_t guid) {
@@ -1063,6 +1249,42 @@ void SocialHandler::inspectUnit(uint64_t guid) {
     LOG_INFO("Sent inspect request for player: ", name, " (GUID: 0x", std::hex, guid, std::dec, ")");
 }
 
+void SocialHandler::applyLocalInspect(uint64_t guid,const std::string& name,uint8_t classId,const std::array<uint32_t,19>& items,
+                                      const LocalInspectView* talents) {
+    owner_.cacheInspectedPlayerEquipment(guid,items);
+    inspectResult_=InspectResult{};inspectResult_.guid=guid;inspectResult_.playerName=name;inspectResult_.classId=classId;inspectResult_.itemEntries=items;
+    // P20 the realm's answer to CMSG_INSPECT (Player::BuildPlayerTalentsInfoData), read as handleInspectResults reads the
+    // WoW packet: the active group's talents (rank 1..5) and their count, the unspent points, the group count and index.
+    if(talents&&talents->guid==guid) {
+        inspectResult_.unspentTalents=talents->unspentTalents;inspectResult_.hasTalentData=true;
+        inspectResult_.talentGroups=talents->groupCount;inspectResult_.activeTalentGroup=talents->activeGroup;
+        if(talents->activeGroup<talents->talents.size())for(const auto& [id,rank]:talents->talents[talents->activeGroup]){inspectResult_.talentRanks[id]=rank;++inspectResult_.totalTalents;}
+        // P20 LAN267 MSG_INSPECT_HONOR_STATS and MSG_INSPECT_ARENA_TEAMS from the same answer, read as their handlers read
+        // the WoW packets (the honour byte, PLAYER_FIELD_KILLS' halves, ArenaTeam::Inspect's slot -> 2/3/5; the name from
+        // the teams this client knows).
+        inspectResult_.honorRank=talents->honorByte;inspectResult_.honorTodayKills=talents->todayKills;inspectResult_.honorYesterdayKills=talents->yesterdayKills;
+        inspectResult_.honorTodayContribution=talents->todayContribution;inspectResult_.honorYesterdayContribution=talents->yesterdayContribution;
+        inspectResult_.honorLifetimeKills=talents->lifetimeKills;inspectResult_.hasHonorData=true;
+        for(const auto& t:talents->arenaTeams){InspectArenaTeam team;team.teamId=t.teamId;team.rating=t.rating;team.seasonGames=t.seasonGames;
+            team.seasonWins=t.seasonWins;team.playerGames=t.playerGames;team.personalRating=t.personalRating;team.type=t.slot==0?2:t.slot==1?3:5;
+            for(const auto& s:getArenaTeamStats())if(s.teamId==t.teamId){team.name=s.teamName;break;}
+            inspectResult_.arenaTeams.push_back(std::move(team));}
+    }
+    if(auto& cb=owner_.addonEventCallbackRef()) {
+        char guidBuf[32];snprintf(guidBuf,sizeof(guidBuf),"0x%016llX",(unsigned long long)guid);
+        cb("INSPECT_READY",{guidBuf});
+        if(inspectResult_.hasHonorData)cb("INSPECT_HONOR_UPDATE",{});
+        const std::string unit=owner_.guidToUnitId(guid);
+        if(!unit.empty())cb("UNIT_INVENTORY_CHANGED",{unit});
+    }
+}
+
+// AC-layout: SMSG_INSPECT_TALENT - AzerothCore 4e80596 WorldSession::HandleInspectOpcode: packed guid,
+// Player::BuildPlayerTalentsInfoData (uint32 unspent, uint8 spec count, uint8 active spec, per spec { uint8 n,
+// n x { uint32 talent, uint8 rank }, uint8 glyph count, count x uint16 glyph }) - or uint32 0, uint8 0, uint8 0
+// when talent inspecting is off - then Player::BuildEnchantmentsInfoData (uint32 slot mask, per used slot
+// { uint32 entry, uint16 enchant mask, a uint16 per set bit, int16 random property, packed creator guid,
+// uint32 suffix factor }). The WotLK path at the end of this function reads exactly that.
 void SocialHandler::handleInspectResults(network::Packet& packet) {
     if (isActiveExpansion("tbc") && packet.getOpcode() == wireOpcode(Opcode::SMSG_INSPECT_RESULTS_UPDATE)) {
         uint64_t guid = 0;
@@ -1282,6 +1504,16 @@ void SocialHandler::handleInspectResults(network::Packet& packet) {
                 // paperdoll names.
                 if (e == 0) enchantIds[slot] = enchId;
             }
+            // AzerothCore 4e80596 Player::BuildEnchantmentsInfoData closes every item with int16 random
+            // property id, the creator as a packed guid and uint32 suffix factor. They were not read, so the
+            // second item's entry came out of the first one's tail and every slot after it drifted.
+            if (talentTbc) continue;
+            if (!packet.hasRemaining(2)) break;
+            (void)packet.readUInt16();                 // random property id
+            if (!packet.hasFullPackedGuid()) break;
+            (void)packet.readPackedGuid();             // creator
+            if (!packet.hasRemaining(4)) break;
+            (void)packet.readUInt32();                 // suffix factor
         }
     }
 
@@ -1456,6 +1688,21 @@ void SocialHandler::requestLogout(bool exitAfterLogout) {
     //
     // With no connection there is nobody to ask. At the login screen, or after
     // a disconnect, the button did nothing whatsoever.
+    // P20 the local realm (single player, host or LAN guest) answers CMSG_LOGOUT_REQUEST in the character's logout state
+    // (GameHandler::updateLocalLogout feeds its SMSG_LOGOUT_* to the handlers below).
+    if (!owner_.getSocket() && owner_.localServiceRealm()) {
+        if (loggingOut_ && exitAfterLogout) {
+            if (owner_.logoutCompleteCallbackRef()) owner_.logoutCompleteCallbackRef()(true);
+            return;
+        }
+        if (loggingOut_) { owner_.addSystemChatMessage("Already logging out."); return; }
+        if (!owner_.localServiceRealm()->requestLogout()) {
+            if (exitAfterLogout && owner_.logoutCompleteCallbackRef()) owner_.logoutCompleteCallbackRef()(true);
+            return;
+        }
+        loggingOut_ = true; exitAfterLogout_ = exitAfterLogout;
+        return;
+    }
     if (!owner_.getSocket()) {
         if (exitAfterLogout && owner_.logoutCompleteCallbackRef()) {
             owner_.logoutCompleteCallbackRef()(true);
@@ -1483,6 +1730,13 @@ void SocialHandler::requestLogout(bool exitAfterLogout) {
 }
 
 void SocialHandler::cancelLogout() {
+    if (!owner_.getSocket() && owner_.localServiceRealm()) { // P20 CMSG_LOGOUT_CANCEL to the local realm
+        if (!loggingOut_) { owner_.addSystemChatMessage("Not currently logging out."); return; }
+        owner_.localServiceRealm()->cancelLogout();
+        loggingOut_ = false; exitAfterLogout_ = false; logoutCountdown_ = 0.0f;
+        owner_.addSystemChatMessage("Logout cancelled.");
+        return;
+    }
     if (!owner_.getSocket()) return;
     if (!loggingOut_) { owner_.addSystemChatMessage("Not currently logging out."); return; }
     auto packet = LogoutCancelPacket::build();
@@ -1520,8 +1774,7 @@ void SocialHandler::requestGuildRoster() {
 // message of the day and has its own opcode.
 void SocialHandler::setGuildInfoText(const std::string& text) {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
-    network::Packet packet(wireOpcode(Opcode::CMSG_GUILD_INFO_TEXT));
-    packet.writeString(text);
+    network::Packet packet = request::guildInfoText(text);
     owner_.getSocket()->send(packet);
     requestGuildRoster();
 }
@@ -1530,9 +1783,7 @@ void SocialHandler::setGuildInfoText(const std::string& text) {
 // body is the thing being kept.
 void SocialHandler::takeInboxTextItem(uint32_t mailId) {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
-    network::Packet packet(wireOpcode(Opcode::CMSG_MAIL_CREATE_TEXT_ITEM));
-    packet.writeUInt64(0);            // mailbox guid - the server uses the open one
-    packet.writeUInt32(mailId);
+    network::Packet packet = request::mailCreateTextItem(0, mailId);   // mailbox 0: the server uses the open one
     owner_.getSocket()->send(packet);
 }
 
@@ -1613,9 +1864,14 @@ void SocialHandler::acceptGuildInvite() {
 
 void SocialHandler::declineGuildInvite() {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
+    const bool wasPending = pendingGuildInvite_;
     pendingGuildInvite_ = false;
     auto packet = GuildDeclineInvitationPacket::build();
     owner_.getSocket()->send(packet);
+    // AzerothCore tells the invitee nothing when an invitation ends, so the client closes its own dialog:
+    // UIParent's GUILD_INVITE_CANCEL hides the GUILD_INVITE popup whichever way the decline came - the popup's
+    // button, its timeout (StaticPopup's OnCancel is DeclineGuild) or a decline from elsewhere.
+    if (wasPending && owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("GUILD_INVITE_CANCEL", {});
 }
 
 void SocialHandler::queryGuildInfo(uint32_t guildId) {
@@ -1661,29 +1917,22 @@ void SocialHandler::buyPetition(uint64_t npcGuid, const std::string& guildName,
 
 void SocialHandler::signPetition(uint64_t petitionGuid) {
     if (!owner_.getSocket() || owner_.getState() != WorldState::IN_WORLD) return;
-    network::Packet pkt(wireOpcode(Opcode::CMSG_PETITION_SIGN));
-    pkt.writeUInt64(petitionGuid);
-    pkt.writeUInt8(0);
+    network::Packet pkt = request::petitionSign(petitionGuid);
     owner_.getSocket()->send(pkt);
 }
 
 void SocialHandler::turnInPetition(uint64_t petitionGuid) {
     if (!owner_.getSocket() || owner_.getState() != WorldState::IN_WORLD) return;
-    network::Packet pkt(wireOpcode(Opcode::CMSG_TURN_IN_PETITION));
-    pkt.writeUInt64(petitionGuid);
+    network::Packet pkt = request::turnInPetition(petitionGuid);
     owner_.getSocket()->send(pkt);
 }
 
 void SocialHandler::offerPetition(uint64_t petitionGuid, uint64_t targetGuid) {
     if (!owner_.getSocket() || owner_.getState() != WorldState::IN_WORLD) return;
     if (petitionGuid == 0 || targetGuid == 0) return;
-    network::Packet pkt(wireOpcode(Opcode::CMSG_OFFER_PETITION));
     // The leading dword is not the petition type despite where it sits - the
-    // server reads it and throws it away. Every expansion this client speaks
-    // has it, so it is written unconditionally rather than gated.
-    pkt.writeUInt32(0);
-    pkt.writeUInt64(petitionGuid);
-    pkt.writeUInt64(targetGuid);
+    // server reads it and throws it away (request::offerPetition writes it).
+    network::Packet pkt = request::offerPetition(petitionGuid, targetGuid);
     owner_.getSocket()->send(pkt);
 }
 
@@ -1697,6 +1946,9 @@ void SocialHandler::initiateReadyCheck() {
     auto packet = ReadyCheckPacket::build();
     owner_.getSocket()->send(packet);
     owner_.addSystemChatMessage("Ready check initiated.");
+    // the initiator ends the check: AzerothCore keeps no ready-check timer, it broadcasts
+    // MSG_RAID_READY_CHECK_FINISHED when the leader or an assistant sends it (HandleRaidReadyCheckFinishedOpcode).
+    readyCheckFinishTimer_ = kReadyCheckSeconds;
 }
 
 void SocialHandler::respondToReadyCheck(bool ready) {
@@ -1713,7 +1965,7 @@ void SocialHandler::respondToReadyCheck(bool ready) {
 void SocialHandler::acceptDuel() {
     if (!pendingDuelRequest_ || owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
     pendingDuelRequest_ = false;
-    auto pkt = DuelAcceptPacket::build();
+    auto pkt = DuelAcceptPacket::build(duelArbiterGuid_);   // 4.1878: AC reads the arbiter guid
     owner_.getSocket()->send(pkt);
     owner_.addSystemChatMessage("You accept the duel.");
 }
@@ -1721,7 +1973,7 @@ void SocialHandler::acceptDuel() {
 void SocialHandler::forfeitDuel() {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
     pendingDuelRequest_ = false;
-    auto packet = DuelCancelPacket::build();
+    auto packet = DuelCancelPacket::build(duelArbiterGuid_);   // 4.1878: AC reads the arbiter guid
     owner_.getSocket()->send(packet);
     owner_.addSystemChatMessage("You have forfeited the duel.");
 }
@@ -1735,24 +1987,30 @@ void SocialHandler::proposeDuel(uint64_t targetGuid) {
 }
 
 void SocialHandler::reportPlayer(uint64_t targetGuid, const std::string& reason) {
-    if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
+    if ((owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) && !owner_.localServiceRealm()) return;
     if (targetGuid == 0) {
         owner_.raiseUiError("You must target a player to report.");
         return;
     }
     auto packet = ComplainPacket::build(targetGuid, reason);
-    owner_.getSocket()->send(packet);
+    if (!owner_.sendLocalTicketRequest(uint8_t(LocalTicketRequest::Complain), packet.getData())) owner_.getSocket()->send(packet); // P20
     owner_.addSystemChatMessage("Player report submitted.");
     LOG_INFO("Reported player: 0x", std::hex, targetGuid, std::dec, " reason=", reason);
 }
 
 void SocialHandler::handleDuelRequested(network::Packet& packet) {
     if (!packet.hasRemaining(16)) { packet.skipAll(); return; }
-    duelChallengerGuid_ = packet.readUInt64();
-    // The duel flag's guid follows, and nothing here wants it - the arbiter
-    // object is the server's business. Read rather than skipped so the two
-    // stay one statement apart if a third field is ever added.
-    packet.readUInt64();
+    // 4.1644: AC (SpellEffects EffectDuel) writes the duel flag (arbiter)
+    // guid FIRST and the challenger second, so the WotLK path takes the
+    // second word; reading the first made the challenger the flag object and
+    // the popup showed no name. The pre-WotLK order is left as it was.
+    if (!isPreWotlk()) {
+        duelArbiterGuid_ = packet.readUInt64();
+        duelChallengerGuid_ = packet.readUInt64();
+    } else {
+        duelChallengerGuid_ = packet.readUInt64();
+        duelArbiterGuid_ = packet.readUInt64();
+    }
     duelChallengerName_.clear();
     auto entity = owner_.getEntityManager().getEntity(duelChallengerGuid_);
     if (auto* unit = dynamic_cast<Unit*>(entity.get()))
@@ -1771,6 +2029,33 @@ void SocialHandler::handleDuelRequested(network::Packet& packet) {
     if (auto* ac = owner_.services().audioCoordinator)
         if (auto* sfx = ac->getUiSoundManager()) sfx->playTargetSelect();
     if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("DUEL_REQUESTED", {duelChallengerName_});
+}
+
+void SocialHandler::localDuelRequested(uint64_t challenger,const std::string& name) {
+    duelChallengerGuid_=challenger;duelChallengerName_=name;pendingDuelRequest_=true;
+    owner_.addSystemChatMessage(duelChallengerName_ + " challenges you to a duel!");
+    if (auto* ac = owner_.services().audioCoordinator)
+        if (auto* sfx = ac->getUiSoundManager()) sfx->playTargetSelect();
+    if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("DUEL_REQUESTED", {duelChallengerName_});
+}
+
+void SocialHandler::localDuelCountdown(uint32_t ms) {
+    pendingDuelRequest_=false;
+    duelCountdownMs_=(ms>0&&ms<=30000)?ms:3000;
+    duelCountdownStartedAt_=std::chrono::steady_clock::now();
+}
+
+// P20 LAN267 Player::CheckDuelDistance's two packets, presented as their handlers above present them.
+void SocialHandler::localDuelBounds(bool outside) {
+    if(outside){owner_.addUIError("You are out of the duel area!");owner_.raiseUiError("You are out of the duel area!");}
+    if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()(outside?"DUEL_OUTOFBOUNDS":"DUEL_INBOUNDS", {});
+}
+
+void SocialHandler::localDuelFinished(bool started,const std::string& winner,const std::string& loser,bool fled) {
+    pendingDuelRequest_=false;duelCountdownMs_=0;
+    if(!started)owner_.addSystemChatMessage("The duel was cancelled.");
+    else owner_.addSystemChatMessage(fled?loser+" has fled from the duel. "+winner+" wins!":winner+" has defeated "+loser+" in a duel!");
+    if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("DUEL_FINISHED", {});
 }
 
 void SocialHandler::handleDuelComplete(network::Packet& packet) {
@@ -1814,20 +2099,24 @@ void SocialHandler::acceptGroupInvite() {
 
 void SocialHandler::declineGroupInvite() {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
+    const bool wasPending = pendingGroupInvite;
     pendingGroupInvite = false;
     auto packet = GroupDeclinePacket::build();
     owner_.getSocket()->send(packet);
+    // the same for the group: PARTY_INVITE_CANCEL hides the PARTY_INVITE popup (its timeout's OnCancel is
+    // DeclineGroup), since AzerothCore sends the invitee nothing when an invitation ends.
+    if (wasPending && owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("PARTY_INVITE_CANCEL", {});
 }
 
 void SocialHandler::acceptArenaTeamInvite() {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
-    network::Packet packet(wireOpcode(Opcode::CMSG_ARENA_TEAM_ACCEPT));
+    network::Packet packet = request::arenaTeamAccept();
     owner_.getSocket()->send(packet);
 }
 
 void SocialHandler::declineArenaTeamInvite() {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
-    network::Packet packet(wireOpcode(Opcode::CMSG_ARENA_TEAM_DECLINE));
+    network::Packet packet = request::arenaTeamDecline();
     owner_.getSocket()->send(packet);
 }
 
@@ -1840,55 +2129,48 @@ void SocialHandler::declineArenaTeamInvite() {
 void SocialHandler::arenaTeamInvite(uint32_t teamId, const std::string& name) {
     if (teamId == 0 || name.empty()) return;
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
-    network::Packet packet(wireOpcode(Opcode::CMSG_ARENA_TEAM_INVITE));
-    packet.writeUInt32(teamId);
-    packet.writeString(name);
+    network::Packet packet = request::arenaTeamInvite(teamId, name);
     owner_.getSocket()->send(packet);
 }
 
 void SocialHandler::arenaTeamLeave(uint32_t teamId) {
     if (teamId == 0) return;
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
-    network::Packet packet(wireOpcode(Opcode::CMSG_ARENA_TEAM_LEAVE));
-    packet.writeUInt32(teamId);
+    network::Packet packet = request::arenaTeamLeave(teamId);
     owner_.getSocket()->send(packet);
 }
 
 void SocialHandler::arenaTeamRemove(uint32_t teamId, const std::string& name) {
     if (teamId == 0 || name.empty()) return;
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
-    network::Packet packet(wireOpcode(Opcode::CMSG_ARENA_TEAM_REMOVE));
-    packet.writeUInt32(teamId);
-    packet.writeString(name);
+    network::Packet packet = request::arenaTeamRemove(teamId, name);
     owner_.getSocket()->send(packet);
 }
 
 void SocialHandler::arenaTeamSetLeader(uint32_t teamId, const std::string& name) {
     if (teamId == 0 || name.empty()) return;
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
-    network::Packet packet(wireOpcode(Opcode::CMSG_ARENA_TEAM_LEADER));
-    packet.writeUInt32(teamId);
-    packet.writeString(name);
+    network::Packet packet = request::arenaTeamLeader(teamId, name);
     owner_.getSocket()->send(packet);
 }
 
 void SocialHandler::disbandArenaTeam(uint32_t teamId) {
     if (teamId == 0) return;
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
-    network::Packet packet(wireOpcode(Opcode::CMSG_ARENA_TEAM_DISBAND));
-    packet.writeUInt32(teamId);
+    network::Packet packet = request::arenaTeamDisband(teamId);
     owner_.getSocket()->send(packet);
 }
 
 void SocialHandler::reportMailSpam(uint64_t senderGuid, uint32_t mailId) {
     if (senderGuid == 0) return;
-    if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
+    if ((owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) && !owner_.localServiceRealm()) return;
     network::Packet packet(wireOpcode(Opcode::CMSG_COMPLAIN));
     packet.writeUInt8(0);              // 0 = mail, 1 = chat
     packet.writeUInt64(senderGuid);
     packet.writeUInt32(0);
     packet.writeUInt32(mailId);
     packet.writeUInt32(0);
+    if (owner_.sendLocalTicketRequest(uint8_t(LocalTicketRequest::Complain), packet.getData())) return; // P20
     owner_.getSocket()->send(packet);
 }
 
@@ -1940,6 +2222,28 @@ void SocialHandler::setGuildBankTabText(uint8_t tab, const std::string& text) {
 void SocialHandler::channelModeration(Opcode op, const std::string& channelName,
                                      const std::string& targetName,
                                      bool allowEmptyTarget) {
+    // the local realm's channels take Channel.cpp's commands through its chat queue: the channel's name is the
+    // target, the player's name the text ('p' and the password for CMSG_CHANNEL_PASSWORD, a bare 'p' clearing it).
+    if (owner_.isLocalExploration()) {
+        LocalChatChannel local;
+        switch (op) {
+            case Opcode::CMSG_CHANNEL_PASSWORD: local = LocalChatChannel::ChannelPassword; break;
+            case Opcode::CMSG_CHANNEL_SET_OWNER: local = LocalChatChannel::ChannelSetOwner; break;
+            case Opcode::CMSG_CHANNEL_MODERATOR: local = LocalChatChannel::ChannelModerator; break;
+            case Opcode::CMSG_CHANNEL_UNMODERATOR: local = LocalChatChannel::ChannelUnmoderator; break;
+            case Opcode::CMSG_CHANNEL_MUTE: local = LocalChatChannel::ChannelMute; break;
+            case Opcode::CMSG_CHANNEL_UNMUTE: local = LocalChatChannel::ChannelUnmute; break;
+            case Opcode::CMSG_CHANNEL_KICK: local = LocalChatChannel::ChannelKick; break;
+            case Opcode::CMSG_CHANNEL_BAN: local = LocalChatChannel::ChannelBan; break;
+            case Opcode::CMSG_CHANNEL_UNBAN: local = LocalChatChannel::ChannelUnban; break;
+            case Opcode::CMSG_CHANNEL_INVITE: local = LocalChatChannel::ChannelInvite; break;
+            default: return;
+        }
+        if (channelName.empty() || (targetName.empty() && local != LocalChatChannel::ChannelPassword)) return;
+        owner_.sendChatMessage(ChatType(uint8_t(local)),
+                               local == LocalChatChannel::ChannelPassword ? "p" + targetName : targetName, channelName);
+        return;
+    }
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
     // An empty second string is meaningless for the moderation commands - there
     // is no player called nothing - but it is how a channel password is
@@ -1990,10 +2294,7 @@ void SocialHandler::setLootMethod(uint8_t method, uint64_t masterGuid, uint8_t t
 void SocialHandler::setPartyAssignment(uint8_t assignment, uint64_t guid, bool apply) {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
     if (guid == 0) return;
-    network::Packet packet(wireOpcode(Opcode::MSG_PARTY_ASSIGNMENT));
-    packet.writeUInt8(assignment);
-    packet.writeUInt8(apply ? 1 : 0);
-    packet.writeUInt64(guid);
+    network::Packet packet = request::partyAssignment(assignment, apply, guid);
     owner_.getSocket()->send(packet);
 }
 
@@ -2003,9 +2304,7 @@ void SocialHandler::setPartyAssignment(uint8_t assignment, uint64_t guid, bool a
 void SocialHandler::setRaidSubgroup(const std::string& playerName, uint8_t group) {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
     if (playerName.empty() || group < 1 || group > 8) return;
-    network::Packet packet(wireOpcode(Opcode::CMSG_GROUP_CHANGE_SUB_GROUP));
-    packet.writeString(playerName);
-    packet.writeUInt8(static_cast<uint8_t>(group - 1));
+    network::Packet packet = request::groupChangeSubGroup(playerName, static_cast<uint8_t>(group - 1));
     owner_.getSocket()->send(packet);
 }
 
@@ -2014,9 +2313,7 @@ void SocialHandler::setRaidSubgroup(const std::string& playerName, uint8_t group
 void SocialHandler::swapRaidSubgroup(const std::string& firstName, const std::string& secondName) {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
     if (firstName.empty() || secondName.empty()) return;
-    network::Packet packet(wireOpcode(Opcode::CMSG_GROUP_SWAP_SUB_GROUP));
-    packet.writeString(firstName);
-    packet.writeString(secondName);
+    network::Packet packet = request::groupSwapSubGroup(firstName, secondName);
     owner_.getSocket()->send(packet);
 }
 
@@ -2104,18 +2401,37 @@ void SocialHandler::setRaidMark(uint64_t guid, uint8_t icon) {
 }
 
 void SocialHandler::setSavedInstanceExtend(uint32_t mapId, uint32_t difficulty, bool extend) {
+    if (auto* realm = owner_.localServiceRealm()) { // 4.1042
+        if (difficulty < 4 && realm->setInstanceExtended(mapId, extend, uint8_t(difficulty))) requestRaidInfo(); // P16 the save's difficulty
+        return;
+    }
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
     // uint32 mapId, uint32 difficulty, uint8 toggle - HandleSetSavedInstanceExtend.
     // The server ignores it unless the bind is permanent and the flag actually
     // changes, so there is nothing to check here that it does not check better.
-    network::Packet packet(wireOpcode(Opcode::CMSG_SET_SAVED_INSTANCE_EXTEND));
-    packet.writeUInt32(mapId);
-    packet.writeUInt32(difficulty);
-    packet.writeUInt8(extend ? 1 : 0);
+    network::Packet packet = request::setSavedInstanceExtend(mapId, difficulty, extend);   // 4.1903
     owner_.getSocket()->send(packet);
 }
 
 void SocialHandler::requestRaidInfo() {
+    // the local realm's answer (Player::SendRaidInfo): every instance save the character is permanently
+    // bound to (InstancePlayerBind::perm) with its global reset (InstanceSave::GetResetTime), normal difficulty.
+    if (auto* realm = owner_.localServiceRealm()) {
+        const auto* self = realm->localPlayer();
+        instanceLockouts_.clear();
+        // the save's own difficulty, and a LAN guest's binds from its authority.
+        if (self) for (const auto& lock : realm->instanceLocks()) {
+            InstanceLockout lo; lo.mapId = lock.mapId; lo.difficulty = lock.difficulty;
+            lo.resetTime = uint64_t(lock.resetDay) * 86400u + uint64_t(game::kLocalInstanceResetHour) * 3600u;
+            lo.locked = true;
+            // an extended bind shows InstanceSave::GetExtendedResetTime: one period past the reset.
+            lo.extended = lock.extended;
+            if (lo.extended) if (const auto* rule = game::localInstanceMapRule(lock.mapId)) lo.resetTime += uint64_t(rule->resetDays) * 86400u;
+            instanceLockouts_.push_back(lo);
+        }
+        if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("UPDATE_INSTANCE_INFO", {});
+        return;
+    }
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
     auto packet = RequestRaidInfoPacket::build();
     owner_.getSocket()->send(packet);
@@ -2175,6 +2491,7 @@ void SocialHandler::handleGroupList(network::Packet& packet) {
     const bool hasBattleGroupFlag = isActiveExpansion("tbc");
     const uint8_t prevLootMethod = partyData.lootMethod;
     const bool wasInGroup = !partyData.isEmpty();
+    const bool wasRaid = wasInGroup && groupIsRaid(partyData.groupType);   // 4.1924
     partyData = GroupListData{};
     if (!GroupListParser::parse(packet, partyData, hasRoles, hasBattleGroupFlag)) return;
 
@@ -2188,6 +2505,11 @@ void SocialHandler::handleGroupList(network::Packet& packet) {
     }
 
     const bool nowInGroup = !partyData.isEmpty();
+    // an invitation still open when this player turns up in a group is moot: its popup goes.
+    if (nowInGroup && pendingGroupInvite) {
+        pendingGroupInvite = false;
+        if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("PARTY_INVITE_CANCEL", {});
+    }
     if (!nowInGroup && wasInGroup) {
         owner_.addSystemChatMessage("You are no longer in a group.");
         LOG_INFO("Left group");
@@ -2221,6 +2543,18 @@ void SocialHandler::handleGroupList(network::Packet& packet) {
         owner_.addonEventCallbackRef()("PLAYER_ROLES_ASSIGNED", {});
         if (groupIsRaid(partyData.groupType))
             owner_.addonEventCallbackRef()("RAID_ROSTER_UPDATE", {});
+        // a party that became a raid (AC Group::ConvertToRaid resends the roster with GROUPTYPE_RAID):
+        // Blizzard_Calendar's raid-invite button waits on PARTY_CONVERTED_TO_RAID to invite the members a party had no
+        // room for.
+        if (wasInGroup && !wasRaid && groupIsRaid(partyData.groupType))
+            owner_.addonEventCallbackRef()("PARTY_CONVERTED_TO_RAID", {});
+    }
+    // a member this client has no unit for (out of range, another map) is asked for once per roster with
+    // CMSG_REQUEST_PARTY_MEMBER_STATS; AzerothCore answers SMSG_PARTY_MEMBER_STATS_FULL, which fills the party frames'
+    // health, power, zone and auras. Members in view arrive through their own unit updates.
+    for (const auto& m : partyData.members) {
+        if (m.guid == 0 || m.guid == owner_.getPlayerGuid()) continue;
+        if (!owner_.getEntityManager().getEntity(m.guid)) owner_.sendRequestPartyMemberStats(m.guid);
     }
 }
 
@@ -2239,6 +2573,14 @@ void SocialHandler::handleGroupUninvite(network::Packet& packet) {
 void SocialHandler::handlePartyCommandResult(network::Packet& packet) {
     PartyCommandResultData data;
     if (!PartyCommandResultParser::parse(packet, data)) return;
+    // ERR_VOTE_KICK_REASON_NEEDED (SharedDefines.h:3986): AzerothCore refuses a kick from a dungeon finder group
+    // that names no reason (GroupHandler.cpp:398-402), and the stock client asks for one - LFDFrame.lua's
+    // VOTE_KICK_REASON_NEEDED shows VOTE_BOOT_REASON_REQUIRED, whose edit box calls UninviteUnit(name, reason).
+    constexpr uint32_t kVoteKickReasonNeeded = 27;
+    if (isActiveExpansion("wotlk") && static_cast<uint32_t>(data.result) == kVoteKickReasonNeeded) {
+        owner_.fireAddonEvent("VOTE_KICK_REASON_NEEDED", {data.name});
+        return;
+    }
     if (data.result != PartyResult::OK) {
         const char* errText = nullptr;
         switch (data.result) {
@@ -2454,15 +2796,7 @@ void SocialHandler::saveGuildRank(uint32_t rankId, uint32_t rights, const std::s
                                   uint32_t goldLimit, const uint32_t* tabRights,
                                   const uint32_t* tabSlots) {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
-    network::Packet packet(wireOpcode(Opcode::CMSG_GUILD_RANK));
-    packet.writeUInt32(rankId);
-    packet.writeUInt32(rights);
-    packet.writeString(rankName);
-    packet.writeUInt32(goldLimit);
-    for (int t = 0; t < 6; ++t) {
-        packet.writeUInt32(tabRights ? tabRights[t] : 0);
-        packet.writeUInt32(tabSlots ? tabSlots[t] : 0);
-    }
+    network::Packet packet = request::guildRank(rankId, rights, rankName, goldLimit, tabRights, tabSlots);
     owner_.getSocket()->send(packet);
     requestGuildRoster();
 }
@@ -2494,8 +2828,15 @@ void SocialHandler::handleGuildQueryResponse(network::Packet& packet) {
     bool isLocalGuild = (ch && ch->hasGuild() && ch->guildId == data.guildId);
     if (isLocalGuild) {
         const bool wasUnknown = guildName_.empty();
+        // Blizzard_GuildBankUI's GUILDTABARD_UPDATE redraws the bank's tabard when the guild's emblem changes
+        // (AC Guild::HandleSetEmblem answers the leader with a fresh query response).
+        const bool emblemChanged = !wasUnknown &&
+            (guildQueryData_.emblemStyle != data.emblemStyle || guildQueryData_.emblemColor != data.emblemColor ||
+             guildQueryData_.borderStyle != data.borderStyle || guildQueryData_.borderColor != data.borderColor ||
+             guildQueryData_.backgroundColor != data.backgroundColor);
         guildName_ = data.guildName;
         guildQueryData_ = data;
+        if (emblemChanged && owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("GUILDTABARD_UPDATE", {});
         guildRankNames_.clear();
         for (const auto& rankName : data.rankNames) guildRankNames_.push_back(rankName);
         if (wasUnknown && !guildName_.empty()) {
@@ -2720,6 +3061,10 @@ void SocialHandler::handleGuildCommandResult(network::Packet& packet) {
 void SocialHandler::handlePetitionShowlist(network::Packet& packet) {
     PetitionShowlistData data;
     if (!PetitionShowlistParser::parse(packet, data)) return;
+    applyPetitionShowlist(data);
+}
+
+void SocialHandler::applyPetitionShowlist(const PetitionShowlistData& data) {
     petitionNpcGuid_ = data.npcGuid;
     petitionCost_ = data.cost;
     // The whole offer, not just the first charter's price. An arena registrar
@@ -2752,12 +3097,11 @@ void SocialHandler::closePetitionVendor() {
 }
 
 void SocialHandler::handlePetitionQueryResponse(network::Packet& packet) {
-    auto rem = [&]() { return packet.getRemainingSize(); };
-    if (rem() < 12) return;
-    /*uint32_t entry =*/ packet.readUInt32();
-    uint64_t petGuid = packet.readUInt64();
-    std::string guildName = packet.readString();
-    /*std::string body =*/ packet.readString();
+    // AC WorldSession::SendPetitionQueryOpcode, read whole by parsePetitionQueryResponse (the eleven
+    // trailing fields after the three words below used to be skipped).
+    PetitionQueryData pq;
+    if (!parsePetitionQueryResponse(packet, pq)) return;
+    std::string guildName = pq.name;
 
     // Three words the reply carries that used to be skipped along with the
     // rest of it. The first is how many signatures the charter needs - nothing
@@ -2771,15 +3115,15 @@ void SocialHandler::handlePetitionQueryResponse(network::Packet& packet) {
     // zero for a guild and the team size otherwise. GetPetitionInfo answered
     // "guild" for everything, which is the wrong heading and the wrong
     // confirmation on all three arena charters.
-    uint32_t needed = 0, arenaType = 0;
-    if (rem() >= 12) {
-        needed = packet.readUInt32();
-        /*uint32_t neededAgain =*/ packet.readUInt32();
-        arenaType = packet.readUInt32();
-    }
+    uint32_t needed = pq.needed, arenaType = pq.arenaType;
     packet.skipAll();
 
-    if (petitionInfo_.petitionGuid != petGuid) return;
+    // AzerothCore's charter flow: SMSG_PETITION_SHOW_SIGNATURES gives the item guid and
+    // Petition::petitionId; CMSG_PETITION_QUERY sends both (HandlePetitionQueryOpcode looks the petition up by
+    // the guid); SendPetitionQueryOpcode answers with petitionId and the OWNER's guid. This compared that owner
+    // guid with the charter's item guid, which never match, so the name, the signatures required and the
+    // guild/arena kind never reached the open charter. Matched on the petition id now.
+    if (petitionInfo_.petitionId == 0 || petitionInfo_.petitionId != pq.petitionId) return;
     petitionInfo_.guildName = guildName;
     if (needed > 0) petitionInfo_.signaturesRequired = needed;
     petitionInfo_.isArena = arenaType != 0;
@@ -2798,6 +3142,7 @@ void SocialHandler::handlePetitionShowSignatures(network::Packet& packet) {
     petitionInfo_.petitionGuid = packet.readUInt64();
     petitionInfo_.ownerGuid    = packet.readUInt64();
     const uint32_t petEntry    = packet.readUInt32();
+    petitionInfo_.petitionId   = petEntry;
     uint8_t sigCount           = packet.readUInt8();
     petitionInfo_.signatureCount = sigCount;
     petitionInfo_.signatures.reserve(sigCount);
@@ -2829,12 +3174,18 @@ void SocialHandler::handlePetitionShowSignatures(network::Packet& packet) {
     if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("PETITION_SHOW", {});
 }
 
+void SocialHandler::applyLocalPetition(PetitionInfo info) {
+    // the local realm's charter as SMSG_PETITION_SHOW_SIGNATURES and the query reply together describe it.
+    info.showUI = true; petitionInfo_ = std::move(info);
+    if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("PETITION_SHOW", {});
+}
+
 void SocialHandler::handlePetitionSignResults(network::Packet& packet) {
-    auto rem = [&]() { return packet.getRemainingSize(); };
-    if (rem() < 20) return;
-    uint64_t petGuid    = packet.readUInt64();
-    uint64_t playerGuid = packet.readUInt64();
-    uint32_t result     = packet.readUInt32();
+    PetitionSignResultData sr;   // 4.1894 AC HandlePetitionSignOpcode (parsePetitionSignResults)
+    if (!parsePetitionSignResults(packet, sr)) return;
+    uint64_t petGuid    = sr.petition;
+    uint64_t playerGuid = sr.player;
+    uint32_t result     = sr.result;
     switch (result) {
         case 0:
             owner_.addSystemChatMessage("Petition signed successfully.");
@@ -2843,6 +3194,12 @@ void SocialHandler::handlePetitionSignResults(network::Packet& packet) {
                 PetitionSignature sig; sig.playerGuid = playerGuid;
                 petitionInfo_.signatures.push_back(sig);
             }
+            // a signature on the player's own charter (AzerothCore sends the result to its owner as well,
+            // PetitionsHandler.cpp HandlePetitionSignOpcode) changes how filled it is: PETITION_VENDOR_UPDATE, on which
+            // ArenaRegistrarFrame.lua:23 re-reads HasFilledPetition for its turn-in buttons.
+            // The signer's own copy is the "close at signer side" AzerothCore sends it for (same handler).
+            if (playerGuid == owner_.getPlayerGuid()) owner_.closeShownPetition();
+            else owner_.fireAddonEvent("PETITION_VENDOR_UPDATE", {});
             break;
         case 1: owner_.raiseUiError("You have already signed that petition."); break;
         case 2: owner_.raiseUiError("You are already in a guild."); break;
@@ -2854,6 +3211,24 @@ void SocialHandler::handlePetitionSignResults(network::Packet& packet) {
 void SocialHandler::handleTurnInPetitionResults(network::Packet& packet) {
     uint32_t result = 0;
     if (!TurnInPetitionResultsParser::parse(packet, result)) return;
+    // 4.1644: AC PetitionTurns (Guild.h) is 0 OK, 2 ALREADY_IN_GUILD,
+    // 4 NEED_MORE_SIGNATURES; a taken name arrives as SMSG_GUILD_COMMAND_RESULT
+    // instead. The table below read 2 as "not enough signatures" and 4 as an
+    // unknown error. Pre-WotLK keeps the old table.
+    if (!isPreWotlk()) {
+        // a charter turned in is gone: the frame showing it closes and the registrar re-reads HasFilledPetition.
+        if (result == 0) {
+            owner_.fireAddonEvent("PETITION_CLOSED", {});
+            owner_.fireAddonEvent("PETITION_VENDOR_UPDATE", {});
+        }
+        switch (result) {
+            case 0: owner_.addSystemChatMessage("Charter turned in successfully!"); break;
+            case 2: owner_.addSystemChatMessage("Charter turn-in failed: you are already in a guild."); break;
+            case 4: owner_.addSystemChatMessage("Charter turn-in failed: you need more signatures."); break;
+            default: owner_.addSystemChatMessage("Charter turn-in failed (error " + std::to_string(result) + ")."); break;
+        }
+        return;
+    }
     switch (result) {
         case 0: owner_.addSystemChatMessage("Guild created successfully!"); break;
         case 1: owner_.addSystemChatMessage("Guild creation failed: already in a guild."); break;
@@ -2903,6 +3278,11 @@ uint32_t SocialHandler::getSecondsUntilDailyReset() const {
 void SocialHandler::handlePlayedTime(network::Packet& packet) {
     PlayedTimeData data;
     if (!PlayedTimeParser::parse(packet, data)) return;
+    applyPlayedTime(data);
+}
+
+// split from handlePlayedTime: the local realm answers /played with the same data.
+void SocialHandler::applyPlayedTime(const PlayedTimeData& data) {
     totalTimePlayed_ = data.totalTimePlayed;
     levelTimePlayed_ = data.levelTimePlayed;
     if (data.triggerMessage) {
@@ -2943,6 +3323,23 @@ void SocialHandler::handlePlayedTime(network::Packet& packet) {
 
 void SocialHandler::handleWho(network::Packet& packet) {
     const bool hasGender = isActiveExpansion("wotlk");
+    if (hasGender) {
+        // AC WorldSession::HandleWhoOpcode (parseWho, notice_packets.cpp).
+        WhoData who;
+        if (!parseWho(packet, who)) return;
+        whoResults_.clear();
+        whoOnlineCount_ = who.matchCount;
+        if (who.displayCount == 0) { owner_.raiseUiError("No players found."); return; }
+        for (auto& r : who.rows) {
+            WhoEntry entry;
+            entry.name = std::move(r.name); entry.guildName = std::move(r.guild);
+            entry.level = r.level; entry.classId = r.classId;
+            entry.raceId = r.raceId; entry.zoneId = r.zoneId;
+            whoResults_.push_back(std::move(entry));
+        }
+        publishWhoResults();
+        return;
+    }
     uint32_t displayCount = packet.readUInt32();
     uint32_t onlineCount = packet.readUInt32();
     whoResults_.clear();
@@ -2965,6 +3362,50 @@ void SocialHandler::handleWho(network::Packet& packet) {
         entry.raceId = raceId; entry.zoneId = zoneId;
         whoResults_.push_back(std::move(entry));
     }
+    publishWhoResults();
+}
+
+// the local realm's SMSG_WHO: the connected players it found, shown as the server's answer is.
+void SocialHandler::setLocalWhoResults(std::vector<WhoEntry> rows) {
+    whoResults_=std::move(rows);whoOnlineCount_=uint32_t(whoResults_.size());
+    if(whoResults_.empty()){owner_.raiseUiError("No players found.");return;}
+    publishWhoResults();
+}
+
+void SocialHandler::applyLocalGuildLogs(std::vector<GuildEventLogEntry> events,std::array<std::vector<GuildBankLogEntry>,7> bankLogs) {
+    const bool eventsChanged=events.size()!=guildEventLog_.size()||!std::equal(events.begin(),events.end(),guildEventLog_.begin(),
+        [](const auto& a,const auto& b){return a.type==b.type&&a.playerGuid==b.playerGuid&&a.otherGuid==b.otherGuid&&a.newRank==b.newRank;});
+    guildEventLog_=std::move(events);guildBankLogs_=std::move(bankLogs);
+    if(auto& cb=owner_.addonEventCallbackRef()){if(eventsChanged)cb("GUILD_EVENT_LOG_UPDATE",{});cb("GUILDBANKLOG_UPDATE",{});}
+}
+
+void SocialHandler::applyLocalGuild(const std::string& name,const std::string& motd,std::vector<GuildRosterMember> members,
+                                    const std::vector<std::string>& rankNames,const std::vector<GuildRankInfo>& rankInfos) {
+    const bool joined=guildName_!=name;const bool motdChanged=guildRoster_.motd!=motd;
+    // GE_SIGNED_ON / GE_SIGNED_OFF: a member's connection changing within the same guild.
+    if(!joined&&!name.empty())for(const auto& m:members)if(m.guid!=owner_.getPlayerGuid())
+        for(const auto& old:guildRoster_.members)if(old.guid==m.guid&&old.online!=m.online)
+            owner_.addSystemChatMessage(m.name+(m.online?" has come online.":" has gone offline."));
+    guildName_=name;guildRankNames_=rankNames;
+    guildRoster_.motd=motd;guildRoster_.members=std::move(members);guildRoster_.ranks.clear();
+    guildRoster_.ranks=rankInfos; // 4.996 the guild's own ranks
+    hasGuildRoster_=!name.empty();
+    guildInfoData_.guildName=name;guildInfoData_.numMembers=uint32_t(guildRoster_.members.size());guildInfoData_.numAccounts=guildInfoData_.numMembers;
+    if(!name.empty()&&motdChanged&&!motd.empty())owner_.addSystemChatMessage("Guild Message of the Day: "+motd);
+    if(auto& cb=owner_.addonEventCallbackRef()) {
+        if(joined)cb("PLAYER_GUILD_UPDATE",{});
+        cb("GUILD_ROSTER_UPDATE",{});
+        if(motdChanged)cb("GUILD_MOTD",{motd});
+    }
+}
+
+void SocialHandler::applyLocalGuildInvite(const std::string& inviter,const std::string& guild) {
+    pendingGuildInvite_=true;pendingGuildInviterName_=inviter;pendingGuildInviteGuildName_=guild;
+    owner_.addSystemChatMessage(inviter + " has invited you to join " + guild + ".");
+    if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("GUILD_INVITE_REQUEST", {inviter, guild});
+}
+
+void SocialHandler::publishWhoResults() {
     // To the chat when nobody is showing a panel, which is what a stock client
     // does and what SetWhoToUI is for. FriendsFrame turns that on while its Who
     // tab is up and off again on the way out, so a /who typed into chat with
@@ -3301,7 +3742,48 @@ void SocialHandler::handleBattlefieldStatus(network::Packet& packet) {
     if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("UPDATE_BATTLEFIELD_STATUS", {std::to_string(statusId)});
 }
 
+// AC-layout: SMSG_BATTLEFIELD_LIST - AzerothCore 4e80596 BattlegroundMgr::BuildBattlegroundListPacket: guid,
+// uint8 fromWhere, uint32 bgTypeId, uint8 0, uint8 0, uint8 hasWin, uint32 winHonor, winArena, lossHonor,
+// uint8 isRandom (+ uint8 and three uint32 when set), then uint32 count and the instance ids (an arena writes
+// the count 0); the WotLK branch below reads that order.
 void SocialHandler::handleBattlefieldList(network::Packet& packet) {
+    // the 3.3.5a layout (AzerothCore 4e80596 BattlegroundMgr::BuildBattlegroundListPacket): uint64 battlemaster,
+    // uint8 fromWhere, uint32 bgTypeId, uint8 unk, uint8 unk, uint8 hasWin, uint32 winHonor, uint32 winArena,
+    // uint32 lossHonor, uint8 isRandom (+ the same four random rewards), then uint32 count and the instance ids (an
+    // arena list, BATTLEGROUND_AA, writes a 0 count). The older read below took the guid's first bytes as the type.
+    if (isActiveExpansion("wotlk")) {
+        if (!packet.hasRemaining(8 + 1 + 4 + 2 + 1 + 12 + 1)) return;
+        AvailableBgInfo wotlk;
+        wotlk.battlemasterGuid = packet.readUInt64();
+        const uint8_t fromWhere = packet.readUInt8();   // 4.1933 0 a battlemaster, 1 the PvP frame's request
+        wotlk.bgTypeId = packet.readUInt32();
+        (void)packet.readUInt8(); (void)packet.readUInt8();
+        (void)packet.readUInt8();               // hasWin
+        (void)packet.readUInt32(); (void)packet.readUInt32(); (void)packet.readUInt32();
+        if (packet.readUInt8() != 0) {          // isRandom: the random battleground's own rewards
+            if (!packet.hasRemaining(13)) return;
+            (void)packet.readUInt8();
+            (void)packet.readUInt32(); (void)packet.readUInt32(); (void)packet.readUInt32();
+        }
+        if (!packet.hasRemaining(4)) return;
+        const uint32_t n = std::min(packet.readUInt32(), 256u);
+        for (uint32_t i = 0; i < n && packet.hasRemaining(4); ++i) wotlk.instanceIds.push_back(packet.readUInt32());
+        bool replaced = false;
+        for (auto& existing : availableBgs_) if (existing.bgTypeId == wotlk.bgTypeId) { existing = wotlk; replaced = true; break; }
+        const uint32_t wotlkBgType = wotlk.bgTypeId;
+        if (!replaced) availableBgs_.push_back(std::move(wotlk));
+        // the PvP frame's own request (RequestBattlegroundInstanceInfo, fromWhere 1) refreshes its instance
+        // list: PVPQUEUE_ANYWHERE_SHOW. A battlemaster's list (SendBattleGroundList, fromWhere 0 - AzerothCore
+        // BattleGroundHandler.cpp:68) is NPC_PVPQUEUE_ANYWHERE, on which PVPBattlegroundFrame.lua:216 opens
+        // PVPParentFrame on the battleground tab alone (PVPFrame_SetJustBG); an arena battlemaster's (BATTLEGROUND_AA,
+        // 6) is BATTLEFIELDS_SHOW, which ArenaFrame.lua answers while IsBattlefieldArena.
+        constexpr uint32_t kBattlegroundArenas = 6;
+        if (owner_.addonEventCallbackRef())
+            owner_.addonEventCallbackRef()(fromWhere == 1 ? "PVPQUEUE_ANYWHERE_SHOW"
+                                           : wotlkBgType == kBattlegroundArenas ? "BATTLEFIELDS_SHOW"
+                                                                                : "NPC_PVPQUEUE_ANYWHERE", {});
+        return;
+    }
     if (!packet.hasRemaining(5)) return;
     AvailableBgInfo info;
     info.bgTypeId = packet.readUInt32();
@@ -3333,9 +3815,7 @@ void SocialHandler::acceptBattlefield(uint32_t queueSlot) {
     if (queueSlot == 0xFFFFFFFF) { for (const auto& s : bgQueues_) { if (s.statusId == 2) { slot = &s; break; } } }
     else if (queueSlot < bgQueues_.size() && bgQueues_[queueSlot].statusId == 2) slot = &bgQueues_[queueSlot];
     if (!slot) { owner_.addSystemChatMessage("No battleground invitation pending."); return; }
-    network::Packet pkt(wireOpcode(Opcode::CMSG_BATTLEFIELD_PORT));
-    pkt.writeUInt8(slot->arenaType); pkt.writeUInt8(0x00); pkt.writeUInt32(slot->bgTypeId);
-    pkt.writeUInt16(0x0000); pkt.writeUInt8(1);
+    network::Packet pkt = request::battlefieldPort(slot->arenaType, slot->bgTypeId, true);
     owner_.getSocket()->send(pkt);
     uint32_t clearSlot = slot->queueSlot;
     if (clearSlot < bgQueues_.size()) bgQueues_[clearSlot].statusId = 3;
@@ -3352,11 +3832,7 @@ void SocialHandler::acceptBattlefield(uint32_t queueSlot) {
 void SocialHandler::joinBattlefield(uint64_t battlemasterGuid, uint32_t bgTypeId,
                                     uint32_t instanceId, bool asGroup) {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
-    network::Packet packet(wireOpcode(Opcode::CMSG_BATTLEMASTER_JOIN));
-    packet.writeUInt64(battlemasterGuid);
-    packet.writeUInt32(bgTypeId);
-    packet.writeUInt32(instanceId);
-    packet.writeUInt8(asGroup ? 1 : 0);
+    network::Packet packet = request::battlemasterJoin(battlemasterGuid, bgTypeId, instanceId, asGroup);
     owner_.getSocket()->send(packet);
 }
 
@@ -3365,15 +3841,10 @@ void SocialHandler::joinBattlefield(uint64_t battlemasterGuid, uint32_t bgTypeId
 // just had no way to ask, because nothing reached the frame that asks.
 void SocialHandler::requestBattlefieldList(uint32_t bgTypeId) {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
-    network::Packet packet(wireOpcode(Opcode::CMSG_BATTLEFIELD_LIST));
-    packet.writeUInt32(bgTypeId);
     // WotLK added two bytes: where the request came from, and whether the
     // player wants experience from it. Classic and TBC read the type id alone,
     // and trailing bytes there would be read as the next packet.
-    if (!isPreWotlk()) {
-        packet.writeUInt8(0);  // fromWhere: 0 = the battlemaster list frame
-        packet.writeUInt8(1);  // canGainXP
-    }
+    network::Packet packet = request::battlefieldList(bgTypeId, !isPreWotlk());
     owner_.getSocket()->send(packet);
 }
 
@@ -3383,14 +3854,17 @@ void SocialHandler::requestBattlefieldList(uint32_t bgTypeId) {
 void SocialHandler::reportPvpAfk(uint64_t playerGuid) {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
     if (playerGuid == 0) return;
-    network::Packet pkt(wireOpcode(Opcode::CMSG_REPORT_PVP_AFK));
-    pkt.writeUInt64(playerGuid);
+    network::Packet pkt = request::reportPvpAfk(playerGuid);
     owner_.getSocket()->send(pkt);
 }
 
 void SocialHandler::leaveBattlefield() {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
-    network::Packet pkt(wireOpcode(Opcode::CMSG_LEAVE_BATTLEFIELD));
+    // AC HandleBattlefieldLeaveOpcode skips 8 bytes (uint8, uint8, uint32 type id, uint16) before it acts;
+    // the empty packet sent before was dropped there. The type id is skipped, so the active slot's is only a courtesy.
+    uint32_t bgTypeId = 0;
+    for (const auto& s : bgQueues_) { if (s.statusId == 3) { bgTypeId = s.bgTypeId; break; } }
+    network::Packet pkt = request::leaveBattlefield(bgTypeId);
     owner_.getSocket()->send(pkt);
 }
 
@@ -3400,9 +3874,7 @@ void SocialHandler::declineBattlefield(uint32_t queueSlot) {
     if (queueSlot == 0xFFFFFFFF) { for (const auto& s : bgQueues_) { if (s.statusId == 2) { slot = &s; break; } } }
     else if (queueSlot < bgQueues_.size() && bgQueues_[queueSlot].statusId == 2) slot = &bgQueues_[queueSlot];
     if (!slot) { owner_.addSystemChatMessage("No battleground invitation pending."); return; }
-    network::Packet pkt(wireOpcode(Opcode::CMSG_BATTLEFIELD_PORT));
-    pkt.writeUInt8(slot->arenaType); pkt.writeUInt8(0x00); pkt.writeUInt32(slot->bgTypeId);
-    pkt.writeUInt16(0x0000); pkt.writeUInt8(0);
+    network::Packet pkt = request::battlefieldPort(slot->arenaType, slot->bgTypeId, false);
     owner_.getSocket()->send(pkt);
     uint32_t clearSlot = slot->queueSlot;
     if (clearSlot < bgQueues_.size()) bgQueues_[clearSlot] = BgQueueSlot{};
@@ -3411,7 +3883,7 @@ void SocialHandler::declineBattlefield(uint32_t queueSlot) {
 
 void SocialHandler::requestPvpLog() {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
-    network::Packet pkt(wireOpcode(Opcode::MSG_PVP_LOG_DATA));
+    network::Packet pkt = request::pvpLogDataRequest();
     owner_.getSocket()->send(pkt);
 }
 
@@ -3427,15 +3899,42 @@ void SocialHandler::handleRaidInstanceInfo(network::Packet& packet) {
     uint32_t count = packet.readUInt32();
     instanceLockouts_.clear();
     instanceLockouts_.reserve(count);
-    const size_t kEntrySize = useTbcFormat ? 13 : 18;
+    // WotLK as AzerothCore's Player::SendRaidInfo writes it: map(4),
+    // difficulty(4), the instance id as a uint64, locked(1), extended(1) and the
+    // seconds left to the reset as a uint32 - 22 bytes. This read the instance
+    // id as the reset time and four bytes short per entry, so from the second
+    // lockout on map and difficulty were garbage and the first one's reset was
+    // an instance number. The lockout views count down from an absolute time,
+    // so the seconds left are added to the clock here.
+    const size_t kEntrySize = useTbcFormat ? 13 : 22;
+    const uint64_t nowSec = static_cast<uint64_t>(std::time(nullptr));
+    if (!useTbcFormat) {
+        // parseRaidInstanceInfo (notice_packets.cpp) reads Player::SendRaidInfo's rows.
+        packet.setReadPos(packet.getReadPos() - 4);
+        std::vector<RaidInstanceInfoRow> rows;
+        parseRaidInstanceInfo(packet, rows);
+        for (const auto& r : rows) {
+            InstanceLockout lo;
+            lo.mapId = r.mapId; lo.difficulty = r.difficulty; lo.locked = r.locked; lo.extended = r.extended;
+            lo.resetTime = nowSec + r.secondsLeft;
+            instanceLockouts_.push_back(lo);
+        }
+        count = 0;
+    }
     for (uint32_t i = 0; i < count; ++i) {
         if (packet.getRemainingSize() < kEntrySize) break;
         InstanceLockout lo;
         lo.mapId = packet.readUInt32(); lo.difficulty = packet.readUInt32();
         if (useTbcFormat) { lo.resetTime = packet.readUInt32(); lo.locked = packet.readUInt8() != 0; lo.extended = false; }
-        else { lo.resetTime = packet.readUInt64(); lo.locked = packet.readUInt8() != 0; lo.extended = packet.readUInt8() != 0; }
+        else {
+            packet.readUInt64(); // instance id
+            lo.locked = packet.readUInt8() != 0;
+            lo.extended = packet.readUInt8() != 0;
+            lo.resetTime = nowSec + packet.readUInt32();
+        }
         instanceLockouts_.push_back(lo);
     }
+    if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("UPDATE_INSTANCE_INFO", {});
 }
 
 void SocialHandler::handleInstanceDifficulty(network::Packet& packet) {
@@ -3446,7 +3945,16 @@ void SocialHandler::handleInstanceDifficulty(network::Packet& packet) {
     if (rem() >= 4) {
         uint32_t secondField = packet.readUInt32();
         if (rem() >= 4) instanceIsHeroic_ = (instanceDifficulty_ == 1);
-        else instanceIsHeroic_ = (secondField != 0);
+        else {
+            // SMSG_INSTANCE_DIFFICULTY (Player::SendInitialPacketsBeforeAddToMap):
+            // the map's difficulty, then 1 only on a dynamic-difficulty raid (ICC,
+            // RS) running heroic. Taking that flag alone left every heroic
+            // five-man and every fixed-heroic raid shown as normal. The difficulty
+            // decides: a dungeon's heroic is 1, a raid's are 2 (10) and 3 (25).
+            const bool raid = owner_.isInRaidMap();
+            instanceIsHeroic_ = secondField != 0 ||
+                                (raid ? instanceDifficulty_ >= 2 : instanceDifficulty_ == 1);
+        }
     } else {
         instanceIsHeroic_ = (instanceDifficulty_ == 1);
     }
@@ -3476,9 +3984,14 @@ void SocialHandler::handleLfgJoinResult(network::Packet& packet) {
     // always: it came from the second byte of the result, which is zero. So a
     // queue joined successfully set the state to None, and the dungeon finder
     // never knew it was in a queue.
-    if (!packet.hasRemaining(8)) return;
-    const uint32_t result = packet.readUInt32();
-    const uint32_t state  = packet.readUInt32();
+    //
+    // parsed by parseLfgJoinResult (session_packets.cpp), which also reads the party lock block
+    // AzerothCore's SendLfgJoinResult appends when the join is refused for a lock.
+    LfgJoinResultData jr;
+    if (!parseLfgJoinResult(packet, jr)) return;
+    const uint32_t result = jr.result;
+    const uint32_t state  = jr.state;
+    lfgJoinLocks_ = std::move(jr.partyLocks);
     if (result == 0) {
         lfgState_ = static_cast<LfgState>(state);
         std::string dName = owner_.getLfgDungeonName(lfgDungeonId_);
@@ -3506,40 +4019,26 @@ void SocialHandler::handleLfgJoinResult(network::Packet& packet) {
 // random dungeon rewards. Skipping to the end was not an option; the whole
 // packet was being skipped instead.
 void SocialHandler::handleLfgPlayerInfo(network::Packet& packet) {
-    if (!packet.hasRemaining(1)) { packet.skipAll(); return; }
-    const uint8_t randomCount = packet.readUInt8();
+    // AC WorldSession::HandleLfgPlayerLockInfoRequestOpcode (parseLfgPlayerInfo, notice_packets.cpp).
+    LfgPlayerInfoData info;
+    if (!parseLfgPlayerInfo(packet, info)) { packet.skipAll(); return; }
+    const size_t randomCount = info.rewards.size();
     lfgRewards_.clear();
-    for (uint8_t i = 0; i < randomCount; ++i) {
-        if (!packet.hasRemaining(4 + 1 + 4 * 4 + 1)) { packet.skipAll(); return; }
+    for (const auto& row : info.rewards) {
         LfgReward r;
-        r.dungeonId  = packet.readUInt32() & 0x00FFFFFFu;
-        r.done       = packet.readUInt8() != 0;
-        r.money      = packet.readUInt32();
-        r.experience = packet.readUInt32();
-        packet.readUInt32();          // the variable parts, which the server
-        packet.readUInt32();          // sends as zero
-        const uint8_t items = packet.readUInt8();
-        for (uint8_t j = 0; j < items; ++j) {
-            if (!packet.hasRemaining(12)) { packet.skipAll(); return; }
+        r.dungeonId  = row.entry & 0x00FFFFFFu;
+        r.done       = row.done;
+        r.money      = row.money;
+        r.experience = row.xp;
+        for (const auto& it : row.items) {
             LfgRewardItem item;
-            item.itemId        = packet.readUInt32();
-            item.displayInfoId = packet.readUInt32();
-            item.count         = packet.readUInt32();
+            item.itemId = it.itemId; item.displayInfoId = it.displayInfoId; item.count = it.count;
             r.items.push_back(item);
         }
         lfgRewards_.push_back(std::move(r));
     }
-
-    if (!packet.hasRemaining(4)) { packet.skipAll(); return; }
-    const uint32_t lockCount = packet.readUInt32();
     lfgLocks_.clear();
-    for (uint32_t i = 0; i < lockCount && packet.hasRemaining(8); ++i) {
-        // The entry packs the dungeon and its type; the list is keyed by the
-        // dungeon alone, which is what the interface asks with.
-        const uint32_t entry = packet.readUInt32();
-        const uint32_t status = packet.readUInt32();
-        lfgLocks_[entry & 0x00FFFFFFu] = status;
-    }
+    for (const auto& [entry, status] : info.locks) lfgLocks_[entry & 0x00FFFFFFu] = status;
     packet.skipAll();
 
     LOG_INFO("SMSG_LFG_PLAYER_INFO: ", randomCount, " random dungeons, ",
@@ -3550,27 +4049,177 @@ void SocialHandler::handleLfgPlayerInfo(network::Packet& packet) {
     }
 }
 
+// SMSG_LFG_PARTY_INFO (WorldSession::HandleLfgPartyLockInfoRequestOpcode): uint8 member count, then per
+// other member its guid and BuildPlayerLockDungeonBlock (uint32 count, count x {uint32 entry, uint32 status}). The
+// dungeon finder's lock tooltip reads it through GetLFDLockPlayerCount / GetLFDLockInfo.
+void SocialHandler::handleLfgPartyInfo(network::Packet& packet) {
+    lfgPartyLocks_.clear();
+    if (!packet.hasRemaining(1)) { packet.skipAll(); return; }
+    const uint8_t members = packet.readUInt8();
+    for (uint8_t i = 0; i < members; ++i) {
+        if (!packet.hasRemaining(12)) break;
+        LfgPartyLock member;
+        member.guid = packet.readUInt64();
+        const uint32_t count = packet.readUInt32();
+        for (uint32_t j = 0; j < count && packet.hasRemaining(8); ++j) {
+            const uint32_t entry = packet.readUInt32();
+            const uint32_t status = packet.readUInt32();
+            member.locks[entry & 0x00FFFFFFu] = status;
+        }
+        lfgPartyLocks_.push_back(std::move(member));
+    }
+    packet.skipAll();
+    if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("LFG_LOCK_INFO_RECEIVED", {});
+}
+
+// SMSG_UPDATE_LFG_LIST - the raid browser (LFGMgr::RBPacketBuildFull / RBPacketBuildDifference):
+//   uint32 type (LFG_TYPE_RAID), uint32 dungeon, uint8 isDifference,
+//   [isDifference: uint32 deleted, deleted x guid]
+//   uint32 groups, uint32 0, groups x RBPacketAppendGroup
+//   uint32 players, uint32 0, players x RBPacketAppendPlayer
+// A full list replaces the rows; a difference removes the deleted guids and updates or adds the listed ones.
+// AC-layout: SMSG_UPDATE_LFG_LIST - AzerothCore 4e80596 LFGMgr::RBPacketBuildFull / RBPacketBuildDifference:
+// uint32 LFG_TYPE_RAID, uint32 dungeonId, uint8 difference; a difference then has uint32 deleted, deleted x guid;
+// then uint32 groups, uint32 0, RBPacketAppendGroup each (guid, uint32 flags, COMMENT string, ROLES 3 x uint8,
+// BINDED instance guid + uint32 encounter mask), then uint32 players, uint32 0, RBPacketAppendPlayer each (guid,
+// flags, CHARACTERINFO block, COMMENT, GROUPLEADER uint8, GROUPGUID, ROLES uint8, AREA uint32, STATUS uint8,
+// BINDED guid + mask). The read below follows that order flag by flag.
+void SocialHandler::handleUpdateLfgList(network::Packet& packet) {
+    constexpr uint32_t kCharInfo = 0x01, kComment = 0x02, kLeader = 0x04, kGroupGuid = 0x08, kRoles = 0x10,
+                       kArea = 0x20, kStatus = 0x40, kBound = 0x80;
+    if (!packet.hasRemaining(9)) { packet.skipAll(); return; }
+    packet.readUInt32();                                   // LFG_TYPE_RAID
+    const uint32_t dungeonId = packet.readUInt32() & 0x00FFFFFFu;
+    const bool difference = packet.readUInt8() != 0;
+    if (!difference || dungeonId != lfrDungeonId_) { lfrPlayers_.clear(); lfrGroups_.clear(); }
+    lfrDungeonId_ = dungeonId;
+    if (difference) {
+        if (!packet.hasRemaining(4)) { packet.skipAll(); return; }
+        const uint32_t deleted = packet.readUInt32();
+        for (uint32_t i = 0; i < deleted && packet.hasRemaining(8); ++i) {
+            const uint64_t guid = packet.readUInt64();
+            std::erase_if(lfrPlayers_, [guid](const LfrBrowserPlayer& p) { return p.guid == guid; });
+            std::erase_if(lfrGroups_, [guid](const LfrBrowserGroup& g) { return g.guid == guid; });
+        }
+    }
+    if (!packet.hasRemaining(8)) { packet.skipAll(); return; }
+    const uint32_t groups = packet.readUInt32();
+    packet.readUInt32();
+    for (uint32_t i = 0; i < groups; ++i) {
+        if (!packet.hasRemaining(12)) { packet.skipAll(); return; }
+        const uint64_t guid = packet.readUInt64();
+        auto it = std::find_if(lfrGroups_.begin(), lfrGroups_.end(), [guid](const LfrBrowserGroup& g) { return g.guid == guid; });
+        if (it == lfrGroups_.end()) { lfrGroups_.emplace_back(); it = std::prev(lfrGroups_.end()); it->guid = guid; }
+        LfrBrowserGroup& g = *it;
+        g.flags = packet.readUInt32();
+        if (g.flags & kComment) g.comment = packet.readString();
+        if (g.flags & kRoles) {
+            if (!packet.hasRemaining(3)) { packet.skipAll(); return; }
+            for (auto& r : g.roles) r = packet.readUInt8();
+        }
+        if (g.flags & kBound) {
+            if (!packet.hasRemaining(12)) { packet.skipAll(); return; }
+            g.instanceGuid = packet.readUInt64();
+            g.encounterMask = packet.readUInt32();
+        }
+    }
+    if (!packet.hasRemaining(8)) { packet.skipAll(); return; }
+    const uint32_t players = packet.readUInt32();
+    packet.readUInt32();
+    for (uint32_t i = 0; i < players; ++i) {
+        if (!packet.hasRemaining(12)) { packet.skipAll(); return; }
+        const uint64_t guid = packet.readUInt64();
+        auto it = std::find_if(lfrPlayers_.begin(), lfrPlayers_.end(), [guid](const LfrBrowserPlayer& p) { return p.guid == guid; });
+        if (it == lfrPlayers_.end()) { lfrPlayers_.emplace_back(); it = std::prev(lfrPlayers_.end()); it->guid = guid; }
+        LfrBrowserPlayer& p = *it;
+        p.flags = packet.readUInt32();
+        if (p.flags & kCharInfo) {
+            if (!packet.hasRemaining(6 + 6 * 4 + 2 * 4 + 5 * 4 + 4 + 6 * 4)) { packet.skipAll(); return; }
+            p.level = packet.readUInt8(); p.classId = packet.readUInt8(); p.race = packet.readUInt8();
+            for (auto& t : p.talents) t = packet.readUInt8();
+            p.armor = packet.readUInt32(); p.spellDamage = packet.readUInt32(); p.spellHeal = packet.readUInt32();
+            p.critMelee = packet.readUInt32(); p.critRanged = packet.readUInt32(); p.critSpell = packet.readUInt32();
+            p.mp5 = packet.readFloat(); p.mp5Combat = packet.readFloat();
+            p.attackPower = packet.readUInt32(); p.agility = packet.readUInt32();
+            p.health = packet.readUInt32(); p.mana = packet.readUInt32();
+            p.online = packet.readUInt32() != 0;
+            p.avgItemLevel = packet.readFloat();
+            p.defense = packet.readUInt32(); p.dodge = packet.readUInt32(); p.block = packet.readUInt32();
+            p.parry = packet.readUInt32(); p.haste = packet.readUInt32(); p.expertise = packet.readUInt32();
+        }
+        if (p.flags & kComment) p.comment = packet.readString();
+        if (p.flags & kLeader) { if (!packet.hasRemaining(1)) { packet.skipAll(); return; } p.isGroupLeader = packet.readUInt8() != 0; }
+        else p.isGroupLeader = false;
+        if (p.flags & kGroupGuid) { if (!packet.hasRemaining(8)) { packet.skipAll(); return; } p.groupGuid = packet.readUInt64(); }
+        else p.groupGuid = 0;
+        if (p.flags & kRoles) { if (!packet.hasRemaining(1)) { packet.skipAll(); return; } p.roles = packet.readUInt8(); }
+        if (p.flags & kArea) { if (!packet.hasRemaining(4)) { packet.skipAll(); return; } p.areaId = packet.readUInt32(); }
+        if (p.flags & kStatus) { if (!packet.hasRemaining(1)) { packet.skipAll(); return; } packet.readUInt8(); }
+        if (p.flags & kBound) {
+            if (!packet.hasRemaining(12)) { packet.skipAll(); return; }
+            p.instanceGuid = packet.readUInt64();
+            p.encounterMask = packet.readUInt32();
+        }
+        // The browser names its rows; the packet carries guids alone, as the reference client resolves them too.
+        if (owner_.lookupName(guid).empty()) owner_.queryPlayerName(guid);
+    }
+    packet.skipAll();
+    LOG_INFO("SMSG_UPDATE_LFG_LIST: dungeon ", dungeonId, difference ? " (difference)" : "", ", ",
+             lfrGroups_.size(), " groups, ", lfrPlayers_.size(), " players");
+    if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("UPDATE_LFG_LIST", {});
+}
+
+// CMSG_SEARCH_LFG_JOIN / CMSG_SEARCH_LFG_LEAVE (WorldSession::HandleLfrSearchJoinOpcode / LeaveOpcode): uint32
+// dungeon entry. Joining answers with the cached list for that dungeon (LFGMgr::SendRaidBrowserCachedList).
+void SocialHandler::searchLfgJoin(uint32_t dungeonId) {
+    if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket() || dungeonId == 0) return;
+    lfrDungeonId_ = dungeonId & 0x00FFFFFFu;
+    network::Packet pkt(wireOpcode(Opcode::CMSG_SEARCH_LFG_JOIN));
+    pkt.writeUInt32(lfrDungeonId_);
+    owner_.getSocket()->send(pkt);
+}
+
+void SocialHandler::noteLocalLfrSearch(uint32_t dungeonId) {
+    if (dungeonId) { lfrDungeonId_ = dungeonId & 0x00FFFFFFu; return; }
+    lfrSearching_ = false;
+    lfrPlayers_.clear();
+    lfrGroups_.clear();
+    if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("UPDATE_LFG_LIST", {});
+}
+
+void SocialHandler::searchLfgLeave() {
+    if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
+    network::Packet pkt(wireOpcode(Opcode::CMSG_SEARCH_LFG_LEAVE));
+    pkt.writeUInt32(lfrDungeonId_);
+    owner_.getSocket()->send(pkt);
+    lfrSearching_ = false;
+    lfrPlayers_.clear();
+    lfrGroups_.clear();
+    if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("UPDATE_LFG_LIST", {});
+}
+
 void SocialHandler::handleLfgQueueStatus(network::Packet& packet) {
     // Thirty-one bytes, not thirty-three: dungeon, five wait times, three
     // one-byte "needed" counts, and the time queued. The old length check was
     // longer than the packet the server sends, so this returned before reading
     // anything and the queue status never updated at all - no wait times, no
     // time in queue.
-    if (!packet.hasRemaining(31)) return;
-    lfgDungeonId_ = packet.readUInt32();
+    LfgQueueStatusData qs;
+    if (!parseLfgQueueStatus(packet, qs)) return;
+    lfgDungeonId_ = qs.dungeonEntry;
     // Two different numbers, and the panel shows them in two different places:
     // the average across everyone queued for this dungeon, and the estimate for
     // this player in the role they picked. They were being collapsed into one.
-    lfgAvgWaitSec_ = static_cast<int32_t>(packet.readUInt32());
-    lfgMyWaitSec_  = static_cast<int32_t>(packet.readUInt32());
-    lfgWaitTank_   = static_cast<int32_t>(packet.readUInt32());
-    lfgWaitHealer_ = static_cast<int32_t>(packet.readUInt32());
-    lfgWaitDps_    = static_cast<int32_t>(packet.readUInt32());
+    lfgAvgWaitSec_ = qs.avgWait;
+    lfgMyWaitSec_  = qs.myWait;
+    lfgWaitTank_   = qs.waitTank;
+    lfgWaitHealer_ = qs.waitHealer;
+    lfgWaitDps_    = qs.waitDps;
     // Three of these, one per role, and only one was being read - so the time
     // in queue came from two bytes of the needed-counts and two of its own.
-    lfgNeedTank_   = packet.readUInt8();
-    lfgNeedHealer_ = packet.readUInt8();
-    lfgNeedDps_    = packet.readUInt8();
+    lfgNeedTank_   = qs.needTank;
+    lfgNeedHealer_ = qs.needHealer;
+    lfgNeedDps_    = qs.needDps;
     // Seconds, not milliseconds. Every time on this packet is a difference of
     // two time_t values on the server, and all three were being divided by a
     // thousand on the way in - so the queue timer read 0:00 for the whole wait
@@ -3580,7 +4229,7 @@ void SocialHandler::handleLfgQueueStatus(network::Packet& packet) {
     //
     // -1 is the server saying it does not know yet, and it is kept: the panel
     // tests for it and says so, where a zero claims the group is instant.
-    lfgQueuedSeconds_ = packet.readUInt32();
+    lfgQueuedSeconds_ = qs.queuedSeconds;
     lfgState_ = LfgState::Queued;
     // Read and then kept to itself. The wait time is what the queue window
     // counts up, and LFDSearchStatus_Update is reached from this event and no
@@ -3628,32 +4277,26 @@ void SocialHandler::handleLfgProposalUpdate(network::Packet& packet) {
     // was taken on a number assembled from the wrong bytes, which is why the
     // pop never behaved: it was not that the state was unhandled, it was never
     // read.
-    if (!packet.hasRemaining(15)) return;
-    const uint32_t dungeonEntry = packet.readUInt32();
-    const uint32_t proposalState = packet.readUInt8();
-    const uint32_t proposalId = packet.readUInt32();
-    const uint32_t encountersDone = packet.readUInt32();
+    LfgProposalData pd;
+    if (!parseLfgProposalUpdate(packet, pd)) {
+        if (owner_.isLocalExploration()) LOG_WARNING("[LOCAL_LFG] malformed proposal packet");
+        return;
+    }
+    const uint32_t dungeonEntry = pd.dungeonEntry;
+    const uint32_t proposalState = pd.state;
+    const uint32_t proposalId = pd.proposalId;
     // "silent" means do NOT raise the window - the player is already in the
     // group being proposed to, so there is nothing to accept.
-    const bool silent = packet.readUInt8() != 0;
-    const uint8_t groupSize = packet.hasRemaining(1) ? packet.readUInt8() : 0;
-    (void)encountersDone;
+    const bool silent = pd.silent;
 
     // The entry packs the dungeon and its type, the same way
     // LFGDungeonData::Entry builds it.
     const uint32_t dungeonId = dungeonEntry & 0x00FFFFFFu;
 
-    lfgProposalMembers_.clear();
-    for (uint8_t i = 0; i < groupSize && packet.hasRemaining(9); ++i) {
-        LfgProposalMember m;
-        m.role      = packet.readUInt32();
-        m.isSelf    = packet.readUInt8() != 0;
-        m.inDungeon = packet.readUInt8() != 0;
-        m.sameGroup = packet.readUInt8() != 0;
-        m.answered  = packet.readUInt8() != 0;
-        m.accepted  = packet.readUInt8() != 0;
-        lfgProposalMembers_.push_back(m);
-    }
+    if (owner_.isLocalExploration())
+        LOG_INFO("[LOCAL_LFG] client proposal=", proposalId, " dungeon=", dungeonId,
+                 " state=", proposalState, " silent=", silent, " members=", pd.members.size());
+    lfgProposalMembers_ = std::move(pd.members);
 
     lfgDungeonId_ = dungeonId; lfgProposalId_ = proposalId;
     switch (proposalState) {
@@ -3667,7 +4310,9 @@ void SocialHandler::handleLfgProposalUpdate(network::Packet& packet) {
             break;
         }
         case kProposalFailed:
-            lfgState_ = LfgState::Queued; lfgProposalId_ = 0;
+            // Local removal is delivered before the final failed proposal.
+            if (!owner_.isLocalExploration() || lfgState_ != LfgState::None) lfgState_ = LfgState::Queued;
+            lfgProposalId_ = 0;
             owner_.addUIError("Dungeon Finder: Group proposal failed.");
             owner_.addSystemChatMessage("Dungeon Finder: Group proposal failed.");
             break;
@@ -3704,11 +4349,13 @@ void SocialHandler::handleLfgProposalUpdate(network::Packet& packet) {
             if (!silent && shownProposalId_ != proposalId) {
                 shownProposalId_ = proposalId;
                 fire("LFG_PROPOSAL_SHOW", {});
+                if (owner_.isLocalExploration()) LOG_INFO("[LOCAL_LFG] FrameXML LFG_PROPOSAL_SHOW id=", proposalId);
             }
             break;
         case kProposalFailed:
             shownProposalId_ = 0;
             fire("LFG_PROPOSAL_FAILED", {});
+            if (owner_.isLocalExploration()) fire("LFG_UPDATE", {});
             break;
         case kProposalSuccess:
             shownProposalId_ = 0;
@@ -3724,9 +4371,12 @@ void SocialHandler::handleLfgRoleCheckUpdate(network::Packet& packet) {
     // starting. This read the state and threw it away, then took the starting
     // flag for the state - so the branches below ran on 0 or 1 and never saw
     // the values they test for.
-    if (!packet.hasRemaining(6)) return;
-    const uint32_t roleCheckState = packet.readUInt32();
-    packet.readUInt8();   // initiating
+    //
+    // parsed by parseLfgRoleCheckUpdate, which reads the members after the count as well:
+    // AzerothCore's SendLfgRoleCheckUpdate writes guid, ready, roles and level for each, leader first.
+    LfgRoleCheckData rc;
+    if (!parseLfgRoleCheckUpdate(packet, rc)) return;
+    const uint32_t roleCheckState = rc.state;
 
     // The dungeons being checked for, and how many are in the group. Both were
     // stopped at: the count was read and the list behind it left on the wire.
@@ -3739,13 +4389,12 @@ void SocialHandler::handleLfgRoleCheckUpdate(network::Packet& packet) {
     // Each dungeon arrives as its LFGDungeons entry, which packs the type into
     // the top byte the same way the queue list does above.
     lfgRoleCheckDungeons_.clear();
-    const uint8_t dungeonCount = packet.readUInt8();
-    for (uint8_t i = 0; i < dungeonCount && packet.hasRemaining(4); ++i) {
-        const uint32_t entry = packet.readUInt32();
+    for (const uint32_t entry : rc.dungeonEntries) {
         lfgRoleCheckDungeons_.push_back({.dungeonId = entry & 0x00FFFFFFu,
                                          .typeId = static_cast<uint8_t>((entry >> 24) & 0xFFu)});
     }
-    lfgRoleCheckMembers_ = packet.hasRemaining(1) ? packet.readUInt8() : 0;
+    lfgRoleCheckMembers_ = rc.memberCount;
+    lfgRoleCheckMemberList_ = std::move(rc.members);
 
     if (roleCheckState == 1) lfgState_ = LfgState::Queued;
     else if (roleCheckState == 3) { lfgState_ = LfgState::None; owner_.addUIError("Dungeon Finder: Role check failed - missing required role."); owner_.addSystemChatMessage("Dungeon Finder: Role check failed - missing required role."); }
@@ -3844,17 +4493,11 @@ void SocialHandler::handleLfgUpdatePlayer(network::Packet& packet) {
     //     uint8  dungeonCount
     //     uint32 dungeon x dungeonCount
     //     cstring comment
-    if (!packet.hasRemaining(2)) return;
-    const uint8_t updateType = packet.readUInt8();
-    const bool extraInfo = packet.readUInt8() != 0;
-    bool queued = false;
-    if (extraInfo && packet.hasRemaining(4)) {
-        queued = packet.readUInt8() != 0;
-        packet.readUInt8();
-        packet.readUInt8();
-        readLfgDungeonList(packet);
-    }
-    applyLfgUpdate(updateType, extraInfo, queued, /*inDungeon=*/false);
+    // parsed by parseLfgUpdate, which reads the comment as well.
+    LfgUpdateData u;
+    if (!parseLfgUpdate(packet, /*party=*/false, u)) return;
+    applyLfgDungeonList(u);
+    applyLfgUpdate(u.updateType, u.extraInfo, u.queued, /*inDungeon=*/false);
 }
 
 void SocialHandler::handleLfgUpdateParty(network::Packet& packet) {
@@ -3874,37 +4517,28 @@ void SocialHandler::handleLfgUpdateParty(network::Packet& packet) {
     //     uint8  dungeonCount
     //     uint32 dungeon x dungeonCount
     //     cstring comment
-    if (!packet.hasRemaining(2)) return;
-    const uint8_t updateType = packet.readUInt8();
-    const bool extraInfo = packet.readUInt8() != 0;
-    bool queued = false;
-    bool joined = false;
-    if (extraInfo && packet.hasRemaining(8)) {
-        joined = packet.readUInt8() != 0;
-        queued = packet.readUInt8() != 0;
-        for (int i = 0; i < 5; ++i) packet.readUInt8();
-        readLfgDungeonList(packet);
-    }
+    LfgUpdateData u;
+    if (!parseLfgUpdate(packet, /*party=*/true, u)) return;
+    applyLfgDungeonList(u);
     // The party's join flag covers being in the dungeon as well as being in the
     // queue, so it only means "in a dungeon" when the queue flag is off.
-    applyLfgUpdate(updateType, extraInfo, queued, joined && !queued);
+    applyLfgUpdate(u.updateType, u.extraInfo, u.queued, u.joined && !u.queued);
 }
 
 /// The dungeons the update is about. The first is the one the queue window
 /// names; the comment after them is the group's listing text, which this
 /// client does not offer a way to set.
-void SocialHandler::readLfgDungeonList(network::Packet& packet) {
-    if (!packet.hasRemaining(1)) return;
-    const uint8_t count = packet.readUInt8();
-    for (uint8_t i = 0; i < count && packet.hasRemaining(4); ++i) {
-        const uint32_t dungeonEntry = packet.readUInt32();
-        if (i == 0) lfgDungeonId_ = dungeonEntry & 0x00FFFFFFu;
-    }
+void SocialHandler::applyLfgDungeonList(const LfgUpdateData& update) {
+    if (!update.dungeonEntries.empty()) lfgDungeonId_ = update.dungeonEntries.front() & 0x00FFFFFFu;
+    if (update.extraInfo) lfgComment_ = update.comment;
 }
 
 /// The state the packet describes, and a word about it if it moved.
 void SocialHandler::applyLfgUpdate(uint8_t updateType, bool extraInfo,
                                    bool queued, bool inDungeon) {
+    // The local authority uses one join code (5). The external protocol
+    // table also reserves 6 for an alternate join, shifting the later codes.
+    if (owner_.isLocalExploration() && updateType >= 6 && updateType <= 15) ++updateType;
     const LfgState previous = lfgState_;
 
     // A proposal is the one state the flags do not distinguish: the server
@@ -3976,25 +4610,8 @@ void SocialHandler::handleLfgPlayerReward(network::Packet& packet) {
     // change immediately; shift the meaning of five fields that are all uint32
     // and the two readings line up byte for byte. A same-width misalignment is
     // the one shape that sweep cannot see.
-    if (!packet.hasRemaining(4 + 4 + 1 + 4 + 4 + 4 + 4 + 4 + 1)) return;
     LfgCompletionReward reward;
-    reward.randomDungeonId = packet.readUInt32();
-    reward.dungeonId       = packet.readUInt32();
-    reward.done            = packet.readUInt8() != 0;
-    packet.readUInt32();   // the constant 1
-    reward.money           = packet.readUInt32();
-    reward.xp              = packet.readUInt32();
-    packet.readUInt32();
-    packet.readUInt32();
-    const uint8_t itemNum = packet.readUInt8();
-    for (uint8_t i = 0; i < itemNum && packet.hasRemaining(12); ++i) {
-        LfgCompletionReward::Item item;
-        item.itemId    = packet.readUInt32();
-        item.displayId = packet.readUInt32();
-        item.count     = packet.readUInt32();
-        reward.items.push_back(item);
-    }
-    reward.valid = true;
+    if (!parseLfgPlayerReward(packet, reward)) return;
     lfgCompletionReward_ = reward;
 
     const uint32_t money = reward.money;
@@ -4028,22 +4645,23 @@ void SocialHandler::handleLfgBootProposalUpdate(network::Packet& packet) {
     // The victim's GUID sits between the three flags and the counts, and was
     // not being read - so every number after it came from eight bytes earlier
     // than it should have.
-    if (!packet.hasRemaining(27)) return;
-    bool inProgress = packet.readUInt8() != 0;
+    LfgBootData bd;
+    if (!parseLfgBootProposalUpdate(packet, bd)) return;
+    bool inProgress = bd.inProgress;
     // Both were read and dropped. The vote dialog needs them: didVote decides
     // whether it shows the buttons or the tally, and myVote which of the two
     // is lit.
-    lfgBootDidVote_ = packet.readUInt8() != 0;
-    lfgBootMyVote_  = packet.readUInt8() != 0;
+    lfgBootDidVote_ = bd.didVote;
+    lfgBootMyVote_  = bd.myVote;
     lfgBootInProgress_ = inProgress;
-    lfgBootVictimGuid_ = packet.readUInt64();
-    uint32_t totalVotes = packet.readUInt32();
-    uint32_t bootVotes = packet.readUInt32();
-    uint32_t timeLeft = packet.readUInt32();
-    uint32_t votesNeeded = packet.readUInt32();
+    lfgBootVictimGuid_ = bd.victim;
+    uint32_t totalVotes = bd.totalVotes;
+    uint32_t bootVotes = bd.agreeVotes;
+    uint32_t timeLeft = bd.timeLeft;
+    uint32_t votesNeeded = bd.votesNeeded;
     lfgBootVotes_ = bootVotes; lfgBootTotal_ = totalVotes;
     lfgBootTimeLeft_ = timeLeft; lfgBootNeeded_ = votesNeeded;
-    if (packet.getReadPos() < packet.getSize()) lfgBootReason_ = packet.readString();
+    lfgBootReason_ = bd.reason;   // always written, possibly empty
     // The packet carries one string and it is the reason. The victim is the
     // guid above - AzerothCore writes `data << boot.victim` and then the
     // reason, and nothing else - so a second string was being looked for that
@@ -4071,8 +4689,8 @@ void SocialHandler::handleLfgTeleportDenied(network::Packet& packet) {
     // A uint32, read as a byte. Little-endian kept it working - every reason
     // is a small number - but the read was the wrong width and the next edit
     // to this handler would have inherited it.
-    if (!packet.hasRemaining(4)) return;
-    const uint32_t reason = packet.readUInt32();
+    uint32_t reason = 0;   // 4.1894 AC WorldSession::SendLfgTeleportError: uint32 err (parseU32Notice)
+    if (!parseU32Notice(packet, reason)) return;
     owner_.addSystemChatMessage(std::string("Dungeon Finder: ") + lfgTeleportDeniedString(reason));
 }
 
@@ -4096,8 +4714,8 @@ void SocialHandler::lfgLeave() {
     lfgState_ = LfgState::None;
     const uint16_t wire = wireOpcode(Opcode::CMSG_LFG_LEAVE);
     if (wire == 0xFFFF) return;   // no dungeon finder before Wrath
-    network::Packet pkt(wire);
-    pkt.writeUInt32(0); pkt.writeUInt32(0); pkt.writeUInt32(0);
+    // AC's LFGLeave::Read() reads nothing; the three zero words sent here were never read.
+    network::Packet pkt = request::lfgLeave();
     owner_.getSocket()->send(pkt);
 }
 
@@ -4115,8 +4733,7 @@ void SocialHandler::lfgSetRoles(uint8_t roles) {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
     const uint32_t wire = wireOpcode(Opcode::CMSG_LFG_SET_ROLES);
     if (wire == 0xFFFF) return;
-    network::Packet pkt(static_cast<uint16_t>(wire));
-    pkt.writeUInt8(roles);
+    network::Packet pkt = request::lfgSetRoles(roles);
     owner_.getSocket()->send(pkt);
 }
 
@@ -4124,8 +4741,7 @@ void SocialHandler::lfgAcceptProposal(uint32_t proposalId, bool accept) {
     if (!owner_.getSocket()) return;
     const uint16_t wire = wireOpcode(Opcode::CMSG_LFG_PROPOSAL_RESULT);
     if (wire == 0xFFFF) return;   // no dungeon finder before Wrath
-    network::Packet pkt(wire);
-    pkt.writeUInt32(proposalId); pkt.writeUInt8(accept ? 1 : 0);
+    network::Packet pkt = request::lfgProposalResult(proposalId, accept);
     owner_.getSocket()->send(pkt);
 }
 
@@ -4133,8 +4749,7 @@ void SocialHandler::lfgTeleport(bool toLfgDungeon) {
     if (!owner_.getSocket()) return;
     const uint16_t wire = wireOpcode(Opcode::CMSG_LFG_TELEPORT);
     if (wire == 0xFFFF) return;   // no dungeon finder before Wrath
-    network::Packet pkt(wire);
-    pkt.writeUInt8(toLfgDungeon ? 0 : 1);
+    network::Packet pkt = request::lfgTeleport(!toLfgDungeon);
     owner_.getSocket()->send(pkt);
 }
 
@@ -4142,8 +4757,7 @@ void SocialHandler::lfgSetBootVote(bool vote) {
     if (!owner_.getSocket()) return;
     uint16_t wireOp = wireOpcode(Opcode::CMSG_LFG_SET_BOOT_VOTE);
     if (wireOp == 0xFFFF) return;
-    network::Packet pkt(wireOp);
-    pkt.writeUInt8(vote ? 1 : 0);
+    network::Packet pkt = request::lfgSetBootVote(vote);
     owner_.getSocket()->send(pkt);
 }
 
@@ -4198,11 +4812,11 @@ void SocialHandler::handleArenaTeamCommandResult(network::Packet& packet) {
 }
 
 void SocialHandler::handleArenaTeamQueryResponse(network::Packet& packet) {
-    if (!packet.hasRemaining(4)) return;
-    uint32_t teamId = packet.readUInt32();
-    std::string teamName = packet.readString();
-    uint32_t teamType = 0;
-    if (packet.hasRemaining(4)) teamType = packet.readUInt32();
+    ArenaTeamQueryData q;  // 4.1890 AC ArenaTeam::Query, emblem fields included (session_packets.cpp)
+    if (!parseArenaTeamQueryResponse(packet, q)) return;
+    const uint32_t teamId = q.teamId;
+    const std::string teamName = q.name;
+    const uint32_t teamType = q.type;
     bool known = false;
     for (auto& s : arenaTeamStats_) { if (s.teamId == teamId) { s.teamName = teamName; s.teamType = teamType; known = true; break; } }
     if (!known) {
@@ -4225,37 +4839,10 @@ void SocialHandler::handleArenaTeamRoster(network::Packet& packet) {
     // member after it followed from there. The roster was wrong from its first
     // row, and nothing about it looked like a length fault: the packet is long
     // enough either way.
-    if (!packet.hasRemaining(13)) return;
-    const uint32_t teamId = packet.readUInt32();
-    // 3.0.8 added this, and it does more than mark a version: the server writes
-    // the two trailing floats per member only when it is set.
-    const bool hasTrailingFloats = packet.readUInt8() != 0;
-    const uint32_t memberCount = std::min(packet.readUInt32(), 100u);
-    /*uint32_t teamType =*/ packet.readUInt32();
-    ArenaTeamRoster roster; roster.teamId = teamId; roster.members.reserve(memberCount);
-    for (uint32_t i = 0; i < memberCount; ++i) {
-        if (!packet.hasRemaining(12)) break;
-        ArenaTeamMember m;
-        m.guid = packet.readUInt64(); m.online = (packet.readUInt8() != 0); m.name = packet.readString();
-        // Captain flag, level and class sit between the name and the record -
-        // six bytes this went straight past, so the games played were the
-        // captain flag, the wins were the level and class with two bytes of the
-        // real figure behind them, and so on down the row.
-        if (!packet.hasRemaining(6)) break;
-        m.isCaptain = (packet.readUInt32() == 0);   // 0 captain, 1 member
-        m.level     = packet.readUInt8();
-        m.classId   = packet.readUInt8();
-        if (!packet.hasRemaining(20)) break;
-        m.weekGames = packet.readUInt32(); m.weekWins = packet.readUInt32();
-        m.seasonGames = packet.readUInt32(); m.seasonWins = packet.readUInt32(); m.personalRating = packet.readUInt32();
-        // Only when the header said so. Taking them whenever eight bytes were
-        // left ate the next member's guid on every roster of more than one.
-        if (hasTrailingFloats) {
-            if (!packet.hasRemaining(8)) break;
-            packet.readFloat(); packet.readFloat();
-        }
-        roster.members.push_back(std::move(m));
-    }
+    // read by parseArenaTeamRoster (AC ArenaTeam::Roster), tested field by field.
+    ArenaTeamRoster roster;
+    if (!parseArenaTeamRoster(packet, roster)) return;
+    const uint32_t teamId = roster.teamId;
     bool replaced = false;
     for (auto& r : arenaTeamRosters_) { if (r.teamId == teamId) { r = std::move(roster); replaced = true; break; } }
     if (!replaced) arenaTeamRosters_.push_back(std::move(roster));
@@ -4276,20 +4863,48 @@ void SocialHandler::handleArenaTeamRoster(network::Packet& packet) {
 }
 
 void SocialHandler::handleArenaTeamInvite(network::Packet& packet) {
-    std::string playerName = packet.readString();
-    std::string teamName = packet.readString();
-    owner_.addSystemChatMessage(playerName + " has invited you to join " + teamName + ".");
+    std::string playerName, teamName;   // 4.1894 AC HandleArenaTeamInviteOpcode: two names (parseTwoStrings)
+    if (!parseTwoStrings(packet, playerName, teamName)) return;
+    // UIParent's ARENA_TEAM_INVITE_REQUEST shows the accept / decline popup (AcceptArenaTeam, DeclineArenaTeam).
+    if (owner_.addonEventCallbackRef()) {
+        const auto e = arenaTeamInviteEvent(playerName, teamName);
+        owner_.fireAddonEvent(e.name, e.args);
+    } else owner_.addSystemChatMessage(playerName + " has invited you to join " + teamName + ".");
 }
 
 void SocialHandler::handleArenaTeamEvent(network::Packet& packet) {
-    if (!packet.hasRemaining(1)) return;
-    uint8_t event = packet.readUInt8();
-    uint8_t strCount = 0;
-    if (packet.hasRemaining(1)) strCount = packet.readUInt8();
-    std::string param1, param2;
-    if (strCount >= 1 && packet.getSize() > packet.getReadPos()) param1 = packet.readString();
-    if (strCount >= 2 && packet.getSize() > packet.getReadPos()) param2 = packet.readString();
+    // parseArenaTeamEvent (AC ArenaTeam::BroadcastEvent) reads the strings and the trailing guid,
+    // which was left unread.
+    ArenaTeamEventData ev;
+    if (!parseArenaTeamEvent(packet, ev)) return;
+    const uint8_t event = ev.event;
+    const uint8_t strCount = static_cast<uint8_t>(ev.strings.size());
+    std::string param1 = strCount >= 1 ? ev.strings[0] : std::string();
+    std::string param2 = strCount >= 2 ? ev.strings[1] : std::string();
     std::string msg;
+    if (isActiveExpansion("wotlk")) {
+        // AzerothCore's ArenaTeamEvents are the GlobalStrings indices 3-8,
+        // with up to three strings and a trailing guid (ArenaTeam::BroadcastEvent):
+        //   3 join (player, team)     4 leave (player, team)
+        //   5 remove (player, team, captain)   6 leader is (player, team)
+        //   7 leader changed (old, new, team)  8 disbanded (captain, team)
+        // The table below counted from 0, so a join read as "removed", a leave
+        // as "captain changed", a removal as "disbanded", and 6-8 as unknown.
+        std::string param3 = strCount >= 3 ? ev.strings[2] : std::string();
+        switch (event) {
+            case 3: msg = param1 + " has joined " + param2 + "."; break;
+            case 4: msg = param1 + " has left " + param2 + "."; break;
+            case 5: msg = param1 + " has been kicked out of " + param2 + " by " + param3 + "."; break;
+            case 6: msg = param1 + " is the captain of " + param2 + "."; break;
+            case 7: msg = param1 + " has made " + param2 + " the new captain of " + param3 + "."; break;
+            case 8: msg = param1 + " has disbanded " + param2 + "."; break;
+            default: msg = "Arena team event " + std::to_string(event); if (!param1.empty()) msg += ": " + param1; break;
+        }
+        packet.skipAll();
+        owner_.addSystemChatMessage(msg);
+        if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("ARENA_TEAM_UPDATE", {});
+        return;
+    }
     switch (event) {
         case 0: msg = param1.empty() ? "A player has joined your arena team." : param1 + " has joined your arena team."; break;
         case 1: msg = param1.empty() ? "A player has left the arena team." : param1 + " has left the arena team."; break;
@@ -4303,22 +4918,30 @@ void SocialHandler::handleArenaTeamEvent(network::Packet& packet) {
 }
 
 void SocialHandler::handleArenaTeamStats(network::Packet& packet) {
-    if (!packet.hasRemaining(28)) return;
     ArenaTeamStats stats;
-    stats.teamId = packet.readUInt32(); stats.rating = packet.readUInt32();
-    stats.weekGames = packet.readUInt32(); stats.weekWins = packet.readUInt32();
-    stats.seasonGames = packet.readUInt32(); stats.seasonWins = packet.readUInt32();
-    stats.rank = packet.readUInt32();
+    if (!parseArenaTeamStats(packet, stats)) return;  // 4.1890 AC ArenaTeam::SendStats
+    const uint32_t teamId = stats.teamId;
+    bool named = false;
+    bool found = false;
     for (auto& s : arenaTeamStats_) {
-        if (s.teamId == stats.teamId) { stats.teamName = std::move(s.teamName); stats.teamType = s.teamType; s = std::move(stats); return; }
+        if (s.teamId == stats.teamId) {
+            stats.teamName = std::move(s.teamName); stats.teamType = s.teamType; s = std::move(stats);
+            named = !s.teamName.empty(); found = true; break;
+        }
     }
-    arenaTeamStats_.push_back(std::move(stats));
+    if (!found) arenaTeamStats_.push_back(std::move(stats));
+    // a team known only by its id (the stats carry no name or type): CMSG_ARENA_TEAM_QUERY, AC
+    // WorldSession::HandleArenaTeamQueryOpcode (`>> arenaTeamId`), answers SMSG_ARENA_TEAM_QUERY_RESPONSE with the name,
+    // type and emblem the PvP frame shows. Once per team, so a stats packet the answer repeats never asks again.
+    if (!named && teamId && owner_.getSocket() && arenaTeamsQueried_.insert(teamId).second) {
+        network::Packet pkt = request::arenaTeamQuery(teamId);
+        owner_.getSocket()->send(pkt);
+    }
 }
 
 void SocialHandler::requestArenaTeamRoster(uint32_t teamId) {
     if (!owner_.getSocket()) return;
-    network::Packet pkt(wireOpcode(Opcode::CMSG_ARENA_TEAM_ROSTER));
-    pkt.writeUInt32(teamId);
+    network::Packet pkt = request::arenaTeamRoster(teamId);
     owner_.getSocket()->send(pkt);
 }
 
@@ -4326,6 +4949,14 @@ void SocialHandler::handleArenaError(network::Packet& packet) {
     if (!packet.hasRemaining(4)) return;
     uint32_t error = packet.readUInt32();
     std::string msg;
+    // AzerothCore sends this one case only (SendNotInArenaTeamPacket):
+    // uint32 0 and then the bracket as a uint8, for joining an arena queue
+    // without a team of that size. It came out as "Arena error (code 0)".
+    if (error == 0 && packet.hasRemaining(1)) {
+        const unsigned type = packet.readUInt8();
+        owner_.addSystemChatMessage("You are not in a " + std::to_string(type) + "v" + std::to_string(type) + " arena team.");
+        return;
+    }
     switch (error) {
         case 1: msg = "The other team is not big enough."; break;
         case 2: msg = "That team is full."; break;
@@ -4337,96 +4968,35 @@ void SocialHandler::handleArenaError(network::Packet& packet) {
 }
 
 void SocialHandler::handlePvpLogData(network::Packet& packet) {
-    auto remaining = [&]() { return packet.getRemainingSize(); };
-    if (remaining() < 1) return;
-    // The layout is settled and the dump that asked about it is gone.
-    //
-    // The question it existed to answer - whether there is a team byte after
-    // the guid - is answered by the source rather than by a byte count, and the
-    // answer is "in an arena, yes; in a battleground, no". They are two
-    // different rows written by two different overrides, and the type byte at
-    // the top of this packet says which one follows.
-    bgScoreboard_ = BgScoreboardData{};
-    bgScoreboard_.isArena = (packet.readUInt8() != 0);
-    if (bgScoreboard_.isArena) {
-        for (auto& arenaTeam : bgScoreboard_.arenaTeams) {
-            if (remaining() < 20) { packet.skipAll(); return; }
-            arenaTeam.ratingChange = packet.readUInt32();
-            arenaTeam.newRating = packet.readUInt32();
-            packet.readUInt32(); packet.readUInt32(); packet.readUInt32();
-            arenaTeam.teamName = remaining() > 0 ? packet.readString() : "";
+    // the read is parsePvpLogData (session_packets.cpp, AzerothCore 4e80596 Battleground::BuildPvPLogDataPacket),
+    // tested in tools/tests/wotlk_server_packets_ac_test.cpp; names are not on the wire and come from the entities.
+    BgScoreboardData board;
+    if (!parsePvpLogData(packet, board, isActiveExpansion("wotlk"))) return;
+    for (auto& ps : board.players) {
+        auto ent = owner_.getEntityManager().getEntity(ps.guid);
+        if (ent && (ent->getType() == game::ObjectType::PLAYER || ent->getType() == game::ObjectType::UNIT)) {
+            auto u = std::static_pointer_cast<game::Unit>(ent);
+            if (!u->getName().empty()) ps.name = u->getName();
         }
     }
-    // Ended, and the winner, BEFORE the player count. This was read after the
-    // players, where there is nothing left to read it from.
-    if (remaining() < 1) return;
-    bgScoreboard_.hasWinner = (packet.readUInt8() != 0);
-    if (bgScoreboard_.hasWinner) {
-        if (remaining() < 1) return;
-        bgScoreboard_.winner = packet.readUInt8();
-    }
-
-    if (remaining() < 4) return;
-    uint32_t playerCount = packet.readUInt32();
-    bgScoreboard_.players.reserve(playerCount);
-    for (uint32_t i = 0; i < playerCount && remaining() >= 12; ++i) {
-        BgPlayerScore ps;
-        ps.guid = packet.readUInt64();
-        // Two different rows, and the type byte at the top says which.
-        //
-        // BattlegroundScore::AppendToPacket - killing blows, honourable kills,
-        // deaths, bonus honour, damage, healing. No team.
-        // ArenaScore::AppendToPacket - killing blows, a team BYTE, damage,
-        // healing. No honourable kills, deaths or honour at all.
-        //
-        // This read one row that was neither: a team byte from the arena
-        // shape followed by the battleground's four counters, then a stat block
-        // with null-terminated names that no core writes. Everything after the
-        // guid was off by a byte, and damage and healing were skipped entirely
-        // - which is why GetBattlefieldScore answered zero for both.
-        ps.killingBlows = packet.readUInt32();
-        if (bgScoreboard_.isArena) {
-            if (remaining() < 1) { bgScoreboard_.players.push_back(std::move(ps)); break; }
-            ps.team = packet.readUInt8();
-            ps.hasTeam = true;
-        } else {
-            if (remaining() < 12) { bgScoreboard_.players.push_back(std::move(ps)); break; }
-            ps.honorableKills = packet.readUInt32();
-            ps.deaths         = packet.readUInt32();
-            ps.bonusHonor     = packet.readUInt32();
-            // No team on the wire for a battleground. The byte that used to
-            // fill this was the low byte of the killing blows, so the faction
-            // tabs were already filtering on nothing; leaving it unset is the
-            // same amount of information, honestly labelled.
-        }
-        if (remaining() < 8) { bgScoreboard_.players.push_back(std::move(ps)); break; }
-        ps.damageDone  = packet.readUInt32();
-        ps.healingDone = packet.readUInt32();
-
-        { auto ent = owner_.getEntityManager().getEntity(ps.guid);
-          if (ent && (ent->getType() == game::ObjectType::PLAYER || ent->getType() == game::ObjectType::UNIT))
-              { auto u = std::static_pointer_cast<game::Unit>(ent); if (!u->getName().empty()) ps.name = u->getName(); } }
-
-        // BuildObjectivesBlock: a count and that many bare values. The names
-        // this used to read are not on the wire - BattlegroundWS writes
-        // uint32(2) and two numbers - so every value past the first came from
-        // the wrong offset.
-        if (remaining() >= 4) {
-            uint32_t statCount = packet.readUInt32();
-            for (uint32_t st = 0; st < statCount && remaining() >= 4; ++st) {
-                ps.bgStats.emplace_back(std::string(), packet.readUInt32());
-            }
-        }
-        bgScoreboard_.players.push_back(std::move(ps));
-    }
+    bgScoreboard_ = std::move(board);
     // The scoreboard is drawn from this and asked for it by name -
     // RequestBattlefieldScoreData sends the query, UPDATE_BATTLEFIELD_SCORE is
-    // the answer arriving. Every row, every column and the winner were parsed
-    // and stored, and the frame that displays them was never told.
+    // the answer arriving.
     if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("UPDATE_BATTLEFIELD_SCORE", {});
 }
 
 void SocialHandler::updateLogoutCountdown(float deltaTime) {
+    // the ready check this client started runs out (READY_CHECK's 35 seconds): MSG_RAID_READY_CHECK_FINISHED,
+    // which the server broadcasts back and the MSG_RAID_READY_CHECK_FINISHED receive handler reports.
+    if (readyCheckFinishTimer_ > 0.0f) {
+        readyCheckFinishTimer_ -= deltaTime;
+        if (readyCheckFinishTimer_ <= 0.0f) {
+            readyCheckFinishTimer_ = 0.0f;
+            if (isInGroup() && owner_.getState() == WorldState::IN_WORLD && owner_.getSocket())
+                owner_.getSocket()->send(ReadyCheckFinishedPacket::build());
+        }
+    }
     if (loggingOut_ && logoutCountdown_ > 0.0f) {
         logoutCountdown_ -= deltaTime;
         if (logoutCountdown_ < 0.0f) logoutCountdown_ = 0.0f;
@@ -4443,15 +5013,31 @@ void SocialHandler::updateLogoutCountdown(float deltaTime) {
     }
 }
 
+void SocialHandler::showLocalInstanceLock(uint32_t timerMs, uint32_t completedMask) { // 4.1043
+    const bool was = instanceLock_.active;
+    instanceLock_.active = timerMs != 0;
+    instanceLock_.secondsLeft = static_cast<float>(timerMs) / 1000.0f;
+    instanceLock_.previouslySaved = false;
+    instanceLock_.completedEncounterMask = completedMask;
+    if (instanceLock_.active && !was) owner_.fireAddonEvent("INSTANCE_LOCK_START", {});
+    else if (!instanceLock_.active && was) owner_.fireAddonEvent("INSTANCE_LOCK_STOP", {});
+}
+
 void SocialHandler::respondInstanceLock(bool accept) {
+    if (auto* realm = owner_.localServiceRealm()) { // 4.1043
+        if (!instanceLock_.active) return;
+        instanceLock_.active = false;
+        realm->respondInstanceLock(accept);
+        owner_.fireAddonEvent("INSTANCE_LOCK_STOP", {});
+        return;
+    }
     // Accepting saves the player to the instance; declining sends them to the
     // graveyard. The server acts on whichever arrives and clears the pending
     // bind, so sending twice is worse than not sending at all.
     if (!instanceLock_.active || !owner_.getSocket()) return;
     instanceLock_.active = false;
 
-    network::Packet resp(wireOpcode(Opcode::CMSG_INSTANCE_LOCK_RESPONSE));
-    resp.writeUInt8(accept ? 1 : 0);
+    network::Packet resp = request::instanceLockResponse(accept);
     owner_.getSocket()->send(resp);
 
     LOG_INFO("CMSG_INSTANCE_LOCK_RESPONSE: ", accept ? "accepted" : "declined");
@@ -4468,6 +5054,8 @@ void SocialHandler::resetTransferState() {
 // Moved opcode handlers (from GameHandler::registerOpcodeHandlers)
 // ============================================================
 
+// AC-layout: SMSG_INITIALIZE_FACTIONS - AzerothCore 4e80596 ReputationMgr::SendInitialReputations writes
+// uint32 0x80, then 128 x { uint8 Flags, uint32 Standing } by ReputationListID; read in that order below.
 void SocialHandler::handleInitializeFactions(network::Packet& packet) {
     if (!packet.hasRemaining(4)) return;
     uint32_t count = packet.readUInt32();
@@ -4501,6 +5089,9 @@ void SocialHandler::handleInitializeFactions(network::Packet& packet) {
              " resolved to a faction id");
 }
 
+// AC-layout: SMSG_SET_FACTION_STANDING - AzerothCore 4e80596 ReputationMgr::SendState writes float 0,
+// uint8 _sendFactionIncreased, uint32 count, count x { uint32 ReputationListID, uint32 Standing }; the WotLK
+// branch below reads exactly that.
 void SocialHandler::handleSetFactionStanding(network::Packet& packet) {
     // Expansion wire layouts differ before the shared count + entries payload:
     //   Classic: count
@@ -4575,20 +5166,26 @@ void SocialHandler::handleSetFactionAtWar(network::Packet& packet) {
 }
 
 void SocialHandler::handleSetFactionVisible(network::Packet& packet) {
-    if (!packet.hasRemaining(5)) { packet.skipAll(); return; }
-    uint32_t repListId = packet.readUInt32();
-    uint8_t  visible   = packet.readUInt8();
+    // AzerothCore's ReputationMgr::SendVisible writes the ReputationListID
+    // alone (4 bytes): the packet only ever makes a faction visible. This
+    // required a fifth "visible" byte, so every faction the character newly met
+    // stayed hidden in the reputation tab until the next login. A trailing byte
+    // is still honoured for a server that sends one.
+    uint32_t repListId = 0;   // 4.1894 parseU32Notice
+    if (!parseU32Notice(packet, repListId)) { packet.skipAll(); return; }
+    uint8_t  visible   = packet.hasRemaining(1) ? packet.readUInt8() : 1;
     if (repListId < owner_.initialFactionsRef().size()) {
         if (visible)
             owner_.initialFactionsRef()[repListId].flags |=  GameHandler::FACTION_FLAG_VISIBLE;
         else
             owner_.initialFactionsRef()[repListId].flags &= ~GameHandler::FACTION_FLAG_VISIBLE;
+        owner_.fireAddonEvent("UPDATE_FACTION", {}); // the reputation tab rebuilds its list from this
     }
 }
 
 void SocialHandler::handleGroupSetLeader(network::Packet& packet) {
-    if (!packet.hasData()) return;
-    std::string leaderName = packet.readString();
+    std::string leaderName;   // 4.1894 AC Group::ChangeLeader: data << slot->name (parseStringNotice)
+    if (!parseStringNotice(packet, leaderName)) return;
     auto& pd = mutablePartyData();
     for (const auto& m : pd.members) {
         if (m.name == leaderName) { pd.leaderGuid = m.guid; break; }
@@ -4631,11 +5228,12 @@ void SocialHandler::sendMinimapPing(float wowX, float wowY) {
 // ============================================================
 
 void SocialHandler::handleSummonRequest(network::Packet& packet) {
-    if (!packet.hasRemaining(16)) return;
+    SummonRequestData sr;   // 4.1894 AC Spell::EffectSummonPlayer (notice_packets.cpp)
+    if (!parseSummonRequest(packet, sr)) return;
 
-    owner_.summonerGuidRef()        = packet.readUInt64();
-    uint32_t zoneId             = packet.readUInt32();
-    uint32_t timeoutMs          = packet.readUInt32();
+    owner_.summonerGuidRef()        = sr.summoner;
+    uint32_t zoneId             = sr.zoneId;
+    uint32_t timeoutMs          = sr.timeoutMs;
     owner_.summonTimeoutSecRef()    = timeoutMs / 1000.0f;
     owner_.pendingSummonRequestRef()= true;
 
@@ -4677,9 +5275,7 @@ void SocialHandler::handleSummonRequest(network::Packet& packet) {
 void SocialHandler::sendSummonResponse(bool accept) {
     if (!owner_.getSocket()) return;
     owner_.pendingSummonRequestRef() = false;
-    network::Packet pkt(wireOpcode(Opcode::CMSG_SUMMON_RESPONSE));
-    pkt.writeUInt64(owner_.summonerGuidRef());
-    pkt.writeUInt8(accept ? 1 : 0);
+    auto pkt = buildSummonResponse(owner_.summonerGuidRef(), accept);  // 4.1890 AC HandleSummonResponseOpcode
     owner_.getSocket()->send(pkt);
 }
 
@@ -4708,10 +5304,20 @@ void SocialHandler::declineSummon() {
 /// invitation had never once reached it.
 void SocialHandler::sendBfMgrResponse(Opcode op, uint32_t battleId, bool accept,
                                       bool withFlag) {
+    // P20 LAN269 the local realm: its BfQueueInviteResponse / BfEntryInviteResponse / BfExitRequest commands.
+    if (auto* realm = owner_.localServiceRealm()) {
+        const auto action = op == Opcode::CMSG_BATTLEFIELD_MGR_EXIT_REQUEST ? LocalAction::BfExitRequest
+            : op == Opcode::CMSG_BATTLEFIELD_MGR_QUEUE_INVITE_RESPONSE ? LocalAction::BfQueueInviteResponse : LocalAction::BfEntryInviteResponse;
+        realm->battlefieldAnswer(action, battleId, withFlag && accept);
+        return;
+    }
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
-    network::Packet pkt(wireOpcode(op));
-    pkt.writeUInt32(battleId);
-    if (withFlag) pkt.writeUInt8(accept ? 1 : 0);
+    (void)withFlag;  // the builders carry the flag exactly where AC reads it
+    network::Packet pkt = op == Opcode::CMSG_BATTLEFIELD_MGR_EXIT_REQUEST
+        ? request::battlefieldMgrExitRequest(battleId)
+        : op == Opcode::CMSG_BATTLEFIELD_MGR_QUEUE_INVITE_RESPONSE
+            ? request::battlefieldMgrQueueInviteResponse(battleId, accept)
+            : request::battlefieldMgrEntryInviteResponse(battleId, accept);
     owner_.getSocket()->send(pkt);
 }
 
@@ -4749,19 +5355,28 @@ void SocialHandler::requestBfMgrExit(uint32_t battleId) {
 // Calendar
 // ============================================================
 
+// on a local realm the body goes to the realm's calendar instead of a
+// socket (LocalCalendarRequest numbering); its answers come back as the same
+// SMSG_CALENDAR_* packets.
+void SocialHandler::sendCalendarPacket(uint8_t localKind, network::Packet& pkt) {
+    if (owner_.sendLocalCalendarRequest(localKind, pkt.getData())) return;
+    owner_.getSocket()->send(pkt);
+}
+
 void SocialHandler::inviteToCalendarEvent(uint64_t eventId, uint64_t inviteId,
                                           const std::string& name,
                                           bool isPreInvite, bool isGuildEvent) {
     if (!owner_.isInWorld()) return;
     // eventId, inviteId, name, isPreInvite, isGuildEvent - CalendarHandler.cpp:515.
     // The two flags are ByteBuffer bools, which are one byte each on the wire.
+    // reviewed: written in the order AC WorldSession::HandleCalendarEventInvite reads it (eventId, inviteId, name, isPreInvite, isGuildEvent).
     network::Packet pkt(wireOpcode(Opcode::CMSG_CALENDAR_EVENT_INVITE));
     pkt.writeUInt64(eventId);
     pkt.writeUInt64(inviteId);
     pkt.writeString(name);
     pkt.writeUInt8(isPreInvite ? 1 : 0);
     pkt.writeUInt8(isGuildEvent ? 1 : 0);
-    owner_.getSocket()->send(pkt);
+    sendCalendarPacket(9, pkt);
     LOG_INFO("inviteToCalendarEvent: '", name, "' to event ", eventId,
              isPreInvite ? " (before it is created)" : "");
 }
@@ -4773,11 +5388,12 @@ void SocialHandler::massInviteGuildToCalendarEvent(uint32_t minLevel,
     // Its own opcode, not an invite with the name left out: the server picks
     // the members itself from these three bounds and never sees a name
     // (CalendarHandler.cpp:198, and Guild::MassInviteToEvent behind it).
+    // reviewed: AC WorldPackets::Calendar::GuildFilter::Read (uint32 min level, max level, min rank).
     network::Packet pkt(wireOpcode(Opcode::CMSG_CALENDAR_GUILD_FILTER));
     pkt.writeUInt32(minLevel);
     pkt.writeUInt32(maxLevel);
     pkt.writeUInt32(minRank);
-    owner_.getSocket()->send(pkt);
+    sendCalendarPacket(3, pkt);
     LOG_INFO("massInviteGuildToCalendarEvent: levels ", minLevel, "-", maxLevel,
              ", rank ", minRank, " and above");
 }
@@ -4790,6 +5406,7 @@ void SocialHandler::updateCalendarEvent(uint64_t eventId, uint64_t inviteId,
     // createCalendarEvent: the two are the same shape today and are two
     // different opcodes, and folding them together would make the next change
     // to one silently change the other.
+    // reviewed: AC WorldSession::HandleCalendarUpdateEvent read order.
     network::Packet pkt(wireOpcode(Opcode::CMSG_CALENDAR_UPDATE_EVENT));
     pkt.writeUInt64(eventId);
     pkt.writeUInt64(inviteId);
@@ -4802,7 +5419,7 @@ void SocialHandler::updateCalendarEvent(uint64_t eventId, uint64_t inviteId,
     pkt.writeUInt32(packWowPackedTime(draft.eventTime));
     pkt.writeUInt32(packWowPackedTime(draft.eventTime));
     pkt.writeUInt32(draft.flags);
-    owner_.getSocket()->send(pkt);
+    sendCalendarPacket(6, pkt);
     LOG_INFO("updateCalendarEvent: ", eventId, " '", draft.title, "'");
 }
 
@@ -4811,11 +5428,12 @@ void SocialHandler::removeCalendarEvent(uint64_t eventId, uint64_t inviteId) {
     // The server reads the id and discards the rest, but the rest is still
     // written: it calls rfinish() rather than stopping, so a short packet is
     // a short read on its side rather than a tidy one.
+    // reviewed: AC WorldSession::HandleCalendarRemoveEvent reads eventId, then rfinish().
     network::Packet pkt(wireOpcode(Opcode::CMSG_CALENDAR_REMOVE_EVENT));
     pkt.writeUInt64(eventId);
     pkt.writeUInt64(inviteId);
     pkt.writeUInt32(0);   // flags
-    owner_.getSocket()->send(pkt);
+    sendCalendarPacket(7, pkt);
     LOG_INFO("removeCalendarEvent: ", eventId);
 }
 
@@ -4827,13 +5445,14 @@ void SocialHandler::setCalendarInviteStatus(uint64_t inviteeGuid,
     // (CalendarHandler.cpp:695). Setting someone *else's* status, which is what
     // an event's owner does to confirm or bench them - the player's own answer
     // is CMSG_CALENDAR_EVENT_RSVP and a different packet entirely.
+    // reviewed: AC WorldSession::HandleCalendarEventStatus read order.
     network::Packet pkt(wireOpcode(Opcode::CMSG_CALENDAR_EVENT_STATUS));
     pkt.writePackedGuid(inviteeGuid);
     pkt.writeUInt64(eventId);
     pkt.writeUInt64(inviteId);
     pkt.writeUInt64(0);   // ownerInviteId
     pkt.writeUInt8(status);
-    owner_.getSocket()->send(pkt);
+    sendCalendarPacket(13, pkt);
     LOG_INFO("setCalendarInviteStatus: invitee ", inviteeGuid, " status ", status);
 }
 
@@ -4843,21 +5462,23 @@ void SocialHandler::setCalendarInviteModerator(uint64_t inviteeGuid,
     if (!owner_.isInWorld()) return;
     // The same shape with a rank in place of the status
     // (CalendarHandler.cpp:727).
+    // reviewed: AC WorldSession::HandleCalendarEventModeratorStatus read order.
     network::Packet pkt(wireOpcode(Opcode::CMSG_CALENDAR_EVENT_MODERATOR_STATUS));
     pkt.writePackedGuid(inviteeGuid);
     pkt.writeUInt64(eventId);
     pkt.writeUInt64(inviteId);
     pkt.writeUInt64(0);   // ownerInviteId
     pkt.writeUInt8(rank);
-    owner_.getSocket()->send(pkt);
+    sendCalendarPacket(14, pkt);
     LOG_INFO("setCalendarInviteModerator: invitee ", inviteeGuid, " rank ", rank);
 }
 
 void SocialHandler::requestCalendarEvent(uint64_t eventId) {
     if (!owner_.isInWorld()) return;
+    // reviewed: AC WorldPackets::Calendar::GetEvent::Read (uint64 EventId).
     network::Packet pkt(wireOpcode(Opcode::CMSG_CALENDAR_GET_EVENT));
     pkt.writeUInt64(eventId);
-    owner_.getSocket()->send(pkt);
+    sendCalendarPacket(2, pkt);
     LOG_INFO("requestCalendarEvent: ", eventId);
 }
 
@@ -4869,6 +5490,7 @@ void SocialHandler::createCalendarEvent(const CalendarEventDraft& draft) {
     // The second time is unused by the server (it is stored and never read),
     // but it is read off the wire, so leaving it out shifts the flags into it
     // and the flags off the end.
+    // reviewed: AC WorldSession::HandleCalendarAddEvent read order, invite list unless IsGuildAnnouncement.
     network::Packet pkt(wireOpcode(Opcode::CMSG_CALENDAR_ADD_EVENT));
     pkt.writeString(draft.title);
     pkt.writeString(draft.description);
@@ -4879,7 +5501,22 @@ void SocialHandler::createCalendarEvent(const CalendarEventDraft& draft) {
     pkt.writeUInt32(packWowPackedTime(draft.eventTime));
     pkt.writeUInt32(packWowPackedTime(draft.eventTime));
     pkt.writeUInt32(draft.flags);
-    owner_.getSocket()->send(pkt);
+    // The invite list (CalendarHandler.cpp:296) unless the event is a guild
+    // announcement: the creator first as its owner, then the draft's invitees.
+    // Without it the server's read runs off the end and the event is dropped.
+    if (!(draft.flags & 0x40)) {
+        const uint64_t self = owner_.getPlayerGuid();
+        std::vector<CalendarEventDraft::Invite> invites{{self, 3, 2}};   // CONFIRMED, OWNER
+        for (const auto& invite : draft.invites)
+            if (invite.guid && invite.guid != self && invites.size() < 100) invites.push_back(invite);
+        pkt.writeUInt32(static_cast<uint32_t>(invites.size()));
+        for (const auto& invite : invites) {
+            pkt.writePackedGuid(invite.guid);
+            pkt.writeUInt8(invite.status);
+            pkt.writeUInt8(invite.rank);
+        }
+    }
+    sendCalendarPacket(5, pkt);
     LOG_INFO("createCalendarEvent: '", draft.title, "' type ", draft.type,
              " on ", draft.eventTime.day, "/", draft.eventTime.month, "/",
              draft.eventTime.fullYear());
@@ -4892,11 +5529,12 @@ void SocialHandler::respondToCalendarInvite(uint64_t eventId, uint64_t inviteId,
     // The status is a CalendarInviteStatus: 1 accepted, 2 declined, 8
     // tentative, 9 removed. The server answers with an event-status alert and
     // clears the pending action, so nothing is assumed here.
+    // reviewed: AC WorldSession::HandleCalendarEventRsvp (uint64, uint64, uint32 status).
     network::Packet pkt(wireOpcode(Opcode::CMSG_CALENDAR_EVENT_RSVP));
     pkt.writeUInt64(eventId);
     pkt.writeUInt64(inviteId);
     pkt.writeUInt32(status);
-    owner_.getSocket()->send(pkt);
+    sendCalendarPacket(11, pkt);
     LOG_INFO("respondToCalendarInvite: event ", eventId, " invite ", inviteId,
              " status ", status);
 }
@@ -4904,12 +5542,14 @@ void SocialHandler::respondToCalendarInvite(uint64_t eventId, uint64_t inviteId,
 void SocialHandler::requestCalendar() {
     if (!owner_.isInWorld()) return;
     // CMSG_CALENDAR_GET_CALENDAR has no payload
+    // reviewed: AC WorldSession::HandleCalendarGetCalendar reads nothing.
     network::Packet pkt(wireOpcode(Opcode::CMSG_CALENDAR_GET_CALENDAR));
-    owner_.getSocket()->send(pkt);
+    sendCalendarPacket(1, pkt);
     LOG_INFO("requestCalendar: sent CMSG_CALENDAR_GET_CALENDAR");
     // Also request pending invite count
+    // reviewed: AC WorldSession::HandleCalendarGetNumPending reads nothing.
     network::Packet numPkt(wireOpcode(Opcode::CMSG_CALENDAR_GET_NUM_PENDING));
-    owner_.getSocket()->send(numPkt);
+    sendCalendarPacket(16, numPkt);
 }
 
 // ============================================================
@@ -4917,6 +5557,11 @@ void SocialHandler::requestCalendar() {
 // ============================================================
 
 void SocialHandler::sendSetDifficulty(uint32_t difficulty, bool raid) {
+    if (auto* realm = owner_.localServiceRealm()) { // 4.1047
+        if (raid ? difficulty <= 3 : difficulty <= 1) // 4.1051 the raid sizes and heroic modes too
+            raid ? realm->setRaidDifficulty(uint8_t(difficulty)) : realm->setDungeonDifficulty(uint8_t(difficulty));
+        return;
+    }
     if (!owner_.isInWorld()) {
         LOG_WARNING("Cannot change difficulty: not in world");
         return;
@@ -4927,10 +5572,8 @@ void SocialHandler::sendSetDifficulty(uint32_t difficulty, bool raid) {
     // STATUS_NEVER - it is read off the wire and discarded - so every
     // difficulty change ever sent from here went nowhere. Both of the real ones
     // carry a single uint32 mode.
-    const Opcode op = raid ? Opcode::MSG_SET_RAID_DIFFICULTY
-                           : Opcode::MSG_SET_DUNGEON_DIFFICULTY;
-    network::Packet packet(wireOpcode(op));
-    packet.writeUInt32(difficulty);
+    network::Packet packet = raid ? request::setRaidDifficulty(difficulty)
+                                  : request::setDungeonDifficulty(difficulty);
     owner_.getSocket()->send(packet);
     LOG_INFO(raid ? "MSG_SET_RAID_DIFFICULTY sent: difficulty="
                   : "MSG_SET_DUNGEON_DIFFICULTY sent: difficulty=", difficulty);
@@ -4943,8 +5586,12 @@ void SocialHandler::toggleHelm() {
     }
 
     owner_.helmVisibleRef() = !owner_.helmVisibleRef();
-    auto packet = ShowingHelmPacket::build(owner_.helmVisibleRef());
-    owner_.getSocket()->send(packet);
+    if (auto* realm = owner_.localServiceRealm()) { // 4.1040 PLAYER_FLAGS_HIDE_HELM on the authority
+        realm->setAppearanceHidden(uint8_t((owner_.helmVisibleRef() ? 0 : 1) | (owner_.cloakVisibleRef() ? 0 : 2)));
+    } else {
+        auto packet = ShowingHelmPacket::build(owner_.helmVisibleRef());
+        owner_.getSocket()->send(packet);
+    }
     owner_.addSystemChatMessage(owner_.helmVisibleRef() ? "Helm is now visible." : "Helm is now hidden.");
     // The flag alone changed nothing on screen: it was set, sent to the server
     // and never read. Mark equipment dirty so the helm model and the hair under
@@ -4960,8 +5607,13 @@ void SocialHandler::toggleCloak() {
     }
 
     owner_.cloakVisibleRef() = !owner_.cloakVisibleRef();
-    auto packet = ShowingCloakPacket::build(owner_.cloakVisibleRef());
-    owner_.getSocket()->send(packet);
+    if (auto* realm = owner_.localServiceRealm()) { // 4.1040 PLAYER_FLAGS_HIDE_CLOAK on the authority
+        realm->setAppearanceHidden(uint8_t((owner_.helmVisibleRef() ? 0 : 1) | (owner_.cloakVisibleRef() ? 0 : 2)));
+    } else {
+        auto packet = ShowingCloakPacket::build(owner_.cloakVisibleRef());
+        owner_.getSocket()->send(packet);
+    }
+    owner_.markOnlineEquipmentDirty();
     owner_.addSystemChatMessage(owner_.cloakVisibleRef() ? "Cloak is now visible." : "Cloak is now hidden.");
     LOG_INFO("Cloak visibility toggled: ", owner_.cloakVisibleRef());
 }
@@ -4989,9 +5641,10 @@ void SocialHandler::sendAlterAppearance(uint32_t hairStyleEntry, uint32_t hairCo
 }
 
 void SocialHandler::deleteGmTicket() {
-    if (!owner_.isInWorld()) return;
+    if (!owner_.isInWorld() && !owner_.localServiceRealm()) return; // P20 or the local realm's ticket queue
+    // reviewed: AC WorldSession::HandleGMTicketDeleteOpcode reads nothing.
     network::Packet pkt(wireOpcode(Opcode::CMSG_GMTICKET_DELETETICKET));
-    owner_.getSocket()->send(pkt);
+    if (!owner_.sendLocalTicketRequest(uint8_t(LocalTicketRequest::Delete), pkt.getData())) { if (!owner_.getSocket()) return; owner_.getSocket()->send(pkt); }
     owner_.gmTicketActiveRef() = false;
     owner_.gmTicketTextRef().clear();
     LOG_INFO("Deleting GM ticket");
@@ -5000,9 +5653,7 @@ void SocialHandler::deleteGmTicket() {
 void SocialHandler::setGroupAssistant(uint64_t guid, bool apply) {
     if (owner_.getState() != WorldState::IN_WORLD || !owner_.getSocket()) return;
     if (guid == 0) return;
-    network::Packet packet(wireOpcode(Opcode::CMSG_GROUP_ASSISTANT_LEADER));
-    packet.writeUInt64(guid);
-    packet.writeUInt8(apply ? 1 : 0);
+    network::Packet packet = request::groupAssistantLeader(guid, apply);
     owner_.getSocket()->send(packet);
 }
 
@@ -5075,42 +5726,17 @@ void SocialHandler::requestGuildBankLog(uint8_t tab) {
 // log tab counted zero transactions and drew an empty page over a log the
 // server keeps.
 void SocialHandler::handleGuildBankLog(network::Packet& packet) {
-    if (!packet.hasRemaining(2)) { packet.skipAll(); return; }
-    const uint8_t tab = packet.readUInt8();
-    const uint8_t count = packet.readUInt8();
-    if (tab >= guildBankLogs_.size()) { packet.skipAll(); return; }
-
-    auto& log = guildBankLogs_[tab];
-    log.clear();
-    log.reserve(count);
-    for (uint8_t i = 0; i < count; ++i) {
-        if (!packet.hasRemaining(9)) break;
-        GuildBankLogEntry e;
-        e.type = packet.readUInt8();
-        e.playerGuid = packet.readUInt64();
-        switch (e.type) {
-            case 1: case 2:                 // deposit / withdraw an item
-                if (!packet.hasRemaining(8)) { packet.skipAll(); return; }
-                e.itemId = packet.readUInt32();
-                e.count  = packet.readUInt32();
-                break;
-            case 3: case 7:                 // moved between tabs
-                if (!packet.hasRemaining(9)) { packet.skipAll(); return; }
-                e.itemId   = packet.readUInt32();
-                e.count    = packet.readUInt32();
-                e.otherTab = packet.readUInt8();
-                break;
-            default:                        // money, in copper
-                if (!packet.hasRemaining(4)) { packet.skipAll(); return; }
-                e.count = packet.readUInt32();
-                break;
-        }
-        if (!packet.hasRemaining(4)) break;
-        e.secondsAgo = packet.readUInt32();
-        if (e.itemId) owner_.ensureItemInfo(e.itemId);
-        log.push_back(e);
-    }
+    // parsed by parseGuildBankLog (session_packets.cpp), checked against AzerothCore's
+    // GuildBankLogQueryResults::Write in wotlk_server_packets_ac_test.
+    uint8_t tab = 0;
+    std::vector<GuildBankLogEntry> entries;
+    if (!parseGuildBankLog(packet, tab, entries)) { packet.skipAll(); return; }
     packet.skipAll();
+    if (tab >= guildBankLogs_.size()) return;
+    auto& log = guildBankLogs_[tab];
+    log = std::move(entries);
+    for (const auto& e : log)
+        if (e.itemId) owner_.ensureItemInfo(e.itemId);
     LOG_INFO("MSG_GUILD_BANK_LOG_QUERY reply: tab ", static_cast<int>(tab),
              ", ", log.size(), " entries");
     if (owner_.addonEventCallbackRef()) {
@@ -5119,7 +5745,7 @@ void SocialHandler::handleGuildBankLog(network::Packet& packet) {
 }
 
 void SocialHandler::requestGuildEventLog() {
-    if (!owner_.isInWorld()) return;
+    if (!owner_.isInWorld() || !owner_.getSocket()) return; // 4.998 the local realm's log arrives on its own
     network::Packet pkt(wireOpcode(Opcode::MSG_GUILD_EVENT_LOG_QUERY));
     owner_.getSocket()->send(pkt);
 }
@@ -5131,30 +5757,8 @@ void SocialHandler::requestGuildEventLog() {
 // Types, from AzerothCore's GuildEventLogTypes: 1 invite, 2 join, 3 promote,
 // 4 demote, 5 remove, 6 leave.
 void SocialHandler::handleGuildEventLog(network::Packet& packet) {
-    auto rem = [&]() { return packet.getRemainingSize(); };
-    if (rem() < 1) return;
-    const uint8_t count = packet.readUInt8();
-    guildEventLog_.clear();
-    guildEventLog_.reserve(count);
-    for (uint8_t i = 0; i < count; ++i) {
-        if (rem() < 9) break;                 // type + one guid at minimum
-        GuildEventLogEntry e;
-        e.type = packet.readUInt8();
-        e.playerGuid = packet.readUInt64();
-        // Everything but join (2) and leave (6) names a second player.
-        if (e.type != 2 && e.type != 6) {
-            if (rem() < 8) break;
-            e.otherGuid = packet.readUInt64();
-        }
-        // Promote (3) and demote (4) carry the new rank.
-        if (e.type == 3 || e.type == 4) {
-            if (rem() < 1) break;
-            e.newRank = packet.readUInt8();
-        }
-        if (rem() < 4) break;
-        e.secondsAgo = packet.readUInt32();
-        guildEventLog_.push_back(e);
-    }
+    // parsed by parseGuildEventLog (session_packets.cpp).
+    if (!parseGuildEventLog(packet, guildEventLog_)) return;
     LOG_INFO("Guild event log: ", guildEventLog_.size(), " entries");
     if (owner_.addonEventCallbackRef()) owner_.addonEventCallbackRef()("GUILD_EVENT_LOG_UPDATE", {});
 }
@@ -5163,15 +5767,19 @@ void SocialHandler::handleGuildEventLog(network::Packet& packet) {
 // SMSG_GMTICKET_SYSTEMSTATUS, was already parsed - asking was the missing half,
 // and the help frame asks every time it is shown.
 void SocialHandler::requestGmSystemStatus() {
-    if (!owner_.isInWorld()) return;
+    if (!owner_.isInWorld() && !owner_.localServiceRealm()) return; // P20 or the local realm's ticket queue
+    // reviewed: AC WorldSession::HandleGMTicketSystemStatusOpcode reads nothing.
     network::Packet pkt(wireOpcode(Opcode::CMSG_GMTICKET_SYSTEMSTATUS));
+    if (owner_.sendLocalTicketRequest(uint8_t(LocalTicketRequest::SystemStatus), pkt.getData()) || !owner_.getSocket()) return; // P20
     owner_.getSocket()->send(pkt);
 }
 
 void SocialHandler::requestGmTicket() {
-    if (!owner_.isInWorld()) return;
+    if (!owner_.isInWorld() && !owner_.localServiceRealm()) return; // P20 or the local realm's ticket queue
     // CMSG_GMTICKET_GETTICKET has no payload - server responds with SMSG_GMTICKET_GETTICKET
+    // reviewed: AC WorldSession::HandleGMTicketGetTicketOpcode reads nothing.
     network::Packet pkt(wireOpcode(Opcode::CMSG_GMTICKET_GETTICKET));
+    if (owner_.sendLocalTicketRequest(uint8_t(LocalTicketRequest::GetTicket), pkt.getData()) || !owner_.getSocket()) return; // P20
     owner_.getSocket()->send(pkt);
     LOG_DEBUG("Sent CMSG_GMTICKET_GETTICKET - querying open ticket status");
 }

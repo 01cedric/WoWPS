@@ -1,3 +1,4 @@
+#include <cstdio>
 #include "pipeline/item_textures.hpp"
 
 #include <algorithm>
@@ -26,6 +27,20 @@ std::string resolveItemRegionTexture(AssetManager& assets, int region,
     std::string plain = base + ".blp";
     if (assets.fileExists(plain)) return plain;
     return {};
+}
+
+void appendGuildTabardLayers(AssetManager& assets, const std::array<uint8_t,5>& emblem,
+                             std::vector<std::pair<int, std::string>>& regionLayers) {
+    const auto add = [&](int region, const char* name) {
+        const std::string path = std::string("Textures\\GuildEmblems\\") + name + ".blp";
+        if (assets.fileExists(path)) regionLayers.emplace_back(region, path);
+    };
+    for (const auto& [region, half] : {std::pair<int, const char*>{3, "TU"}, std::pair<int, const char*>{4, "TL"}}) {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "Background_%02u_%s_U", unsigned(emblem[4]), half); add(region, buf);
+        std::snprintf(buf, sizeof(buf), "Emblem_%02u_%02u_%s_U", unsigned(emblem[0]), unsigned(emblem[1]), half); add(region, buf);
+        std::snprintf(buf, sizeof(buf), "Border_%02u_%02u_%s_U", unsigned(emblem[2]), unsigned(emblem[3]), half); add(region, buf);
+    }
 }
 
 ItemDisplayArt readItemDisplayArt(const DBCFile& itemDisplayInfo, uint32_t recordIndex) {

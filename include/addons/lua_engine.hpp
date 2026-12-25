@@ -90,7 +90,11 @@ public:
 
     bool executeFile(const std::string& path);
     bool executeString(const std::string& code);
-    bool executeSource(const std::string& code, const std::string& sourceName);
+    /// With `addonName`, the chunk runs as one of that addon's files: its `...`
+    /// is the addon's name and the table private to the addon, the same table
+    /// for every file of it (3.3.5a: `local addonName, ns = ...`).
+    bool executeSource(const std::string& code, const std::string& sourceName,
+                       const std::string& addonName = {});
 
     /// Run a Lua expression and answer whether it came out true.
     ///
@@ -276,6 +280,11 @@ public:
     /// cancel out.
     bool dispatchBindingKey(int sdlKeycode, bool shift, bool ctrl, bool alt,
                             bool down);
+    /// The same for a key by its WoW name ("F11", "NUMPADMULTIPLY"). Override
+    /// bindings answer first (SetOverrideBinding*); a release runs whatever
+    /// the matching press ran, whatever modifiers are held by then.
+    bool dispatchBindingKeyName(const std::string& wowKey, bool shift, bool ctrl,
+                                bool alt, bool down);
 
     /// The command this key holds, or empty. Whether the client would run it is
     /// a separate question - see clientActsOnBinding - and keeping the two
@@ -368,8 +377,12 @@ private:
     /// How many events are being dispatched inside one another right now.
     /// Guards against two handlers triggering each other without end.
     int eventDepth_ = 0;
+    bool playerStealthed_ = false; // 4.1913 the last IsStealthed, for UPDATE_STEALTH
     std::string lastError_;
     unsigned long long chunkTimeoutMs_ = 0;
+    /// Key (without modifiers) -> the command its press ran and whether that
+    /// was the key's saved binding, so its release runs the same command.
+    std::map<std::string, std::pair<std::string, bool>> pressedBindings_;
 
     // ── What the once-a-frame interface passes have to look at ──────────────
     //
@@ -389,6 +402,8 @@ private:
     /// nothing, but their toggle counter still has to be cleared or it would
     /// be read as a fresh hide-and-show whenever the panel around them opens.
     std::vector<uint32_t> visToggled_;
+    // the pass's taken copies, kept so their capacity survives the frame.
+    std::vector<uint32_t> visToggledWork_, visReportedWork_;
     /// Every frame that has ever been handed a message. A dozen frames in the
     /// interface, against a whole-tree sweep to find them.
     std::vector<uint32_t> messageFrames_;

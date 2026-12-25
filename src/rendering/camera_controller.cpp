@@ -1,3 +1,4 @@
+#include "rendering/foot_support.hpp"
 #include "rendering/camera_controller.hpp"
 #include "core/coordinates.hpp"
 #include "ui/keybinding_manager.hpp"
@@ -945,6 +946,8 @@ CameraController::FloorSample CameraController::sampleFloorUnderFeet(const glm::
     float distMovedSq = dmx * dmx + dmy * dmy;
     constexpr float kCollisionCacheDistSq = COLLISION_CACHE_DISTANCE * COLLISION_CACHE_DISTANCE;
     bool useCached = grounded && hasCachedFloor_ && distMovedSq < kCollisionCacheDistSq;
+    static thread_local unsigned cacheHits = 0;
+    if (!useCached || ++cacheHits >= 4) { cacheHits=0; useCached=false; }
     if (useCached) {
         // Never trust cached ground while actively descending or when
         // vertical drift from cached floor is meaningful.
@@ -1173,7 +1176,7 @@ CameraController::FloorSample CameraController::sampleFloorUnderFeet(const glm::
         // Only ever hand the floor to the building underneath - a
         // hole with nothing below it keeps the heightfield it has
         // always had, so this cannot open a pit anywhere new.
-        if (terrainH && wmoH && terrainManager &&
+        if (terrainH && terrainManager &&
             terrainManager->isHoleAt(targetPos.x, targetPos.y)) {
             terrainH = std::nullopt;
         }
@@ -1279,7 +1282,7 @@ CameraController::FloorSample CameraController::sampleFloorUnderFeet(const glm::
             // is pulled across is about a metre, so a 2m gate never
             // fired while the yo-yo bobbed under it. A metre is still
             // above a stair step, so ordinary walking does not trip it.
-            if (wmoRenderer && std::abs(*groundH - lastGroundZ) > 0.9f) {
+            if (wmoRenderer && std::abs(*groundH - lastGroundZ) > 0.9f && std::getenv("WOWEE_DUMP_FLOORS")) {
                 static std::chrono::steady_clock::time_point lastFloorDump{};
                 if (now - lastFloorDump > std::chrono::seconds(5)) {
                     lastFloorDump = now;
@@ -1351,9 +1354,66 @@ void CameraController::groundFollowedCharacter(float deltaTime, FrameInput& f,
         // Transition safety: if no reachable floor was selected, choose the higher
         // of terrain/WMO center surfaces when it is still near the player.
         // This avoids dropping into void gaps at terrain<->WMO seams.
+        const bool ordinaryStep = !externalFollow_ && !hoverActive_ && !flyingActive_ &&
+            !scriptedView_ && !seatedInChair_ && !knockbackActive_ && gravitySuspendTimer_<=0.f &&
+            !f.nowJump && verticalVelocity<=0.f && glm::length(glm::vec2(targetPos-prevTargetPos))<=4.f;
+        const float dzFrame=prevTargetPos.z-targetPos.z;
+        bool sweptLanding=false;
+        if (ordinaryStep && dzFrame>=0.f && dzFrame<=12.f &&
+            (!groundH || *groundH<prevTargetPos.z-0.45f || dzFrame>0.4f)) {
+            // A frame can span an entire storey. Query from the old feet down,
+            // even when the endpoint also sees a valid lower level.
+            FootSweep sweep{prevTargetPos.z,targetPos.z,{}};
+            if (centerTerrainH && !cachedInsideInteriorWMO)
+                sweep.test(centerTerrainH,1.f,MIN_WALKABLE_NORMAL_TERRAIN);
+            auto building=[&](float x,float y,float z)->std::optional<float>{
+                if(!wmoRenderer) return {};
+                float n=0.f;
+                return wmoRenderer->getFloorHeight(x,y,z,&n,prevTargetPos.z,MIN_WALKABLE_NORMAL_WMO);
+            };
+            const float x=targetPos.x, y=targetPos.y;
+            sweep.test(building(x,y,prevTargetPos.z+0.04f),1.f,MIN_WALKABLE_NORMAL_WMO);
+            if (m2Renderer) {
+                float n=0.f;
+                auto h=m2Renderer->getFloorHeight(x,y,prevTargetPos.z+0.04f,&n);
+                sweep.test(h,n,MIN_WALKABLE_NORMAL_M2);
+            }
+            if(!sweep.hit && wmoRenderer && grounded && hasRealGround_ &&
+               std::abs(prevTargetPos.z-lastGroundZ)<=0.35f) {
+                auto seam=[&](float dx,float dy) {
+                    return bridgeFootSeam(prevTargetPos.z,building(x+dx,y+dy,prevTargetPos.z+.31f),
+                                          building(x-dx,y-dy,prevTargetPos.z+.31f));
+                };
+                sweep.hit=seam(.23f,0.f);
+                if(!sweep.hit) sweep.hit=seam(0.f,.23f);
+            }
+            if(sweep.hit && (!groundH || *groundH<*sweep.hit)) {
+                groundH=confirmedFloor=sweep.hit;
+                sweptLanding=true;
+                cachedFloorHeight_=*groundH;
+                hasCachedFloor_=true;
+            }
+        }
+        // Do not commit a move into an unloaded hole while the WMO carrying
+        // its floor is pending. Never carry a made-up floor over a real cliff.
+        if(ordinaryStep && grounded && hasRealGround_ && terrainManager &&
+           (!groundH || *groundH<prevTargetPos.z-1.2f) &&
+           !terrainManager->isTileSceneReadyAt(targetPos.x,targetPos.y) &&
+           (!terrainManager->isTileLoadedAt(targetPos.x,targetPos.y) ||
+            terrainManager->isHoleAt(targetPos.x,targetPos.y))) {
+            targetPos=prevTargetPos;
+            hasCachedFloor_=false;
+            verticalVelocity=0.f;
+            *followTarget=targetPos;
+            return;
+        }
+
+        const bool stableFeet = ordinaryStep && grounded && hasRealGround_ && groundH &&
+            std::abs(*groundH-lastGroundZ)<.01f && glm::length(glm::vec2(targetPos-prevTargetPos))<.001f &&
+            !centerWmoH && !centerM2H && !centerTerrainH && !cachedInsideWMO;
         const bool nearWmoSpace = cachedInsideWMO || centerWmoH.has_value();
         bool nearStructureSpace = nearWmoSpace || centerM2H.has_value();
-        if (!nearStructureSpace && hasRealGround_) {
+        if (!stableFeet && !nearStructureSpace && hasRealGround_) {
             // Plank-gap hint: center probes can miss sparse bridge segments.
             // Probe once around last known ground before allowing a full drop.
             if (wmoRenderer) {
@@ -1393,7 +1453,7 @@ void CameraController::groundFollowedCharacter(float deltaTime, FrameInput& f,
 
         // Seam stability: while overlapping WMO shells, cap how fast floor height can
         // step downward in a single frame to avoid following bad ramp samples into void.
-        if (groundH && nearWmoSpace && !cachedInsideInteriorWMO && lastGroundZ > 1.0f) {
+        if (grounded && groundH && nearWmoSpace && !cachedInsideInteriorWMO && lastGroundZ > 1.0f) {
             float maxDropPerFrame = (verticalVelocity < -8.0f) ? 2.0f : 0.60f;
             float minAllowed = lastGroundZ - maxDropPerFrame;
             // Extra seam guard: outside interior groups, avoid accepting floors that
@@ -1425,7 +1485,7 @@ void CameraController::groundFollowedCharacter(float deltaTime, FrameInput& f,
         // Structure continuity guard: if a floor query suddenly jumps far below
         // recent support while near dock/bridge geometry, keep a conservative
         // support height to avoid dropping through sparse collision seams.
-        if (groundH && hasRealGround_ && nearStructureSpace && !f.nowJump) {
+        if (grounded && groundH && hasRealGround_ && nearStructureSpace && !f.nowJump) {
             float dropFromLast = lastGroundZ - *groundH;
             // Only reject the lower sample while the feet are still up near
             // lastGroundZ - that is the transient bad-ramp case this guard is
@@ -1450,7 +1510,7 @@ void CameraController::groundFollowedCharacter(float deltaTime, FrameInput& f,
 
         // 1b. Multi-sample WMO floors when in/near WMO space to avoid
         // falling through narrow board/plank gaps where center ray misses.
-        if (wmoRenderer && nearWmoSpace) {
+        if (wmoRenderer && nearWmoSpace && !sweptLanding) {
             const float wmoMultiBaseZ = grounded ? std::max(targetPos.z, lastGroundZ) : lastGroundZ;
             const float wmoProbeZ = wmoMultiBaseZ + stepUpBudget + 0.6f;
             const float minWalkableWmo =
@@ -1533,7 +1593,7 @@ void CameraController::groundFollowedCharacter(float deltaTime, FrameInput& f,
 
         // 2. Multi-sample for M2 objects (rugs, planks, bridges, ships) -
         //    these are narrow and need offset probes to detect reliably.
-        if (m2Renderer && !externalFollow_) {
+        if (m2Renderer && !externalFollow_ && !sweptLanding && !stableFeet) {
             // Not highestWalkableFloor: this one prefers an M2 floor even when
             // it is slightly lower than the terrain, so a ship's deck wins over
             // the water under it.
@@ -1710,7 +1770,6 @@ void CameraController::groundFollowedCharacter(float deltaTime, FrameInput& f,
         }
 
         if (groundH) {
-            hasRealGround_ = true;
             noGroundTimer_ = 0.0f;
             float feetZ = targetPos.z;
             float stepUp = stepUpBudget;
@@ -1735,7 +1794,8 @@ void CameraController::groundFollowedCharacter(float deltaTime, FrameInput& f,
             bool slopeGrace = (grounded && !f.nowJump && verticalVelocity > -1.0f &&
                                dz >= -movement::kMaxStepDown && dz <= stepUp * 1.5f);
 
-            if (dz >= -fallCatch && (nearGround || airFalling || slopeGrace)) {
+            if (sweptLanding || (dz >= -fallCatch && (nearGround || (airFalling && dz<=stepUp) || slopeGrace))) {
+                hasRealGround_ = true;
                 // HOVER: float at fixed height above ground instead of standing on it
                 static constexpr float HOVER_HEIGHT = 4.0f;  // ~4 yards above ground
                 const float snapH = hoverActive_ ? (*groundH + HOVER_HEIGHT) : *groundH;
@@ -1744,8 +1804,10 @@ void CameraController::groundFollowedCharacter(float deltaTime, FrameInput& f,
                 grounded = true;
                 lastGroundZ = *groundH;
             } else {
+                // A floor visible below us is not yet a support point.
                 grounded = false;
-                lastGroundZ = *groundH;
+                hasRealGround_ = false;
+                hasCachedFloor_ = false;
             }
             } else {
                 hasRealGround_ = false;
@@ -2653,6 +2715,21 @@ void CameraController::update(float deltaTime) {
         doCancelAutoFollow();
         autoRunning = false;
         const glm::vec3 me = *followTarget;
+        if (forcedMode_ == 3) {
+            // a creature's charm: MoveChase to the victim (or MoveFollow
+            // the charmer), stopping at melee reach and facing it.
+            forcedHasDest_ = false;
+            if (forcedHasSource_) {
+                const float dx = forcedFrom_.x - me.x, dy = forcedFrom_.y - me.y;
+                if (dx * dx + dy * dy > 0.01f) {
+                    const float targetYawDeg = std::atan2(-dx, -dy) * 180.0f / core::coords::PI;
+                    facingYaw = targetYawDeg;
+                    yaw = targetYawDeg;
+                    camera->setRotation(yaw, pitch);
+                }
+                forcedMove = dx * dx + dy * dy > 2.0f * 2.0f;
+            }
+        } else {
         if (forcedHasDest_) {
             const float dx = forcedDest_.x - me.x, dy = forcedDest_.y - me.y;
             forcedLegTimer_ -= deltaTime;
@@ -2712,9 +2789,32 @@ void CameraController::update(float deltaTime) {
                 forcedMove = true;
             }
         }
+        }
+    }
+    // a charge (MotionMaster::MoveCharge): straight to its point at its
+    // speed, the sticks idle; it ends at the point, rooted, or after the time
+    // the distance needs (plus half a second).
+    bool chargeMove = false;
+    if (chargeActive_ && followTarget) {
+        chargeTimer_ -= deltaTime;
+        const glm::vec3 me = *followTarget;
+        const float dx = chargeDest_.x - me.x, dy = chargeDest_.y - me.y;
+        const float step = chargeSpeed_ * std::max(deltaTime, 0.0f);
+        if (chargeTimer_ <= 0.0f || movementRooted_ || dx * dx + dy * dy <= std::max(0.25f, step * step)) {
+            chargeActive_ = false;
+        } else {
+            doCancelAutoFollow();
+            autoRunning = false;
+            const float targetYawDeg = std::atan2(-dx, -dy) * 180.0f / core::coords::PI;
+            facingYaw = targetYawDeg;
+            yaw = targetYawDeg;
+            camera->setRotation(yaw, pitch);
+            chargeMove = true;
+            forcedMove = true;
+        }
     }
     // When the server has rooted the player, suppress all horizontal movement input.
-    const bool movBlocked = movementRooted_ || forcedMode_ != 0;
+    const bool movBlocked = movementRooted_ || forcedMode_ != 0 || chargeMove;
     // Auto-follow uses run speed (same as auto-run), not walk speed
     if (autoFollowMove) autoRunning = true;
     bool nowForward = (!movBlocked && (keyW || mouseAutorun || autoRunning)) || forcedMove;
@@ -2773,7 +2873,9 @@ void CameraController::update(float deltaTime) {
 
     // Calculate movement speed based on direction and modifiers
     float speed;
-    if (useWoWSpeed) {
+    if (useWoWSpeed && chargeMove) {
+        speed = chargeSpeed_; // 4.51 the charge's own speed
+    } else if (useWoWSpeed) {
         // Movement speeds (WoW-like: Ctrl walk, default run, backpedal slower)
         if (nowBackward && !nowForward) {
             speed = (runBackSpeedOverride_ > 0.0f && runBackSpeedOverride_ < 100.0f
@@ -3601,6 +3703,55 @@ void CameraController::processMouseWheel(float delta) {
     userTargetDistance = glm::clamp(userTargetDistance, MIN_DISTANCE, maxDist);
 }
 
+void CameraController::zoomBy(float yards) {
+    if (!enabled || scriptedView_ || scriptedInputReleasePending_) return;
+    float maxDist = MAX_DISTANCE_NORMAL * maxDistanceFactor_;
+    if (cachedInsideWMO) maxDist = std::min(maxDist, MAX_DISTANCE_INTERIOR);
+    userTargetDistance = glm::clamp(userTargetDistance - yards, MIN_DISTANCE, maxDist);
+}
+
+void CameraController::turnYawBy(float degrees) {
+    if (!enabled || scriptedView_ || !camera) return;
+    yaw += degrees;
+    camera->setRotation(yaw, pitch);
+}
+
+CameraController::StoredView CameraController::defaultStoredView(int index) {
+    // View 1 is the first-person view; the rest start as the camera's opening third-person view
+    // (userTargetDistance 10, pitch -30, behind the character).
+    if (index == 1) return {MIN_DISTANCE, 0.0f, 0.0f};
+    return {10.0f, -30.0f, 0.0f};
+}
+
+void CameraController::setView(int index) {
+    if (index < 1 || index > kStoredViews || !enabled || scriptedView_ || !camera) return;
+    const StoredView& v = storedViews_[index - 1];
+    float maxDist = MAX_DISTANCE_NORMAL * maxDistanceFactor_;
+    if (cachedInsideWMO) maxDist = std::min(maxDist, MAX_DISTANCE_INTERIOR);
+    userTargetDistance = glm::clamp(v.distance, MIN_DISTANCE, maxDist);
+    yaw = facingYaw + v.yawFromFacing;
+    pitch = v.pitch;
+    camera->setRotation(yaw, pitch);
+    currentView_ = index;
+}
+
+void CameraController::saveView(int index) {
+    if (index < 1 || index > kStoredViews) return;
+    storedViews_[index - 1] = {userTargetDistance, pitch, yaw - facingYaw};
+    currentView_ = index;
+}
+
+void CameraController::resetView(int index) {
+    if (index < 1 || index > kStoredViews) return;
+    storedViews_[index - 1] = defaultStoredView(index);
+}
+
+void CameraController::stepView(int direction) {
+    if (direction == 0) return;
+    const int from = currentView_ ? currentView_ : 1;
+    setView(((from - 1 + (direction > 0 ? 1 : -1)) % kStoredViews + kStoredViews) % kStoredViews + 1);
+}
+
 void CameraController::setFollowTarget(glm::vec3* target) {
     followTarget = target;
     if (target) {
@@ -3660,6 +3811,19 @@ void CameraController::setForcedMovement(uint8_t mode, const glm::vec3& fromRend
     }
     forcedFrom_ = fromRender;
     forcedHasSource_ = hasSource;
+}
+
+void CameraController::startCharge(const glm::vec3& destRender, float speed) {
+    if (!std::isfinite(destRender.x) || !std::isfinite(destRender.y) || !std::isfinite(speed) || speed <= 0.0f) return;
+    chargeDest_ = destRender;
+    chargeSpeed_ = std::min(speed, 100.0f);
+    float distance = 0.0f;
+    if (followTarget) {
+        const float dx = destRender.x - followTarget->x, dy = destRender.y - followTarget->y;
+        distance = std::sqrt(dx * dx + dy * dy);
+    }
+    chargeTimer_ = distance / chargeSpeed_ + 0.5f;
+    chargeActive_ = true;
 }
 
 void CameraController::applyKnockBack(float vcos, float vsin, float hspeed, float vspeed) {

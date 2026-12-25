@@ -48,6 +48,9 @@ constexpr BarEntry kBar[] = {
     {SPELL_STEALTH,          4,  30, "Stealth",           "Interface\\Icons\\Ability_Stealth"},
     {SPELL_SHADOWFORM,       5,  28, "Shadowform",        "Interface\\Icons\\Spell_Shadow_Shadowform"},
     {SPELL_GHOST_WOLF,       7,  16, "Ghost Wolf",        "Interface\\Icons\\Spell_Nature_SpiritWolf"},
+    // the warlock's Metamorphosis button (SpellIcon 3314). 4.335 added the form to kLocalForms but not
+    // here, so realmFormsAreOnTheBar() failed and this file has not compiled since.
+    {SPELL_METAMORPHOSIS,    9,  22, "Metamorphosis",     "Interface\\Icons\\Spell_Shadow_DemonForm"},
     {SPELL_BEAR_FORM,        11,  5, "Bear Form",         "Interface\\Icons\\Ability_Racial_BearForm"},
     {SPELL_AQUATIC_FORM,     11,  4, "Aquatic Form",      "Interface\\Icons\\Ability_Druid_AquaticForm"},
     {SPELL_CAT_FORM,         11,  1, "Cat Form",          "Interface\\Icons\\Ability_Druid_CatForm"},
@@ -76,6 +79,7 @@ static_assert(formsAgreeWithRealm(), "a bar entry disagrees with kLocalForms abo
 constexpr bool realmFormsAreOnTheBar() {
     for (const LocalFormProfile& profile : kLocalForms) {
         if (profile.spell == SPELL_DIRE_BEAR_FORM) continue;
+        if (!profile.clazz) continue; // P13 the Hook of the Master Angler's Master Angler: an item's spell, never a known one on the bar
         bool found = false;
         for (const BarEntry& entry : kBar) if (entry.spellId == profile.spell) found = true;
         if (!found) return false;

@@ -3,6 +3,7 @@
 #include <algorithm>
 
 #include "rendering/vk_utils.hpp"
+#include "rendering/gpu_heap_budget.hpp"
 #include <vulkan/vulkan.h>
 #include <vk_mem_alloc.h>
 #if !defined(__ORBIS__) && !defined(PS4) && !defined(WOWEE_PS4)
@@ -19,6 +20,7 @@ struct SDL_Window;
 #include <cstdint>
 #include <unordered_map>
 #include <mutex>
+#include <atomic>
 #include <chrono>
 
 namespace wowee {
@@ -241,6 +243,13 @@ public:
 
     [[nodiscard]] bool isDeviceLost() const { return deviceLost_; }
 
+    // GPU heap pressure from the allocator's budgets, sampled once per frame
+    // in beginFrame (see gpu_heap_budget.hpp). Safe to read from any thread.
+    [[nodiscard]] GpuHeapPressure gpuHeapPressure() const {
+        return static_cast<GpuHeapPressure>(gpuHeapPressure_.load(std::memory_order_relaxed));
+    }
+    void sampleGpuHeapPressure();
+
     // MSAA
     [[nodiscard]] VkSampleCountFlagBits getMsaaSamples() const { return msaaSamples_; }
     void setMsaaSamples(VkSampleCountFlagBits samples);
@@ -455,6 +464,8 @@ private:
     } ps4DebugSolid_;
 #endif
     bool deviceLost_ = false;
+    std::atomic<uint8_t> gpuHeapPressure_{0};
+    uint32_t gpuHeapFrame_ = 0;
     bool vsync_ = true;
 
     // Per-frame resources

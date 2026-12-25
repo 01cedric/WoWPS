@@ -32,6 +32,16 @@ public:
     // --- Public API (delegated from GameHandler) ---
 
     void sendMovement(Opcode opcode);
+    // a movement-format request for another mover guid and/or with fields after the movement info
+    // (CMSG_MOVE_SPLINE_DONE's counter, CMSG_CHANGE_SEATS_ON_CONTROLLED_VEHICLE's accessory and seat). These are
+    // answers to the server or control changes, so they pass the taxi/control gate the player's own moves obey.
+    void sendMovementFor(Opcode opcode, uint64_t moverGuid,
+                         const std::function<void(network::Packet&)>& trailer = {});
+    // CMSG_MOVE_TIME_SKIPPED: the frame stall the client's movement clock skipped (external realm).
+    void noteFrameTime(float deltaTime);
+    // CMSG_MOVE_SET_FLY: the FLYING flag follows lift-off and landing while the player can fly.
+    void syncPlayerFlying(bool airborne);
+    [[nodiscard]] uint64_t activeMoverGuid() const { return activeMoverGuid_; }
     void setPosition(float x, float y, float z);
     void setOrientation(float orientation);
     void setMovementPitch(float radians) { movementInfo.pitch = radians; }
@@ -64,6 +74,7 @@ public:
     // Movement info accessors
     [[nodiscard]] const MovementInfo& getMovementInfo() const { return movementInfo; }
     MovementInfo& getMovementInfoMut() { return movementInfo; }
+    [[nodiscard]] uint8_t jumpCount() const { return jumpCount_; } // P20 LAN267
 
     [[nodiscard]] float getServerCollisionHeight() const { return serverCollisionHeight_; }
     void resetServerCollisionHeight() { serverCollisionHeight_ = core::DEFAULT_COLLISION_HEIGHT; }
@@ -228,6 +239,8 @@ private:
     void handleMonsterMove(network::Packet& packet);
     void handleMonsterMoveTransport(network::Packet& packet);
     void handleOtherPlayerMovement(network::Packet& packet);
+    void applyOtherPlayerMovement(uint16_t wireOp, uint64_t moverGuid, const MovementInfo& info, bool onTransport,
+                                  uint64_t transportGuid, float tLocalX, float tLocalY, float tLocalZ, float tLocalO);
     void handleMoveSetSpeed(network::Packet& packet);
     void handleForceRunSpeedChange(network::Packet& packet);
     network::Packet buildForceAck(Opcode ackOpcode, uint32_t counter);
@@ -263,11 +276,20 @@ private:
     std::chrono::steady_clock::time_point movementClockStart_ = std::chrono::steady_clock::now();
     uint32_t lastMovementTimestampMs_ = 0;
     bool serverMovementAllowed_ = true;
+    // sendMovementFor's per-call overrides and the transport/mover tracking for the CHNG_TRANSPORT and
+    // NOT_ACTIVE_MOVER requests.
+    uint64_t wireMoverOverride_ = 0;
+    const std::function<void(network::Packet&)>* wireTrailer_ = nullptr;
+    bool wireGateBypass_ = false;
+    uint64_t lastWireTransportGuid_ = 0;
+    uint64_t activeMoverGuid_ = 0;
+    uint32_t lastServerSplineId_ = 0; // 4.1512 last SMSG_MONSTER_MOVE spline id for the player or its mover
     uint32_t monsterMovePacketsThisTick_ = 0;
     uint32_t monsterMovePacketsDroppedThisTick_ = 0;
 
     // Fall/jump tracking
     bool isFalling_ = false;
+    uint8_t jumpCount_ = 0; // P20 LAN267 MSG_MOVE_JUMPs sent (LocalRealm::setLocalMovement relays the count)
     uint32_t fallStartMs_ = 0;
 
     // Heartbeat timing

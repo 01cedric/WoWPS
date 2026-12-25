@@ -208,6 +208,7 @@ void EmoteRegistry::loadFromDbc() {
         if (cmdRaw.empty()) continue;
 
         uint32_t emoteRef = emotesTextDbc->getUInt32(r, etL ? (*etL)["EmoteRef"] : 2);
+        if (recordId) emoteRefByDbcId_[recordId] = emoteRef; // P20
         uint32_t animId = 0;
         if (emoteRef != 0) {
             auto animIt = emoteIdToAnim.find(emoteRef);
@@ -333,6 +334,11 @@ std::optional<EmoteRegistry::EmoteResult> EmoteRegistry::findEmote(const std::st
 uint32_t EmoteRegistry::animByEmotesId(uint32_t emoteId) const {
     auto it = animByEmotesId_.find(emoteId);
     return it != animByEmotesId_.end() ? it->second : 0;
+}
+
+uint32_t EmoteRegistry::emoteRefByDbcId(uint32_t dbcId) const {
+    auto it = emoteRefByDbcId_.find(dbcId);
+    return it != emoteRefByDbcId_.end() ? it->second : 0;
 }
 
 bool EmoteRegistry::isStateEmote(uint32_t emoteId) const {

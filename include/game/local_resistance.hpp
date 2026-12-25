@@ -29,29 +29,29 @@ inline uint32_t localResistanceForMask(const std::array<uint16_t,6>& resistances
 // resists. Ignore spells that cant be resisted. Xinef: holy resistance exists
 // for npcs." A NORMAL-school hit never resists (armor is its mitigation), a
 // HOLY hit resists only against a creature, and SPELL_ATTR4_NO_CAST_LOG or the
-// binary attribute exempts the spell. The victim in every local call is a
-// creature - no player is ever the target of this roll at this baseline.
+// binary attribute exempts the spell. 3.49: a creature's spell on a character
+// rolls it too, with the character's resistances.
 inline bool localPartialResistApplies(uint32_t schoolMask,bool victimIsCreature,bool noCastLog,bool binary) {
     if(!schoolMask||(schoolMask&1u))return false;
     if((schoolMask&2u)&&!victimIsCreature)return false;
     return !binary&&!noCastLog;
 }
 
-// Unit::GetEffectiveResistChance, Unit.cpp:2288-2323, in the static form
-// CalcAbsorbResist calls with spellInfo == nullptr: the victim's resistance,
-// the level-difference term of +5 per level the victim stands above the
-// caster (never negative), and the caster-level constant K - 50 to level 20,
-// then +2.5 per level to 60, then 150 + (L-60)(L-67.5), which is 400 at 80 -
-// capped at 75 %. The MOD_TARGET_RESISTANCE (123) and spell-penetration terms
-// (Unit.cpp:2296-2301) have zero accepted producers in this build and are
-// omitted rather than approximated. `casterLevel` 0 means "no caster", in
-// which case the victim's own level chooses K and the level term is skipped,
-// exactly as the reference's `effectiveCasterLevel` does.
+// Unit::GetEffectiveResistChance of AzerothCore 4e80596: the victim's
+// resistance, the level-difference term of +5 per level the victim stands
+// above the caster (never negative; not for a binary spell), and the
+// resistance constant of the VICTIM's level - 50 to level 20, then +2.5 per
+// level to 60, then 150 + (L-60)(L-67.5), which is 400 at 80 - capped at 75 %.
+// (3.49: the constant read the caster's level here; the pinned source reads
+// `victim->GetLevel()`.) The caster's MOD_TARGET_RESISTANCE (123) term enters
+// through `victimResistance` (4.159 localResistanceAfterPenetration: a worn
+// enchantment's spell penetration); item spell penetration has no producer. `casterLevel` 0 means "no caster",
+// which skips the level term, exactly as the reference's `if (owner)` does.
 inline float localAverageResist(uint32_t victimResistance,uint8_t casterLevel,uint8_t victimLevel,bool binary=false) {
     float resistance=std::max(float(victimResistance),0.f);
     if(casterLevel&&!binary)
         resistance+=std::max(float(int(victimLevel)-int(casterLevel))*5.f,0.f);
-    const float level=float(casterLevel?casterLevel:victimLevel);
+    const float level=float(victimLevel);
     float constant=50.f;
     if(level>60.f)constant=150.f+(level-60.f)*(level-67.5f);
     else if(level>20.f)constant=50.f+(level-20.f)*2.5f;

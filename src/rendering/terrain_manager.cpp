@@ -1695,15 +1695,16 @@ bool TerrainManager::advanceFinalization(FinalizingTile& ft) {
                 if (!chunkWater.layers.empty()) {
                     const auto& layer = chunkWater.layers[0];
                     float waterHeight = layer.minHeight;
-                    if (layer.liquidType == 0 && chunkIdx % 32 == 0) {
+                    // every liquid kind gets an emitter now (magma and slime too); the sound comes from
+                    // LiquidType / SoundWaterType at registration, the old water loop when no table names one.
+                    // MH2O carries LiquidType ids (1 water, 2 ocean, 3 magma, 4 slime, ...); ocean is sparser.
+                    const bool oceanLike = layer.liquidType == 2 || layer.liquidType == 6 || layer.liquidType == 10 ||
+                                           layer.liquidType == 14 || layer.liquidType == 100;
+                    if (chunkIdx % (oceanLike ? 64 : 32) == 0) {
                         PendingTile::AmbientEmitter emitter;
                         emitter.position = glm::vec3(chunkCenterX, chunkCenterY, waterHeight);
                         emitter.type = 4;
-                        pending->ambientEmitters.push_back(emitter);
-                    } else if (layer.liquidType == 1 && chunkIdx % 64 == 0) {
-                        PendingTile::AmbientEmitter emitter;
-                        emitter.position = glm::vec3(chunkCenterX, chunkCenterY, waterHeight);
-                        emitter.type = 4;
+                        emitter.liquidType = layer.liquidType;
                         pending->ambientEmitters.push_back(emitter);
                     }
                 }
@@ -1719,6 +1720,11 @@ bool TerrainManager::advanceFinalization(FinalizingTile& ft) {
         if (ambientSoundManager && !pending->ambientEmitters.empty()) {
             for (const auto& emitter : pending->ambientEmitters) {
                 auto type = static_cast<audio::AmbientSoundManager::AmbientType>(emitter.type);
+                // liquids by their table sound first; the hand-picked loop when no table names one.
+                if (emitter.liquidType != 0xFFFFu &&
+                    ambientSoundManager->addLiquidEmitter(emitter.position, emitter.liquidType, tileKey(x, y) + 1)) continue;
+                // Without a table sound only water keeps the old water loop (magma and slime had none).
+                if (emitter.liquidType != 0xFFFFu && emitter.liquidType > 1) continue;
                 ambientSoundManager->addEmitter(emitter.position, type, tileKey(x, y) + 1);
             }
         }
@@ -1910,7 +1916,8 @@ void TerrainManager::workerLoop() {
                 const uint64_t nowMs = static_cast<uint64_t>(
                     std::chrono::duration_cast<std::chrono::milliseconds>(
                         std::chrono::steady_clock::now().time_since_epoch()).count());
-                const auto admission = preparationBudget_.acquire(1, memMon.isMemoryPressure(), nowMs);
+                const auto admission = preparationBudget_.acquire(
+                    1, memMon.isMemoryPressure() || gpuHeapSevere_.load(std::memory_order_relaxed), nowMs);
                 if (admission == TerrainPreparationBudget::Admission::Wait) {
                     queueCV.wait_for(lock, std::chrono::milliseconds(100));
                     continue;
@@ -1923,7 +1930,20 @@ void TerrainManager::workerLoop() {
                     queueCV.wait_for(lock, std::chrono::milliseconds(100));
                     continue;
                 }
-                preparationBudget_.acquire(static_cast<size_t>(-1), false, 0);
+                if (gpuHeapSevere_.load(std::memory_order_relaxed)) {
+                    // GPU heaps nearly full: one probe tile per second, never a
+                    // permanent stall (unloads keep running on the main thread).
+                    const uint64_t nowMs = static_cast<uint64_t>(
+                        std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch()).count());
+                    if (preparationBudget_.acquire(static_cast<size_t>(-1), true, nowMs) ==
+                        TerrainPreparationBudget::Admission::Wait) {
+                        queueCV.wait_for(lock, std::chrono::milliseconds(100));
+                        continue;
+                    }
+                } else {
+                    preparationBudget_.acquire(static_cast<size_t>(-1), false, 0);
+                }
 #endif
                 preparationLease = preparationBudget_.lease();
 
@@ -2009,6 +2029,8 @@ void TerrainManager::processReadyTiles() {
 
     // Reclaim completed async uploads from previous frames (non-blocking)
     if (vkCtx) vkCtx->pollUploadBatches();
+    gpuHeapSevere_.store(vkCtx && vkCtx->gpuHeapPressure() == GpuHeapPressure::Severe,
+                         std::memory_order_relaxed);
 
     // Nothing to finalize - done.
     if (finalizingTiles_.empty()) return;
@@ -2654,6 +2676,12 @@ void TerrainManager::ensureGroundEffectTablesLoaded() {
         e.weights[2] = groundEffectTex->getUInt32(i, 7);
         e.weights[3] = groundEffectTex->getUInt32(i, 8);
         e.density = groundEffectTex->getUInt32(i, 9);
+        // field 10 TerrainType (TerrainType.dbc: Dirt, Metallic, Stone, Snow, Wood, Grass, Leaves, Sand, Soggy,
+        // DustyGrass, None, Water) - the ground type the client picks footstep sounds and sprays by.
+        if (groundEffectTex->getFieldCount() > 10) {
+            e.terrainType = groundEffectTex->getUInt32(i, 10);
+            e.hasTerrainType = true;
+        }
         groundEffectById_[effectId] = e;
     }
 
@@ -3256,13 +3284,13 @@ std::optional<uint32_t> TerrainManager::getAreaIdAt(float glX, float glY) const 
     return areaId != 0 ? std::optional<uint32_t>(areaId) : std::nullopt;
 }
 
-std::optional<std::string> TerrainManager::getDominantTextureAt(float glX, float glY) const {
+std::optional<TerrainManager::DominantLayer> TerrainManager::getDominantLayerAt(float glX, float glY) const {
     const float unitSize = CHUNK_SIZE / 8.0f;
     std::vector<uint8_t> alphaScratch;
-    auto sampleTileTexture = [&](const TerrainTile* tile) -> std::optional<std::string> {
+    auto sampleTileTexture = [&](const TerrainTile* tile) -> std::optional<DominantLayer> {
         if (!tile || !tile->loaded) return std::nullopt;
 
-        auto sampleChunkTexture = [&](int cx, int cy) -> std::optional<std::string> {
+        auto sampleChunkTexture = [&](int cx, int cy) -> std::optional<DominantLayer> {
             if (cx < 0 || cx >= 16 || cy < 0 || cy >= 16) return std::nullopt;
             const auto& chunk = tile->terrain.getChunk(cx, cy);
             if (!chunk.hasHeightMap() || chunk.layers.empty()) return std::nullopt;
@@ -3308,7 +3336,8 @@ std::optional<std::string> TerrainManager::getDominantTextureAt(float glX, float
 
             uint32_t texId = chunk.layers[bestLayer].textureId;
             if (texId < tile->terrain.textures.size()) {
-                return tile->terrain.textures[texId];
+                // the layer's MCLY effect id beside its texture (GroundEffectTexture -> TerrainType).
+                return DominantLayer{tile->terrain.textures[texId], chunk.layers[bestLayer].effectId};
             }
             return std::nullopt;
         };
@@ -3349,6 +3378,23 @@ std::optional<std::string> TerrainManager::getDominantTextureAt(float glX, float
     }
 
     return std::nullopt;
+}
+
+std::optional<std::string> TerrainManager::getDominantTextureAt(float glX, float glY) const {
+    auto layer = getDominantLayerAt(glX, glY);
+    if (!layer) return std::nullopt;
+    return layer->texture;
+}
+
+// the original client's footstep ground type: the dominant MCLY layer's effect id -> GroundEffectTexture field 10
+// (TerrainType, e.g. 0 Dirt, 2 Stone, 5 Grass, 11 Water). Empty when the layer names no effect (effect id 0) or the
+// effect is unknown - the caller then falls back to the texture name.
+std::optional<uint32_t> TerrainManager::getDominantTerrainTypeAt(float glX, float glY) const {
+    auto layer = getDominantLayerAt(glX, glY);
+    if (!layer || !layer->effectId) return std::nullopt;
+    auto it = groundEffectById_.find(layer->effectId);
+    if (it == groundEffectById_.end() || !it->second.hasTerrainType) return std::nullopt;
+    return it->second.terrainType;
 }
 
 void TerrainManager::streamTiles() {

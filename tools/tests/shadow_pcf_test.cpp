@@ -1,5 +1,7 @@
 // Runs the production GLSL helper translated only for C++ syntax against an
-// independent nine-tap bilinear-depth-compare oracle. No real GPU is simulated.
+// independent oracle: the bilinear blend of four point comparisons at the texel
+// centres around the coordinate, each against the receiver plane's depth there.
+// No real GPU is simulated; the shadow atlas is off (shadowAtlasParams.w 0).
 #include <glm/glm.hpp>
 #include <algorithm>
 #include <cassert>
@@ -10,6 +12,10 @@
 using glm::vec2;
 using glm::vec3;
 using glm::floor;
+using glm::clamp;
+using glm::mix;
+using glm::dot;
+static glm::vec4 shadowAtlasParams{0.0f};
 struct ShadowMap { int size, borderMode, impulse; bool quantized; };
 using sampler2DShadow = ShadowMap*;
 static double depth(const ShadowMap& map, int x, int y) {
@@ -33,12 +39,17 @@ static float texture(sampler2DShadow map, vec3 coordinates) {
     return float(bilinearCompare(*map, coordinates.x, coordinates.y, coordinates.z));
 }
 #include "production_pcf.inc"
-static double nineTap(const ShadowMap& map, vec3 coordinate) {
-    double total=0;
-    for(int y=-1;y<=1;++y) for(int x=-1;x<=1;++x)
-        total+=bilinearCompare(map,double(coordinate.x)+double(x)/map.size,
-                                    double(coordinate.y)+double(y)/map.size,coordinate.z);
-    return total/9;
+static double fourTap(const ShadowMap& map, vec3 coordinate, vec2 gradient) {
+    const double px=double(coordinate.x)*map.size-0.5, py=double(coordinate.y)*map.size-0.5;
+    const int x=int(std::floor(px)), y=int(std::floor(py));
+    const double fx=px-x, fy=py-y;
+    const auto tap=[&](int tx,int ty){
+        tx=std::clamp(tx,0,map.size-1); ty=std::clamp(ty,0,map.size-1);
+        const double u=(tx+0.5)/map.size, v=(ty+0.5)/map.size;
+        const double reference=double(coordinate.z)+gradient.x*(u-coordinate.x)+gradient.y*(v-coordinate.y);
+        return reference<=depth(map,tx,ty) ? 1.0 : 0.0;
+    };
+    return (tap(x,y)*(1-fx)+tap(x+1,y)*fx)*(1-fy)+(tap(x,y+1)*(1-fx)+tap(x+1,y+1)*fx)*fy;
 }
 int main() {
     std::mt19937 random(254);
@@ -55,7 +66,7 @@ int main() {
                 c.y=float(sample/20%20-10)*0.125f/size;
                 if(sample&1)c.x+=1; if(sample&2)c.y+=1;
             }
-            const double result=sampleShadowPCF(&map,c,1.0f/size), expected=nineTap(map,c);
+            const double result=sampleShadowPCF(&map,c,1.0f/size,false,vec2(0.0f)), expected=fourTap(map,c,vec2(0.0f));
             const double error=std::abs(result-expected);
             (quantized ? maxQuantizedError : maxFloatError)=std::max(error,quantized ? maxQuantizedError : maxFloatError);
             assert(result>=-1e-6 && result<=1.000001);
@@ -68,9 +79,12 @@ int main() {
     for(int impulse=0;impulse<16;++impulse) for(int x=0;x<=32;++x) for(int y=0;y<=32;++y) {
         ShadowMap map{8,0,impulse,false};
         vec3 c((3.5f+x/32.0f)/8,(3.5f+y/32.0f)/8,0.5f);
-        assert(std::abs(sampleShadowPCF(&map,c,0.125f)-nineTap(map,c)) < 0.000001);
-        ++cases;
+        // And a tilted receiver plane: every comparison uses the plane's depth at its own texel centre.
+        for(const vec2 gradient:{vec2(0.0f),vec2(0.5f,-0.5f)}) {
+            assert(std::abs(sampleShadowPCF(&map,c,0.125f,false,gradient)-fourTap(map,c,gradient)) < 0.000001);
+            ++cases;
+        }
     }
-    std::printf("PASS production PCF: %llu cases; 9->4 comparison samples; max float error %.9g; 8-bit sampler-fraction sensitivity %.9g\n",
+    std::printf("PASS production PCF: %llu cases; 4 receiver-plane comparisons; max float error %.9g; 8-bit sampler-fraction sensitivity %.9g\n",
         (unsigned long long)cases,maxFloatError,maxQuantizedError);
 }
