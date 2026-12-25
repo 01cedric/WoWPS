@@ -5,7 +5,7 @@
 <h1 align="center">WoWPS</h1>
 <p align="center"><em>World of Warcraft, running natively on PlayStation 4.</em></p>
 <p align="center">
-  <img alt="Release" src="https://img.shields.io/badge/release-2.12-blue">
+  <img alt="Release" src="https://img.shields.io/badge/release-3.00-blue">
   <img alt="Platform" src="https://img.shields.io/badge/platform-PS4%20homebrew-003791">
   <img alt="Client" src="https://img.shields.io/badge/client-WotLK%203.3.5a%20build%2012340-c8a04a">
   <img alt="Renderer" src="https://img.shields.io/badge/renderer-Vulkan%201.0%20over%20GNM-a41e22">
